@@ -44,6 +44,7 @@ enum Command {
         budget: usize,
         lang: Option<Language>,
         include_tests: bool,
+        compact: bool,
     },
     Explain {
         symbol: String,
@@ -166,13 +167,13 @@ fn parse_lang(raw: &str) -> Result<Language, (String, String)> {
 fn parse_format(raw: &str) -> Result<OutputFormat, (String, String)> {
     match raw.to_ascii_lowercase().as_str() {
         "json" => Ok(OutputFormat::Json),
-        "human" => Ok(OutputFormat::Human),
+        "text" | "human" => Ok(OutputFormat::Human),
         "markdown" | "md" => Ok(OutputFormat::Markdown),
         "develish-tool-result" | "develish" => Ok(OutputFormat::DevelishToolResult),
         other => Err((
             "invalid_format".to_string(),
             format!(
-                "unsupported format: {other} (expected json, human, markdown, or develish-tool-result)"
+                "unsupported format: {other} (expected json, text, human, markdown, or develish-tool-result)"
             ),
         )),
     }
@@ -198,7 +199,9 @@ where
         Some("1" | "true" | "yes")
     );
     let mut format = match std::env::var("SIRIUS_FORMAT").ok().as_deref() {
-        Some(v) if v.eq_ignore_ascii_case("human") => OutputFormat::Human,
+        Some(v) if v.eq_ignore_ascii_case("text") || v.eq_ignore_ascii_case("human") => {
+            OutputFormat::Human
+        }
         Some(v) if v.eq_ignore_ascii_case("markdown") || v.eq_ignore_ascii_case("md") => {
             OutputFormat::Markdown
         }
@@ -280,7 +283,7 @@ where
                     command: Command::Version,
                 });
             }
-            "--human" => format = OutputFormat::Human,
+            "--text" | "--human" => format = OutputFormat::Human,
             "--markdown" => format = OutputFormat::Markdown,
             "--include-tests" => include_tests = true,
             "--offline" => offline = true,
@@ -411,7 +414,8 @@ where
                 let value = iter.next().ok_or_else(|| {
                     (
                         "missing_flag_value".to_string(),
-                        "--format requires json, human, or develish-tool-result".to_string(),
+                        "--format requires json, text, human, markdown, or develish-tool-result"
+                            .to_string(),
                     )
                 })?;
                 format = parse_format(&value)?;
@@ -557,10 +561,10 @@ where
         }
     }
 
-    if compact && subcmd.as_deref() != Some("impact") {
+    if compact && !matches!(subcmd.as_deref(), Some("impact" | "sigs")) {
         return Err((
             "invalid_argument".into(),
-            "--compact requires impact".into(),
+            "--compact requires impact or sigs".into(),
         ));
     }
     let command = match subcmd.as_deref() {
@@ -572,6 +576,7 @@ where
             budget: budget.unwrap_or(DEFAULT_SIGS_BUDGET),
             lang,
             include_tests,
+            compact,
         },
         Some("explain") => {
             let symbol = positional.into_iter().next().ok_or_else(|| {
@@ -799,7 +804,7 @@ fn print_help() {
          \x20 --affected                  For `test`, run only crates/packages affected by current Git diff\n\
          \x20 --with-impact               For `explain`, also attach semantic callers and affected tests\n\
          \x20 --strict-provenance         Fail closed instead of falling back from lsp/compiler to ast_only\n\
-         \x20 --compact                   Group impact locations under their enclosing declarations\n\
+         \x20 --compact                   Group sigs by file or impact locations by declaration to reduce tokens\n\
          \x20 --no-daemon                 Disable auto-warm rust-analyzer broker daemon (use one-shot LSP)\n\
          \x20 --trust-workspace-adapters  Authorize executing external adapters configured in workspace .sirius.toml\n\
          \x20 --session <ID>              Enable session delta cache & auto --since chaining (or $SIRIUS_SESSION)\n\
@@ -814,8 +819,8 @@ fn print_help() {
          \x20 --skill-path <PATH>         Override destination SKILL.md path for `agent-connect`/`agent-status`\n\
          \x20 --offline                   Pass --offline to cargo commands\n\
          \x20 --include-tests             Include test files and #[cfg(test)] items\n\
-         \x20 --format <FMT>              Output format: json (default), human, markdown, or develish-tool-result\n\
-         \x20 --human                     Shorthand for --format human\n\
+         \x20 --format <FMT>              Output format: json (default), text (alias: human), markdown, or develish-tool-result\n\
+         \x20 --text, --human             Shorthand for --format text (compact plain text for agents and humans)\n\
          \x20 --markdown                  Shorthand for --format markdown\n\
          \x20 -h, --help                  Print help information\n\
          \x20 -V, --version               Print version information"
@@ -939,10 +944,13 @@ fn run_doctor(
 fn run_sigs(
     engine: &SiriusEngine,
     explicit_root: Option<&std::path::Path>,
-    req: SigsRequest,
+    mut req: SigsRequest,
     session: &SessionContext,
     format: OutputFormat,
 ) -> ExitCode {
+    if format == OutputFormat::Human {
+        req.compact = true;
+    }
     match engine.sigs(explicit_root, req, session) {
         Ok(out) => emit_session_output("sigs", &out, format, print_sigs_human),
         Err(err) => emit_engine_error(&err),
@@ -1648,18 +1656,27 @@ fn print_sigs_human(report: &SigsReport) {
         report.budget_tokens,
         report.root
     );
-    let mut current_file = "";
-    for sym in &report.symbols {
-        if sym.file != current_file {
-            current_file = &sym.file;
-            println!("\n{current_file}:");
+    if let Some(files) = &report.files {
+        for group in files {
+            println!("\n{}:", group.file);
+            for entry in &group.entries {
+                println!("  {entry}");
+            }
         }
-        let doc_suffix = sym
-            .doc
-            .as_deref()
-            .map(|d| format!("  // {d}"))
-            .unwrap_or_default();
-        println!("  L{}: {}{}", sym.line, sym.signature, doc_suffix);
+    } else {
+        let mut current_file = "";
+        for sym in &report.symbols {
+            if sym.file != current_file {
+                current_file = &sym.file;
+                println!("\n{current_file}:");
+            }
+            let doc_suffix = sym
+                .doc
+                .as_deref()
+                .map(|d| format!("  // {d}"))
+                .unwrap_or_default();
+            println!("  L{}: {}{}", sym.line, sym.signature, doc_suffix);
+        }
     }
     let omitted = report.total_symbols.saturating_sub(report.shown_symbols);
     if omitted > 0 {
@@ -1950,6 +1967,7 @@ fn main() -> ExitCode {
             budget,
             lang,
             include_tests,
+            compact,
         } => run_sigs(
             &engine,
             parsed.root.as_deref(),
@@ -1959,6 +1977,7 @@ fn main() -> ExitCode {
                 budget,
                 lang,
                 include_tests,
+                compact,
             },
             &session,
             parsed.format,
@@ -2233,6 +2252,18 @@ mod tests {
         assert_eq!(parsed.command, Command::Doctor);
         assert_eq!(parsed.root, Some(PathBuf::from("/tmp/repo")));
         assert_eq!(parsed.format, OutputFormat::Human);
+
+        let text_flag =
+            parse_args(vec!["sirius".into(), "doctor".into(), "--text".into()]).unwrap();
+        assert_eq!(text_flag.format, OutputFormat::Human);
+        let text_fmt = parse_args(vec![
+            "sirius".into(),
+            "doctor".into(),
+            "--format".into(),
+            "text".into(),
+        ])
+        .unwrap();
+        assert_eq!(text_fmt.format, OutputFormat::Human);
     }
 
     #[test]
@@ -2254,6 +2285,26 @@ mod tests {
                 budget: 800,
                 lang: Some(Language::Rust),
                 include_tests: false,
+                compact: false,
+            }
+        );
+
+        let compact_sigs = parse_args(vec![
+            "sirius".into(),
+            "sigs".into(),
+            "--compact".into(),
+            "--budget".into(),
+            "600".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            compact_sigs.command,
+            Command::Sigs {
+                scope: None,
+                budget: 600,
+                lang: None,
+                include_tests: false,
+                compact: true,
             }
         );
     }

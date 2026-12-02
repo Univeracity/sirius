@@ -1,18 +1,38 @@
-<div align="center">
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/sirius-lockup-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/sirius-lockup-light.svg">
+    <img alt="Sirius" src="assets/sirius-lockup-dark.svg" width="460">
+  </picture>
+</p>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/sirius-lockup-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/sirius-lockup-light.svg">
-  <img alt="Sirius" src="assets/sirius-lockup-dark.svg" width="520">
-</picture>
+<p align="center">
+  <strong>Compact code intelligence for Rust and Go.</strong><br>
+  Token-budgeted API maps, compiler- and LSP-verified callers, delta diagnostics, and diff-scoped PR review via CLI and MCP.
+</p>
 
-**Compact code intelligence for Rust and Go.**
+<p align="center">
+  <a href="LICENSE"><img alt="Apache-2.0 license" src="https://img.shields.io/badge/license-Apache--2.0-0369A1?labelColor=0B1020"></a>
+  <a href="https://github.com/Univeracity/sirius/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/Univeracity/sirius/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://crates.io/crates/sirius-cli"><img alt="Version 0.2.1" src="https://img.shields.io/badge/version-0.2.1-0369A1?labelColor=0B1020"></a>
+  <a href="#connect-a-coding-agent"><img alt="MCP 2026-07-28" src="https://img.shields.io/badge/MCP-2026--07--28-0369A1?labelColor=0B1020"></a>
+  <a href="CHANGELOG.md"><img alt="Status: Alpha" src="https://img.shields.io/badge/status-alpha-5CE1FF?labelColor=0B1020"></a>
+</p>
 
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-0369A1?labelColor=0B1020)](LICENSE) [![Status: Alpha](https://img.shields.io/badge/status-alpha-5CE1FF?labelColor=0B1020)](CHANGELOG.md)
+<p align="center">
+  <a href="#try-sirius">Try Sirius</a> ·
+  <a href="#what-it-looks-like">Examples</a> ·
+  <a href="#use-sirius-in-a-repository">Commands</a> ·
+  <a href="#connect-a-coding-agent">Agents &amp; MCP</a> ·
+  <a href="#review-pull-requests">PR review</a> ·
+  <a href="#evidence">Evidence</a> ·
+  <a href="#provenance-and-limits">Limits</a> ·
+  <a href="#reference">Reference</a>
+</p>
 
-Give coding agents the API signatures, resolved callers, and compiler diagnostics they need to make a change. Sirius compacts that context to reduce token use and works with your existing Rust and Go toolchains through a CLI and a local MCP server.
+---
 
-</div>
+Sirius gives coding agents the API signatures, resolved callers, and compiler diagnostics they need to make a change without wading through whole-file reads or raw toolchain dumps. It compacts outputs to a hard token budget and works directly with your existing Rust (`syn`, `cargo`, `rust-analyzer`) and Go (`go/types`, `go vet`, `go test`) toolchains over both a standalone CLI and a local stdio MCP server.
 
 ## Try Sirius
 
@@ -23,15 +43,10 @@ cargo install sirius-cli sirius-mcp --locked   # or: cargo binstall sirius-cli
 sirius demo
 ```
 
-`sirius-cli` installs `sirius`; `sirius-mcp` installs the optional MCP server. `sirius demo` creates a temporary Rust and Go workspace and shows a compact API map, a caller lookup, and a review report (pass `--keep` to inspect the files).
+`sirius-cli` installs `sirius`; `sirius-mcp` installs the optional MCP server. `sirius demo` creates a temporary Rust and Go workspace and runs a compact API map, a compiler-verified caller lookup, and a review report (pass `--keep` to inspect the workspace).
 
-<!-- GitHub gives even table rows a theme-aware background. The empty first row keeps each expanded body in a single shaded cell. -->
 <details>
 <summary>Install from a checkout and toolchain notes</summary>
-
-<table width="100%">
-<tr></tr>
-<tr><td>
 
 From a Sirius checkout (installs `sirius`, `sirius-mcp`, and `sirius-go-helper` into `~/.local/bin` and adds `rust-analyzer` via `rustup` when needed):
 
@@ -39,7 +54,7 @@ From a Sirius checkout (installs `sirius`, `sirius-mcp`, and `sirius-go-helper` 
 bash scripts/install-local.sh
 ```
 
-Or build individual crates from a checkout:
+Or install individual crates from a checkout:
 
 ```bash
 cargo install --path crates/sirius-cli --locked
@@ -48,9 +63,6 @@ cargo install --path crates/sirius-mcp --locked
 
 With a Cargo or binary install, provide `rust-analyzer` separately (for example `rustup component add rust-analyzer`) for Rust semantic lookups. For Go, Sirius builds its bundled helper on demand when not already on `PATH`. Use a Go toolchain that supports the target repository, including when building the helper used for type checking.
 
-</td></tr>
-</table>
-
 </details>
 
 ## What it looks like
@@ -58,7 +70,7 @@ With a Cargo or binary install, provide `rust-analyzer` separately (for example 
 Compact, compiler-verified Go caller lookup on `spf13/cobra`:
 
 ```text
-$ sirius impact Command.Find --lang go --strict-provenance --compact --human
+$ sirius impact Command.Find --lang go --strict-provenance --compact --text
 sirius impact cobra.Command.Find (command.go:757) [CompilerVerified] refs=11/11 files=4 tests=2
   command.go Command.ExecuteC [1123:23]
   command.go Command.InitDefaultHelpCmd [1276:27, 1294:27]
@@ -72,7 +84,7 @@ sirius impact cobra.Command.Find (command.go:757) [CompilerVerified] refs=11/11 
 Token-budgeted Rust API map on `BurntSushi/ripgrep`:
 
 ```text
-$ sirius --scope crates/searcher/src/searcher sigs --budget 700 --lang rust --human
+$ sirius --scope crates/searcher/src/searcher sigs --budget 700 --lang rust --text
 sirius sigs (7/119 symbols, ~690/700 tokens) [root: ~/src/ripgrep]
 
 crates/searcher/src/searcher/mmap.rs:
@@ -93,32 +105,25 @@ Omitted 112 symbol(s) due to budget. Narrow with a path scope or `sirius explain
 
 | Need | Command |
 | --- | --- |
-| Map the public API within a token budget | `sirius sigs --budget 1200 --human` |
-| Find a symbol and its resolved callers | `sirius explain SYMBOL --with-impact --strict-provenance --human` |
+| Map the public API within a token budget | `sirius sigs --budget 1200 --text` *(or `--compact` for grouped JSON)* |
+| Find a symbol and its resolved callers | `sirius explain SYMBOL --with-impact --strict-provenance --text` |
 | Pack repeated reference locations into one response | `sirius impact SYMBOL --compact --strict-provenance` |
-| Check an edit and see which diagnostics changed | `sirius check --human`, then `sirius check --since SNAPSHOT_ID --human` |
-| Find and run tests affected by a diff | `sirius test --affected --human` |
+| Check an edit and see which diagnostics changed | `sirius check --text`, then `sirius check --since SNAPSHOT_ID --text` |
+| Find and run tests affected by a diff | `sirius test --affected --text` |
 | Review new hazards, policy violations, and unfinished code | `sirius review --base origin/main --format markdown` |
 
-Commands emit JSON by default. `--human` is for terminal use. `review` and `trust` also support Markdown.
+Commands emit compact JSON by default with total-response token budgeting and a single summary omission entry when truncated. Pass `--text` (alias: `--human`) for dense plain text suited to both agents with shell access and terminals, or `--compact` on `sigs` / `impact` (and MCP `compact: true`) for file- or declaration-grouped JSON. `review` and `trust` also support `--format markdown`.
 
 <details>
 <summary>Scopes, project rules, and repeat queries</summary>
 
-<table width="100%">
-<tr></tr>
-<tr><td>
-
-- Semantic lookup accepts an exact symbol, an unambiguous qualified suffix, a symbol ID, or a workspace-relative `file:line`. With `impact --compact`, `reference_groups` contains one-based `[line, column]` positions by file and enclosing declaration. The MCP equivalent is `sirius_impact` with `compact: true`.
+- Semantic lookup accepts an exact symbol, an unambiguous qualified suffix, a symbol ID, or a workspace-relative `file:line`. With `impact --compact`, `reference_groups` contains one-based `[line, column]` positions by file and enclosing declaration (`sirius_impact` with `compact: true` over MCP). With `sigs --compact`, `files` groups signature lines by file (`sirius_sigs` with `compact: true` over MCP).
 - When you know the Rust definition location, use `file:line` to identify the declaration directly. Sirius still resolves references across the workspace.
 - For a Rust semantic lookup that misses the source index, Sirius can resolve Cargo-qualified library paths such as `grep::searcher::Searcher::search_path` through re-exports in the analyzer's active configuration. The definition must map back to a source declaration in the workspace.
 - Use repeatable workspace-relative `--scope` arguments to focus on paths. `check --package-only` narrows compiler invocations to the selected packages. Regular Rust `check` covers the workspace, and scoped `profile check` still runs workspace-level format and lint checks before filtering findings.
 - Run `sirius profile init` to create `.sirius.toml` and `sirius profile check` to check its rules. Rules cover formatting and patterns such as Rust panics and ignored Go call results. `sirius holes` finds markers such as `todo!()`, `unimplemented!()`, and `// sirius:hole`.
 - Use `--session ID` for CLI query deltas and `--fresh` to request the full report. Legacy MCP connections automatically use a per-connection query cache. With modern MCP, queries return full reports and `check` and `test` accept explicit `since` snapshot IDs.
-- Rust caller lookups reuse a warm `rust-analyzer` broker when available. The first lookup can wait for indexing. Use `sirius daemon status --human` to check it or `--no-daemon` for one-shot lookups.
-
-</td></tr>
-</table>
+- Rust caller lookups reuse a warm `rust-analyzer` broker when available. The first lookup can wait for indexing. Use `sirius daemon status --text` to check it or `--no-daemon` for one-shot lookups.
 
 </details>
 
@@ -126,27 +131,23 @@ Commands emit JSON by default. `--human` is for terminal use. `review` and `trus
 
 Sirius supports Claude Code, Codex CLI, Grok Build, and Antigravity over stdio MCP. For Claude Code, Codex CLI, or Antigravity, preview registration with `sirius agent-connect HOST --dry-run`, using `claude`, `codex`, or `antigravity` for `HOST`.
 
-Run `sirius agent-connect HOST` to register MCP. Add `--with-skill` to install the [Sirius agent skill](skills/sirius/SKILL.md) alongside it, or use `--skill-only` for shell use. Check the result with `sirius agent-status --human` and open a fresh session to load it.
+Run `sirius agent-connect HOST` to register MCP. Add `--with-skill` to install the [Sirius agent skill](skills/sirius/SKILL.md) alongside it, or use `--skill-only` for shell use. Check the result with `sirius agent-status --text` and open a fresh session to load it.
 
-For Grok Build’s Terminal UI, run the following from a trusted workspace with `sirius-mcp` on your `PATH`.
+For Grok Build's Terminal UI, run the following from a trusted workspace with `sirius-mcp` on your `PATH`:
 
 ```bash
 grok mcp add --scope project sirius -- "$(command -v sirius-mcp)" --root "$PWD"
 grok --trust mcp doctor sirius
 ```
 
-For Grok Build’s Agents Window, `sirius agent-connect cursor` writes the `.cursor/mcp.json` registration it reads. [Terminal UI MCP setup](https://docs.grok.com/build/features/mcp-servers) · [Agents Window MCP setup](https://docs.grok.com/build/agents-window/mcp)
+For Grok Build's Agents Window, `sirius agent-connect cursor` writes the `.cursor/mcp.json` registration it reads. [Terminal UI MCP setup](https://docs.grok.com/build/features/mcp-servers) · [Agents Window MCP setup](https://docs.grok.com/build/agents-window/mcp)
 
 <details>
 <summary>Manual MCP setup and protocol choices</summary>
 
-<table width="100%">
-<tr></tr>
-<tr><td>
-
 Configure your client to launch `sirius-mcp` over stdio. The server confines tool calls to its launch directory by default, and refuses overly broad implicit launch directories (`/` or your home directory) at startup. Set `--root /path/to/workspace` or `SIRIUS_ROOT` if the client launches it from another directory. Relative tool roots are resolved within that boundary. Use `--allow-any-root` for an explicitly unrestricted registration. The server exposes 11 tools on both MCP `2026-07-28` and the legacy initialization path (`2024-11-05` through `2025-11-25`).
 
-For Codex CLI `0.171.0`, the standard registration works with the legacy protocol. To opt into `2026-07-28`, add the feature and the server-specific environment setting to your Codex configuration. A trusted project's `.codex/config.toml` can scope the configuration to that project.
+For Codex CLI `0.171.0`, the standard registration works with the legacy protocol. To opt into `2026-07-28`, add the feature and the server-specific environment setting to your Codex configuration. A trusted project's `.codex/config.toml` can scope the configuration to that project:
 
 ```toml
 [features]
@@ -166,10 +167,7 @@ Under the Linux Codex shell sandbox, use the registered `sirius_impact` or `siri
 
 Codex can require approval for semantic lookups because they can run workspace toolchains. If a noninteractive run reports that MCP approval is required, the call stopped before reaching Sirius. For a trusted checkout, approve the specific tool for that run with `codex exec -c 'mcp_servers.sirius.tools.sirius_impact.approval_mode="approve"' …`. [Codex MCP tool approvals](https://developers.openai.com/codex/mcp)
 
-To share the warm index across separate Codex sessions, run `sirius daemon start` from a host terminal for the same workspace and keep it running while the sessions use it. Use the same `SIRIUS_DAEMON_SOCK` in the host terminal and the MCP server if you configured one. Run `sirius daemon status --human` in that terminal to see whether the broker is reachable and which workspaces it hosts.
-
-</td></tr>
-</table>
+To share the warm index across separate Codex sessions, run `sirius daemon start` from a host terminal for the same workspace and keep it running while the sessions use it. Use the same `SIRIUS_DAEMON_SOCK` in the host terminal and the MCP server if you configured one. Run `sirius daemon status --text` in that terminal to see whether the broker is reachable and which workspaces it hosts.
 
 </details>
 
@@ -180,11 +178,7 @@ Use [the GitHub Action](.github/actions/sirius-review/action.yml) to put finding
 <details>
 <summary>GitHub Actions example and trust boundaries</summary>
 
-<table width="100%">
-<tr></tr>
-<tr><td>
-
-In a `pull_request` workflow, check out enough history to resolve the PR base. Pin the action and CLI install to a release tag (such as `v0.2.0`) or commit SHA from `Univeracity/sirius`.
+In a `pull_request` workflow, check out enough history to resolve the PR base. Pin the action and CLI install to a release tag (such as `v0.2.0`) or commit SHA from `Univeracity/sirius`:
 
 ```yaml
 - uses: actions/checkout@v7
@@ -203,10 +197,7 @@ In a `pull_request` workflow, check out enough history to resolve the PR base. P
 
 The runner needs the relevant language toolchains for full reviews. The action defaults to `mode: auto` and `fail-on-hazards: auto`. It uses the read-only `trust` mode for forks and `pull_request_target`, and it rejects an explicit `mode: review` under `pull_request_target`. Keep any later steps in that job from building or executing an untrusted checkout.
 
-In other CI systems, run `sirius review --base BASE_REF --format markdown` on trusted code. For untrusted code, use `sirius trust --diff --base BASE_REF --fail-on-hazards --format markdown`. [Security policy](SECURITY.md)
-
-</td></tr>
-</table>
+In other CI systems, run `sirius review --base BASE_REF --format markdown` on trusted code. For untrusted code, use `sirius trust --diff --base BASE_REF --fail-on-hazards --format markdown`. See [SECURITY.md](SECURITY.md) for the full trust model.
 
 </details>
 
@@ -216,10 +207,6 @@ On one Cobra caller lookup, Codex CLI with Sirius used **28.7% fewer median tota
 
 <details>
 <summary>Results across repositories, tasks, and transports</summary>
-
-<table width="100%">
-<tr></tr>
-<tr><td>
 
 - **Ripgrep caller lookup.** Across five runs per workflow, median total tokens fell 2.7%, mean token use rose 8.0%, and median wall time rose 29.7%. The shell sandbox prevented broker reuse, so each Sirius lookup paid for indexing. Every run returned the exact caller set. [Ripgrep benchmark](eval/external-2026-12/README.md)
 - **Rust MCP SDK pilot.** On one cross-file lookup, Sirius CLI used 44% fewer total tokens with Codex CLI and 33% fewer with Claude Sonnet. Each model ran once per workflow. Both agents answered correctly with half as many tool calls, and cold indexing added wall time. [Pilot and raw traces](docs/gate2-external-benchmark.md)
@@ -232,35 +219,36 @@ On one Cobra caller lookup, Codex CLI with Sirius used **28.7% fewer median tota
 
 The live comparisons used author-defined tasks with one to five runs per task, arm, and model. The reports include per-run telemetry and show cases with higher token use, toolchain fallbacks, and cold-start costs. Total token counts and model billing can differ because providers price cached input and output differently.
 
-</td></tr>
-</table>
-
 </details>
 
 ## Provenance and limits
 
 Findings carry a provenance tier where applicable. Use `--strict-provenance` when a caller result must be backed by `rust-analyzer` or Go type checking. `check`, `test`, `profile check`, `review`, `impact`, and `explain --with-impact` may run project toolchains or code. Use them on trusted workspaces.
 
-<details>
-<summary>What the reports can establish</summary>
-
-<table width="100%">
-<tr></tr>
-<tr><td>
-
 - `lsp_resolved` and `compiler_verified` report results from `rust-analyzer` and Go type checking, respectively, for semantic lookups. `ast_only` marks syntax-derived findings. `advisory` marks findings that merit review.
 - When Cargo cannot resolve a Rust workspace's dependency graph, strict reference lookups return `workspace_unresolved`. A non-strict lookup of an identified declaration falls back to syntax and includes the Cargo failure in its warnings.
 - `trust` reports added lines with signals such as unsafe code, subprocess execution, build-configuration changes, or unscanned source. A zero count means the scan found no new hazard syntax in its coverage. Existing wrappers and macros can still carry authority.
 - Reports disclose unreadable and unscanned files. Gated `trust` and `review` fail when required scan coverage is incomplete.
-- Additional languages can be added with the external adapter protocol. Rust and Go adapters analyze their own language. Cross-language FFI call graphs are outside the supported scope. [Adapter specification](docs/ADAPTER-SPEC.md) · [Security and supported use](SECURITY.md)
-
-</td></tr>
-</table>
-
-</details>
+- Additional languages can be added via the external adapter protocol. Rust and Go adapters analyze their own language; cross-language FFI call graphs are outside the supported scope. Linux and macOS are supported today.
 
 ## Reference
 
-[Engine and output contract](docs/design-v0.2.md) · [Adapter specification](docs/ADAPTER-SPEC.md) · [Security internals](docs/SECURITY-INTERNALS.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
+| Topic | Document |
+| --- | --- |
+| Engine and output contract (`sirius.code.v1`) | [docs/design-v0.2.md](docs/design-v0.2.md) |
+| External language adapter specification (`sirius.adapter.v1`) | [docs/ADAPTER-SPEC.md](docs/ADAPTER-SPEC.md) |
+| Security policy and supported use | [SECURITY.md](SECURITY.md) |
+| Security internals and confinement | [docs/SECURITY-INTERNALS.md](docs/SECURITY-INTERNALS.md) |
+| Agent skill | [skills/sirius/SKILL.md](skills/sirius/SKILL.md) |
+| Contributing guide | [CONTRIBUTING.md](CONTRIBUTING.md) |
+| Release history | [CHANGELOG.md](CHANGELOG.md) |
 
-Apache-2.0. [License](LICENSE) · [Notices](NOTICE)
+## License
+
+Sirius is licensed under [Apache License 2.0](LICENSE). Attribution notices are in [NOTICE](NOTICE).
+
+---
+
+<p align="center">
+  A <a href="https://univeracity.com">Univeracity</a> project
+</p>

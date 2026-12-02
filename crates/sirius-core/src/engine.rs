@@ -7,7 +7,7 @@ use crate::artifacts::{
     compute_test_delta_for_workspace, compute_test_snapshot_id_with_context,
     save_check_artifact_and_snapshot_for_workspace, save_test_artifact_and_snapshot_for_workspace,
 };
-use crate::budget::{estimate_tokens, pack_with_budget};
+use crate::budget::{estimate_tokens, pack_within_total_budget};
 use crate::check_enrich::attach_relevant_signatures;
 use crate::config::SiriusConfig;
 use crate::diff::{
@@ -25,7 +25,7 @@ use crate::manifest::{diff_cargo_manifest_hazards, diff_go_manifest_hazards};
 use crate::protocol::{
     CapabilitiesReport, CheckReport, CheckStatus, DiagnosticSeverity, DiffScope, DoctorCheck,
     DoctorCounts, DoctorReport, ExplainImpact, ExplainMatch, ExplainReport, HolesReport,
-    ImpactReport, Language, ProfileReport, Provenance, ReviewReport, SigsReport,
+    ImpactReport, Language, ProfileReport, Provenance, ReviewReport, SigsFileGroup, SigsReport,
     SiriusErrorEnvelope, SymbolEntry, TestReport, TrustReport, PROTOCOL_VERSION, TOOL_VERSION,
 };
 use crate::root::{discover_root, WorkspaceRoot};
@@ -177,6 +177,7 @@ pub struct SigsRequest {
     pub budget: usize,
     pub lang: Option<Language>,
     pub include_tests: bool,
+    pub compact: bool,
 }
 
 impl Default for SigsRequest {
@@ -187,8 +188,42 @@ impl Default for SigsRequest {
             budget: DEFAULT_SIGS_BUDGET,
             lang: None,
             include_tests: false,
+            compact: false,
         }
     }
+}
+
+fn estimate_json_tokens<T: Serialize>(value: &T) -> usize {
+    serde_json::to_string(value)
+        .map(|s| estimate_tokens(&s))
+        .unwrap_or(0)
+}
+
+pub fn format_compact_sig_entry(sym: &SymbolEntry) -> String {
+    match sym.doc.as_deref() {
+        Some(doc) if !doc.is_empty() => format!("L{}: {}  // {}", sym.line, sym.signature, doc),
+        _ => format!("L{}: {}", sym.line, sym.signature),
+    }
+}
+
+fn group_compact_sigs(symbols: Vec<SymbolEntry>) -> Vec<SigsFileGroup> {
+    let mut groups: Vec<SigsFileGroup> = Vec::new();
+    for sym in symbols {
+        let entry = format_compact_sig_entry(&sym);
+        if let Some(last) = groups
+            .last_mut()
+            .filter(|g| g.file == sym.file && g.language == sym.language)
+        {
+            last.entries.push(entry);
+        } else {
+            groups.push(SigsFileGroup {
+                file: sym.file,
+                language: sym.language,
+                entries: vec![entry],
+            });
+        }
+    }
+    groups
 }
 
 #[derive(Debug, Clone)]
@@ -1233,17 +1268,84 @@ impl SiriusEngine {
         }
 
         let total_symbols = symbols.len();
-        let packed = pack_with_budget(
-            symbols,
-            req.budget,
-            |sym| {
-                serde_json::to_string(sym)
-                    .map(|s| estimate_tokens(&s))
-                    .unwrap_or(24)
-            },
-            |sym| format!("{} ({}:{})", sym.qualified_name, sym.file, sym.line),
-            |sym| format!("sirius explain {}", sym.qualified_name),
-        );
+        let mut preview_languages = Vec::new();
+        let mut preview_provenance = Vec::new();
+        for sym in &symbols {
+            if !preview_languages.contains(&sym.language) {
+                preview_languages.push(sym.language.clone());
+            }
+            if !preview_provenance.contains(&sym.provenance) {
+                preview_provenance.push(sym.provenance);
+            }
+        }
+
+        let mut report = SigsReport {
+            ok: true,
+            contract: PROTOCOL_VERSION.to_string(),
+            root: ws.root.display().to_string(),
+            scope: display_scope,
+            languages: preview_languages,
+            provenance: preview_provenance,
+            used_tokens: 0,
+            budget_tokens: req.budget,
+            total_symbols,
+            shown_symbols: 0,
+            symbols: Vec::new(),
+            files: req.compact.then(Vec::new),
+            omissions: Vec::new(),
+            incomplete,
+            warnings,
+        };
+        let envelope_tokens = estimate_json_tokens(&report);
+
+        let packed = if req.compact {
+            let mut prev_file: Option<String> = None;
+            let indexed_costs: Vec<(SymbolEntry, usize)> = symbols
+                .into_iter()
+                .map(|sym| {
+                    let entry = format_compact_sig_entry(&sym);
+                    let entry_tokens = estimate_json_tokens(&entry).saturating_add(1);
+                    let header_tokens = if prev_file.as_deref() == Some(sym.file.as_str()) {
+                        0
+                    } else {
+                        prev_file = Some(sym.file.clone());
+                        estimate_tokens(&format!(
+                            r#"{{"file":"{}","language":"{}","entries":[]}},"#,
+                            sym.file,
+                            sym.language.as_str()
+                        ))
+                    };
+                    (sym, entry_tokens.saturating_add(header_tokens))
+                })
+                .collect();
+            let packed_pairs = pack_within_total_budget(
+                indexed_costs,
+                req.budget,
+                envelope_tokens,
+                |(_, cost)| *cost,
+                |(sym, _)| format!("{} ({}:{})", sym.qualified_name, sym.file, sym.line),
+                |(sym, _)| format!("sirius explain {}", sym.qualified_name),
+            );
+            crate::protocol::BudgetedPack {
+                items: packed_pairs.items.into_iter().map(|(s, _)| s).collect(),
+                used_tokens: packed_pairs.used_tokens,
+                budget_tokens: packed_pairs.budget_tokens,
+                omissions: packed_pairs.omissions,
+            }
+        } else {
+            pack_within_total_budget(
+                symbols,
+                req.budget,
+                envelope_tokens,
+                |sym| {
+                    serde_json::to_string(sym)
+                        .map(|s| estimate_tokens(&s))
+                        .unwrap_or(24)
+                },
+                |sym| format!("{} ({}:{})", sym.qualified_name, sym.file, sym.line),
+                |sym| format!("sirius explain {}", sym.qualified_name),
+            )
+        };
 
         let mut languages = Vec::new();
         let mut provenance = Vec::new();
@@ -1256,34 +1358,34 @@ impl SiriusEngine {
             }
         }
 
-        let report = SigsReport {
-            ok: true,
-            contract: PROTOCOL_VERSION.to_string(),
-            root: ws.root.display().to_string(),
-            scope: display_scope,
-            languages,
-            provenance,
-            used_tokens: packed.used_tokens,
-            budget_tokens: packed.budget_tokens,
-            total_symbols,
-            shown_symbols: packed.items.len(),
-            symbols: packed.items,
-            omissions: packed.omissions,
-            incomplete,
-            warnings,
-        };
+        report.languages = languages;
+        report.provenance = provenance;
+        report.used_tokens = packed.used_tokens;
+        report.budget_tokens = packed.budget_tokens;
+        report.shown_symbols = packed.items.len();
+        report.omissions = packed.omissions;
+        if req.compact {
+            report.files = Some(group_compact_sigs(packed.items));
+        } else {
+            report.symbols = packed.items;
+        }
 
+        let (delta_field, delta_keys): (&str, &[&str]) = if req.compact {
+            ("files", &["file"])
+        } else {
+            ("symbols", &["id"])
+        };
         let query_key = format!(
-            "sigs:{:?}:{:?}:{}:{}",
-            report.scope, req.lang, req.include_tests, req.budget
+            "sigs:{:?}:{:?}:{}:{}:{}",
+            report.scope, req.lang, req.include_tests, req.budget, req.compact
         );
         Ok(Self::apply_session(
             &ws,
             session,
             &query_key,
             "sigs",
-            "symbols",
-            &["id"],
+            delta_field,
+            delta_keys,
             report,
         ))
     }
@@ -1344,14 +1446,30 @@ impl SiriusEngine {
         let total_matches = enriched.len();
         Self::verify_workspace_integrity(&ws)?;
 
+        let mut report = ExplainReport {
+            ok: true,
+            contract: PROTOCOL_VERSION.to_string(),
+            root: ws.root.display().to_string(),
+            query: req.query,
+            total_matches,
+            shown_matches: 0,
+            used_tokens: 0,
+            budget_tokens: req.budget,
+            matches: Vec::new(),
+            impact: None,
+            omissions: Vec::new(),
+        };
+        let envelope_tokens = estimate_json_tokens(&report);
+
         let match_budget = if req.with_impact {
             (req.budget / 2).max(200).min(req.budget)
         } else {
             req.budget
         };
-        let mut packed = pack_with_budget(
+        let mut packed = pack_within_total_budget(
             enriched,
             match_budget,
+            envelope_tokens,
             |m| {
                 serde_json::to_string(m)
                     .map(|s| estimate_tokens(&s))
@@ -1406,10 +1524,21 @@ impl SiriusEngine {
                     }
                 }
 
-                let impact_budget = req.budget.saturating_sub(used_tokens).max(200);
-                let impact_packed = pack_with_budget(
+                let mut impact_skeleton = ExplainImpact {
+                    provenance: res.provenance,
+                    cold_start_ms: res.cold_start_ms,
+                    total_references,
+                    affected_files: affected_files_set.into_iter().collect(),
+                    affected_tests: affected_tests_set.into_iter().collect(),
+                    references: Vec::new(),
+                    warnings: res.warnings,
+                };
+                let impact_meta_tokens = estimate_json_tokens(&impact_skeleton);
+                let base_tokens = used_tokens.saturating_add(impact_meta_tokens);
+                let impact_packed = pack_within_total_budget(
                     res.references,
-                    impact_budget,
+                    req.budget,
+                    base_tokens,
                     |r| {
                         serde_json::to_string(r)
                             .map(|s| estimate_tokens(&s))
@@ -1418,34 +1547,18 @@ impl SiriusEngine {
                     |r| format!("{}:{}", r.file, r.line),
                     |r| format!("inspect {}:{}", r.file, r.line),
                 );
-                used_tokens += impact_packed.used_tokens;
+                used_tokens = impact_packed.used_tokens;
                 omissions.extend(impact_packed.omissions);
-
-                impact = Some(ExplainImpact {
-                    provenance: res.provenance,
-                    cold_start_ms: res.cold_start_ms,
-                    total_references,
-                    affected_files: affected_files_set.into_iter().collect(),
-                    affected_tests: affected_tests_set.into_iter().collect(),
-                    references: impact_packed.items,
-                    warnings: res.warnings,
-                });
+                impact_skeleton.references = impact_packed.items;
+                impact = Some(impact_skeleton);
             }
         }
 
-        let report = ExplainReport {
-            ok: true,
-            contract: PROTOCOL_VERSION.to_string(),
-            root: ws.root.display().to_string(),
-            query: req.query,
-            total_matches,
-            shown_matches: packed.items.len(),
-            used_tokens,
-            budget_tokens: req.budget,
-            matches: packed.items,
-            impact,
-            omissions,
-        };
+        report.shown_matches = packed.items.len();
+        report.used_tokens = used_tokens;
+        report.matches = packed.items;
+        report.impact = impact;
+        report.omissions = omissions;
 
         let query_key = format!(
             "explain:{}:{:?}:{}:{}:{}",
@@ -1630,16 +1743,59 @@ impl SiriusEngine {
             let _ = sess.save(&ws.root);
         }
 
+        let targeted_check = req.package_only || !req.packages.is_empty();
+        let (status, ok) = if !invocation_errors.is_empty() {
+            ("invocation_failed", false)
+        } else if checked_languages.is_empty() || (targeted_check && selected_targets.is_empty()) {
+            if targeted_check && selected_targets.is_empty() && warnings.is_empty() {
+                warnings.push(
+                    "targeted package check (--package-only / --package) matched zero packages"
+                        .to_string(),
+                );
+            }
+            ("no_targets", false)
+        } else if error_count > 0 {
+            ("failed", false)
+        } else {
+            ("passed", true)
+        };
+
+        let mut report = CheckReport {
+            ok,
+            status: status.to_string(),
+            contract: PROTOCOL_VERSION.to_string(),
+            root: ws.root.display().to_string(),
+            languages: checked_languages,
+            duration_ms: start.elapsed().as_millis() as u64,
+            snapshot_id,
+            error_count,
+            warning_count,
+            shown_diagnostics: 0,
+            used_tokens: 0,
+            budget_tokens: req.budget,
+            delta,
+            selected_targets,
+            warnings,
+            invocation_errors,
+            diagnostics: Vec::new(),
+            attached_signatures: Vec::new(),
+            omissions: Vec::new(),
+            artifact_ref,
+        };
+        let envelope_tokens = estimate_json_tokens(&report);
+        let content_budget = req.budget.saturating_sub(envelope_tokens);
         let sig_budget = if display_candidates.is_empty() {
             0
         } else {
-            (req.budget * 3) / 10
+            (content_budget * 3) / 10
         };
-        let diag_budget = req.budget.saturating_sub(sig_budget);
+        let diag_total_budget = req.budget.saturating_sub(sig_budget);
+        let artifact_hint = report.artifact_ref.clone();
 
-        let packed = pack_with_budget(
+        let packed = pack_within_total_budget(
             display_candidates,
-            diag_budget,
+            diag_total_budget,
+            envelope_tokens,
             |d| {
                 serde_json::to_string(d)
                     .map(|s| estimate_tokens(&s))
@@ -1654,7 +1810,7 @@ impl SiriusEngine {
                     d.code.as_deref().unwrap_or("")
                 )
             },
-            |_| format!("read {artifact_ref}"),
+            |_| format!("read {artifact_hint}"),
         );
 
         let attached_signatures = if !packed.items.is_empty() && sig_budget > 0 {
@@ -1685,45 +1841,12 @@ impl SiriusEngine {
             })
             .sum();
 
-        let targeted_check = req.package_only || !req.packages.is_empty();
-        let (status, ok) = if !invocation_errors.is_empty() {
-            ("invocation_failed", false)
-        } else if checked_languages.is_empty() || (targeted_check && selected_targets.is_empty()) {
-            if targeted_check && selected_targets.is_empty() && warnings.is_empty() {
-                warnings.push(
-                    "targeted package check (--package-only / --package) matched zero packages"
-                        .to_string(),
-                );
-            }
-            ("no_targets", false)
-        } else if error_count > 0 {
-            ("failed", false)
-        } else {
-            ("passed", true)
-        };
-
-        Ok(CheckReport {
-            ok,
-            status: status.to_string(),
-            contract: PROTOCOL_VERSION.to_string(),
-            root: ws.root.display().to_string(),
-            languages: checked_languages,
-            duration_ms: start.elapsed().as_millis() as u64,
-            snapshot_id,
-            error_count,
-            warning_count,
-            shown_diagnostics: packed.items.len(),
-            used_tokens: packed.used_tokens + attached_tokens,
-            budget_tokens: req.budget,
-            delta,
-            selected_targets,
-            warnings,
-            invocation_errors,
-            diagnostics: packed.items,
-            attached_signatures,
-            omissions: packed.omissions,
-            artifact_ref,
-        })
+        report.shown_diagnostics = packed.items.len();
+        report.used_tokens = packed.used_tokens.saturating_add(attached_tokens);
+        report.diagnostics = packed.items;
+        report.attached_signatures = attached_signatures;
+        report.omissions = packed.omissions;
+        Ok(report)
     }
 
     pub fn trust(
@@ -1864,18 +1987,6 @@ impl SiriusEngine {
                 .or_insert(0) += 1;
         }
 
-        let packed = pack_with_budget(
-            findings,
-            req.budget,
-            |f| {
-                serde_json::to_string(f)
-                    .map(|s| estimate_tokens(&s))
-                    .unwrap_or(28)
-            },
-            |f| format!("{} {}:{}", f.category.as_str(), f.file, f.line),
-            |f| format!("sirius trust {}", f.file),
-        );
-
         let incomplete = !warnings.is_empty();
         let changed_unscanned_files: Vec<String> = changed_unscanned_set.into_iter().collect();
         let gate_failed = req.fail_on_hazards
@@ -1885,7 +1996,7 @@ impl SiriusEngine {
                 } else {
                     added_count > 0 || existing_count > 0
                 });
-        let report = TrustReport {
+        let mut report = TrustReport {
             ok: !gate_failed,
             contract: PROTOCOL_VERSION.to_string(),
             root: ws.root.display().to_string(),
@@ -1893,11 +2004,11 @@ impl SiriusEngine {
             added_count,
             existing_count,
             by_category,
-            shown_findings: packed.items.len(),
-            used_tokens: packed.used_tokens,
-            budget_tokens: packed.budget_tokens,
-            findings: packed.items,
-            omissions: packed.omissions,
+            shown_findings: 0,
+            used_tokens: 0,
+            budget_tokens: req.budget,
+            findings: Vec::new(),
+            omissions: Vec::new(),
             incomplete,
             skipped_symlinks,
             excluded_dirs_with_sources,
@@ -1907,6 +2018,25 @@ impl SiriusEngine {
                 "Trust findings are advisory authority/hazard signals for human review, not a formal safety proof."
                     .to_string(),
         };
+        let envelope_tokens = estimate_json_tokens(&report);
+
+        let packed = pack_within_total_budget(
+            findings,
+            req.budget,
+            envelope_tokens,
+            |f| {
+                serde_json::to_string(f)
+                    .map(|s| estimate_tokens(&s))
+                    .unwrap_or(28)
+            },
+            |f| format!("{} {}:{}", f.category.as_str(), f.file, f.line),
+            |f| format!("sirius trust {}", f.file),
+        );
+        report.shown_findings = packed.items.len();
+        report.used_tokens = packed.used_tokens;
+        report.budget_tokens = packed.budget_tokens;
+        report.findings = packed.items;
+        report.omissions = packed.omissions;
 
         let duration_ms = start.elapsed().as_millis() as u64;
         let query_key = format!(
@@ -2036,10 +2166,12 @@ impl SiriusEngine {
             omissions: Vec::new(),
             warnings: res.warnings,
         };
+        let envelope_tokens = estimate_json_tokens(&report);
         if req.compact {
-            let packed = pack_with_budget(
+            let packed = pack_within_total_budget(
                 group_impact_references(res.references),
                 req.budget,
+                envelope_tokens,
                 |group| estimate_tokens(&serde_json::to_string(group).unwrap_or_default()),
                 |group| {
                     format!(
@@ -2056,9 +2188,10 @@ impl SiriusEngine {
             report.reference_groups = Some(packed.items);
             report.omissions = packed.omissions;
         } else {
-            let packed = pack_with_budget(
+            let packed = pack_within_total_budget(
                 res.references,
                 req.budget,
+                envelope_tokens,
                 |r| {
                     serde_json::to_string(r)
                         .map(|s| estimate_tokens(&s))
@@ -2139,9 +2272,25 @@ impl SiriusEngine {
         holes.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.line.cmp(&b.line)));
 
         let total_holes = holes.len();
-        let packed = pack_with_budget(
+        let incomplete = !warnings.is_empty();
+        let mut report = HolesReport {
+            ok: true,
+            contract: PROTOCOL_VERSION.to_string(),
+            root: ws.root.display().to_string(),
+            total_holes,
+            shown_holes: 0,
+            used_tokens: 0,
+            budget_tokens: req.budget,
+            holes: Vec::new(),
+            omissions: Vec::new(),
+            incomplete,
+            warnings,
+        };
+        let envelope_tokens = estimate_json_tokens(&report);
+        let packed = pack_within_total_budget(
             holes,
             req.budget,
+            envelope_tokens,
             |h| {
                 serde_json::to_string(h)
                     .map(|s| estimate_tokens(&s))
@@ -2150,21 +2299,11 @@ impl SiriusEngine {
             |h| format!("{}:{} ({})", h.file, h.line, h.kind),
             |h| format!("sirius holes {}", h.file),
         );
-
-        let incomplete = !warnings.is_empty();
-        let report = HolesReport {
-            ok: true,
-            contract: PROTOCOL_VERSION.to_string(),
-            root: ws.root.display().to_string(),
-            total_holes,
-            shown_holes: packed.items.len(),
-            used_tokens: packed.used_tokens,
-            budget_tokens: packed.budget_tokens,
-            holes: packed.items,
-            omissions: packed.omissions,
-            incomplete,
-            warnings,
-        };
+        report.shown_holes = packed.items.len();
+        report.used_tokens = packed.used_tokens;
+        report.budget_tokens = packed.budget_tokens;
+        report.holes = packed.items;
+        report.omissions = packed.omissions;
 
         let query_key = format!(
             "holes:{:?}:{:?}:{}:{}",
@@ -2334,18 +2473,6 @@ impl SiriusEngine {
             let _ = sess.save(&ws.root);
         }
 
-        let packed = pack_with_budget(
-            display_failures,
-            req.budget,
-            |f| {
-                serde_json::to_string(f)
-                    .map(|s| estimate_tokens(&s))
-                    .unwrap_or(32)
-            },
-            |f| f.name.clone(),
-            |_| format!("read {artifact_ref}"),
-        );
-
         let (status, ok) = if failed > 0 {
             ("failed", false)
         } else if selected_targets.is_empty() {
@@ -2364,7 +2491,7 @@ impl SiriusEngine {
             ("passed", true)
         };
 
-        Ok(TestReport {
+        let mut report = TestReport {
             ok,
             status: status.to_string(),
             contract: PROTOCOL_VERSION.to_string(),
@@ -2379,10 +2506,27 @@ impl SiriusEngine {
             ignored,
             delta,
             warnings,
-            failures: packed.items,
-            omissions: packed.omissions,
+            failures: Vec::new(),
+            omissions: Vec::new(),
             artifact_ref,
-        })
+        };
+        let envelope_tokens = estimate_json_tokens(&report);
+        let artifact_hint = report.artifact_ref.clone();
+        let packed = pack_within_total_budget(
+            display_failures,
+            req.budget,
+            envelope_tokens,
+            |f| {
+                serde_json::to_string(f)
+                    .map(|s| estimate_tokens(&s))
+                    .unwrap_or(32)
+            },
+            |f| f.name.clone(),
+            |_| format!("read {artifact_hint}"),
+        );
+        report.failures = packed.items;
+        report.omissions = packed.omissions;
+        Ok(report)
     }
 
     pub fn profile(
@@ -2473,18 +2617,6 @@ impl SiriusEngine {
             *by_rule.entry(f.rule.clone()).or_insert(0) += 1;
         }
 
-        let packed = pack_with_budget(
-            findings,
-            req.budget,
-            |f| {
-                serde_json::to_string(f)
-                    .map(|s| estimate_tokens(&s))
-                    .unwrap_or(28)
-            },
-            |f| format!("{} {}:{}", f.rule, f.file, f.line.unwrap_or(0)),
-            |f| format!("inspect {}:{}", f.file, f.line.unwrap_or(1)),
-        );
-
         let cfg_path = ws
             .has_rel_regular_file(Path::new(".sirius.toml"))
             .unwrap_or(false)
@@ -2498,7 +2630,7 @@ impl SiriusEngine {
             "passed"
         };
 
-        let report = ProfileReport {
+        let mut report = ProfileReport {
             ok: status == "passed",
             status: status.to_string(),
             contract: PROTOCOL_VERSION.to_string(),
@@ -2507,12 +2639,30 @@ impl SiriusEngine {
             config_path: cfg_path,
             violation_count,
             by_rule,
-            shown_findings: packed.items.len(),
-            used_tokens: packed.used_tokens,
-            budget_tokens: packed.budget_tokens,
-            findings: packed.items,
-            omissions: packed.omissions,
+            shown_findings: 0,
+            used_tokens: 0,
+            budget_tokens: req.budget,
+            findings: Vec::new(),
+            omissions: Vec::new(),
         };
+        let envelope_tokens = estimate_json_tokens(&report);
+        let packed = pack_within_total_budget(
+            findings,
+            req.budget,
+            envelope_tokens,
+            |f| {
+                serde_json::to_string(f)
+                    .map(|s| estimate_tokens(&s))
+                    .unwrap_or(28)
+            },
+            |f| format!("{} {}:{}", f.rule, f.file, f.line.unwrap_or(0)),
+            |f| format!("inspect {}:{}", f.file, f.line.unwrap_or(1)),
+        );
+        report.shown_findings = packed.items.len();
+        report.used_tokens = packed.used_tokens;
+        report.budget_tokens = packed.budget_tokens;
+        report.findings = packed.items;
+        report.omissions = packed.omissions;
         Ok((report, start.elapsed().as_millis() as u64))
     }
 

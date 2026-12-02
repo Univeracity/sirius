@@ -709,6 +709,19 @@ fn mcp_exercises_all_eleven_tools_and_session_cache_over_rust_and_go() {
     assert!(!err);
     assert_eq!(s4["shown_symbols"], 5);
 
+    let (s_compact, err) = client.call_tool(
+        "sirius_sigs",
+        json!({ "lang": "rust", "compact": true, "fresh": true }),
+    );
+    assert!(!err, "compact sirius_sigs via MCP failed: {s_compact}");
+    assert_eq!(s_compact["shown_symbols"], 5);
+    let files = s_compact["files"].as_array().expect("compact files array");
+    assert!(!files.is_empty());
+    assert!(files
+        .iter()
+        .flat_map(|f| f["entries"].as_array().into_iter().flatten())
+        .any(|e| e.as_str().unwrap_or("").contains("compute_alpha")));
+
     // 4. sirius_explain (Go with_impact + strict_provenance -> compiler_verified + file_sha256)
     let (exp, err) = client.call_tool(
         "sirius_explain",

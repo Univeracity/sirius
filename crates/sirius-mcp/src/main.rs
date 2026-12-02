@@ -54,6 +54,7 @@ fn tool_definitions() -> Value {
                     "budget": { "type": "integer", "description": "Token budget (default 1500)" },
                     "lang": { "type": "string", "description": "Language filter (e.g. rust, go, or external adapter id)" },
                     "include_tests": { "type": "boolean" },
+                    "compact": { "type": "boolean", "description": "Group signatures by file as compact lines to reduce token overhead" },
                     "fresh": { "type": "boolean", "description": "Bypass session unchanged-elision/delta cache for full output" }
                 }
             }
@@ -506,6 +507,7 @@ fn execute_tool_call(
                 budget: get_usize(args, "budget").unwrap_or(DEFAULT_SIGS_BUDGET),
                 lang,
                 include_tests: get_bool(args, "include_tests"),
+                compact: get_bool(args, "compact"),
             };
             match engine.sigs(effective_root, req, &session) {
                 Ok(out) => match out.to_json_string() {

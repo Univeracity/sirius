@@ -2,6 +2,12 @@
 
 All notable changes to Sirius are documented in this file.
 
+## [0.2.1] - 2026-12-02
+
+### Changed
+- **Honest total-response token budgeting & compact omission summaries (`crates/sirius-core/src/budget.rs`, `engine.rs`):** Collapsed multi-item `omissions` arrays from up to 13 verbose entries down to a single compact summary entry (preserving uniform `fetch_command` hints such as artifact log paths on `check`/`test`) and accounted for fixed response-envelope and omission tokens inside `--budget` across all 8 budgeted commands (`sigs`, `explain`, `check`, `trust`, `impact`, `holes`, `test`, `profile`). Omitted empty `omissions` arrays on `SigsReport` and `ExplainReport` to match the other reports.
+- **Compact file-grouped `sigs` (`--compact` / MCP `compact: true`) & `--text` output flag:** Added `sigs --compact` (and MCP `sirius_sigs` `compact: true`) returning file-grouped compact signature lines (`files: [{file, language, entries}]`), packing ~4× more symbols per JSON token budget. Added `--text` / `--format text` / `SIRIUS_FORMAT=text` (keeping `--human` / `human` as backwards-compatible aliases) and switched `sigs --text` / `--human` to compact budgeting so text output fills the requested token budget.
+
 ## [0.2.0] - 2026-12-02
 
 ### Added

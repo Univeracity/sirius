@@ -186,6 +186,13 @@ pub struct SymbolEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SigsFileGroup {
+    pub file: String,
+    pub language: Language,
+    pub entries: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SigsReport {
     pub ok: bool,
     pub contract: String,
@@ -199,6 +206,9 @@ pub struct SigsReport {
     pub total_symbols: usize,
     pub shown_symbols: usize,
     pub symbols: Vec<SymbolEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<SigsFileGroup>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omissions: Vec<OmissionEntry>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub incomplete: bool,
@@ -242,6 +252,7 @@ pub struct ExplainReport {
     pub matches: Vec<ExplainMatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impact: Option<ExplainImpact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omissions: Vec<OmissionEntry>,
 }
 

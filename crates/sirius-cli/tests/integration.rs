@@ -6612,3 +6612,89 @@ for line in sys.stdin:
 
     let _ = fs::remove_dir_all(&mock_ws);
 }
+
+#[test]
+fn end_to_end_budget_respects_total_json_tokens_compact_omissions_and_compact_sigs() {
+    let ws = temp_workspace("budget_compact_omissions");
+    write_file(
+        &ws,
+        "Cargo.toml",
+        "[package]\nname = \"bigapi\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let mut lib_rs = String::new();
+    for i in 0..60 {
+        lib_rs.push_str(&format!(
+            "/// Computes metric number {i} over the input slice.\npub fn compute_metric_{i:02}(input: &[u64], scale: u64) -> u64 {{ input.len() as u64 + scale + {i} }}\n\n"
+        ));
+    }
+    write_file(&ws, "src/lib.rs", &lib_rs);
+
+    // 1. Default JSON sigs with tight budget: stays within budget + emits only 1 summary omission.
+    let out = run_sirius(&ws, &["sigs", "--lang", "rust", "--budget", "600"]);
+    assert!(
+        out.status.success(),
+        "sigs failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let est_tokens = raw.chars().count().div_ceil(4);
+    assert!(
+        est_tokens <= 620,
+        "expected total JSON tokens near/under 600, got ~{est_tokens} ({} bytes): {raw}",
+        raw.len()
+    );
+    let v: Value = serde_json::from_str(&raw).expect("valid sigs JSON");
+    assert_eq!(v["total_symbols"], 60);
+    let shown_default = v["shown_symbols"].as_u64().unwrap();
+    assert!((1..60).contains(&shown_default));
+    let omissions = v["omissions"].as_array().expect("summary omission array");
+    assert_eq!(
+        omissions.len(),
+        1,
+        "omissions should collapse to 1 compact summary entry, got: {omissions:?}"
+    );
+    assert!(omissions[0]["item"]
+        .as_str()
+        .unwrap_or("")
+        .contains("omitted item(s)"));
+
+    // 2. Compact JSON sigs packs substantially more symbols inside the exact same budget.
+    let compact_out = run_sirius(
+        &ws,
+        &["sigs", "--lang", "rust", "--compact", "--budget", "600"],
+    );
+    assert!(compact_out.status.success());
+    let compact_raw = String::from_utf8_lossy(&compact_out.stdout);
+    let compact_tokens = compact_raw.chars().count().div_ceil(4);
+    assert!(
+        compact_tokens <= 620,
+        "expected compact JSON tokens near/under 600, got ~{compact_tokens}: {compact_raw}"
+    );
+    let cv: Value = serde_json::from_str(&compact_raw).expect("valid compact sigs JSON");
+    let shown_compact = cv["shown_symbols"].as_u64().unwrap();
+    assert!(
+        shown_compact > shown_default * 2,
+        "expected compact sigs ({shown_compact}) to fit >2x more symbols than verbose JSON ({shown_default})"
+    );
+    let files = cv["files"].as_array().expect("compact files array");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["file"], "src/lib.rs");
+    assert_eq!(
+        files[0]["entries"].as_array().unwrap().len() as u64,
+        shown_compact
+    );
+
+    // 3. Human sigs uses compact budgeting rather than stopping at verbose-JSON symbol counts.
+    let human_out = run_sirius(
+        &ws,
+        &["sigs", "--lang", "rust", "--budget", "600", "--human"],
+    );
+    assert!(human_out.status.success());
+    let human_text = String::from_utf8_lossy(&human_out.stdout);
+    assert!(
+        human_text.contains(&format!("({shown_compact}/60 symbols")),
+        "expected --human to pack compactly ({shown_compact}/60), got:\n{human_text}"
+    );
+
+    let _ = fs::remove_dir_all(&ws);
+}
