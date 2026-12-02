@@ -16,36 +16,78 @@ Give coding agents the API signatures, resolved callers, and compiler diagnostic
 
 ## Try Sirius
 
-From a checkout on Linux or macOS, install with stable Rust and Go 1.22 or newer. Put `~/.local/bin` on your `PATH`. The installer uses `rustup` to add `rust-analyzer` when needed.
+On Linux or macOS, install from [crates.io](https://crates.io/crates/sirius-cli) (requires stable Rust; add `rust-analyzer` for Rust semantic lookups and Go 1.22+ for Go workspaces) or grab prebuilt archives from [GitHub Releases](https://github.com/Univeracity/sirius/releases):
 
 ```bash
-bash scripts/install-local.sh
+cargo install sirius-cli sirius-mcp --locked   # or: cargo binstall sirius-cli
 sirius demo
 ```
 
-The demo creates a temporary Rust and Go workspace and shows a compact API map, a caller lookup, and a review report. Pass `--keep` to keep the demo workspace. Prebuilt archives are published on [GitHub Releases](https://github.com/Univeracity/sirius/releases) starting with `v0.2.0`, or you can install from source as above.
+`sirius-cli` installs `sirius`; `sirius-mcp` installs the optional MCP server. `sirius demo` creates a temporary Rust and Go workspace and shows a compact API map, a caller lookup, and a review report (pass `--keep` to inspect the files).
 
 <!-- GitHub gives even table rows a theme-aware background. The empty first row keeps each expanded body in a single shaded cell. -->
 <details>
-<summary>Install just the binaries you need</summary>
+<summary>Install from a checkout and toolchain notes</summary>
 
 <table width="100%">
 <tr></tr>
 <tr><td>
 
-From a Sirius checkout:
+From a Sirius checkout (installs `sirius`, `sirius-mcp`, and `sirius-go-helper` into `~/.local/bin` and adds `rust-analyzer` via `rustup` when needed):
+
+```bash
+bash scripts/install-local.sh
+```
+
+Or build individual crates from a checkout:
 
 ```bash
 cargo install --path crates/sirius-cli --locked
 cargo install --path crates/sirius-mcp --locked
 ```
 
-The first command installs `sirius`. The second installs the optional MCP server. With a direct Cargo install, provide `rust-analyzer` separately for Rust semantic lookups. For Go, Sirius can build its bundled helper on demand. Use a Go toolchain that supports the target repository, including when building the helper used for type checking.
+With a Cargo or binary install, provide `rust-analyzer` separately (for example `rustup component add rust-analyzer`) for Rust semantic lookups. For Go, Sirius builds its bundled helper on demand when not already on `PATH`. Use a Go toolchain that supports the target repository, including when building the helper used for type checking.
 
 </td></tr>
 </table>
 
 </details>
+
+## What it looks like
+
+Compact, compiler-verified Go caller lookup on `spf13/cobra`:
+
+```text
+$ sirius impact Command.Find --lang go --strict-provenance --compact --human
+sirius impact cobra.Command.Find (command.go:757) [CompilerVerified] refs=11/11 files=4 tests=2
+  command.go Command.ExecuteC [1123:23]
+  command.go Command.InitDefaultHelpCmd [1276:27, 1294:27]
+  command_test.go [test] TestFind [2866:32]
+  completions.go Command.InitDefaultCompletionCmd [792:29]
+  completions.go Command.getCompletions [343:38]
+  completions.go Command.initCompleteCmd [297:22]
+  completions_test.go [test] TestDefaultCompletionCmd [2549:32, 2563:32, 2579:32, 2594:28]
+```
+
+Token-budgeted Rust API map on `BurntSushi/ripgrep`:
+
+```text
+$ sirius --scope crates/searcher/src/searcher sigs --budget 700 --lang rust --human
+sirius sigs (7/119 symbols, ~690/700 tokens) [root: ~/src/ripgrep]
+
+crates/searcher/src/searcher/mmap.rs:
+  L13: pub struct MmapChoice  // Controls the strategy used for determining when to use memory maps.
+  L22: impl Default for MmapChoice { fn default() -> MmapChoice }
+  L49: impl MmapChoice { pub unsafe fn auto() -> MmapChoice }  // Use memory maps when they are believed to be advantageous.
+  L54: impl MmapChoice { pub fn never() -> MmapChoice }  // Never use memory maps, no matter what. This is the default.
+
+crates/searcher/src/searcher/mod.rs:
+  L55: pub struct BinaryDetection  // The behavior of binary detection while searching.
+  L62: impl BinaryDetection { pub fn none() -> BinaryDetection }  // No binary detection is performed. Data reported by the searcher may
+  L127: pub struct Encoding  // An encoding to use when searching.
+
+Omitted 112 symbol(s) due to budget. Narrow with a path scope or `sirius explain <symbol>`.
+```
 
 ## Use Sirius in a repository
 
