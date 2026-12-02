@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import readline from "node:readline";
 import { ADAPTER_VERSION, PROTOCOL, iterTsSources, parseRelSegments } from "./fs.js";
+import { collectSymbols } from "./sigs.js";
 
 const HANDSHAKE = {
   ok: true,
@@ -83,7 +84,6 @@ function runWalk(req: AdapterRequest): {
     onlyFile: onlyFile ?? null,
   });
 
-  // G0: consume walk to populate counters; discard sources until G1.
   for (const _ of sources) {
     /* drain */
   }
@@ -101,18 +101,35 @@ export function handle(req: AdapterRequest): Record<string, unknown> {
   }
 
   try {
+    const root = typeof req.root === "string" ? req.root : ".";
+    const includeTests = Boolean(req.include_tests);
+
     if (op === "sigs") {
       validateScopeField(req.scope);
-      const { warnings } = runWalk(req);
-      return { ok: true, symbols: [], warnings };
+      const { symbols, warnings } = collectSymbols({
+        root,
+        scope: req.scope ?? null,
+        includeTests,
+        includeMethods: false,
+        onlyFile: null,
+      });
+      return { ok: true, symbols, warnings };
     }
     if (op === "lookup") {
       validateScopeField(req.scope);
-      if (req.file !== undefined && req.file !== null) {
-        validateFileField(req.file);
+      const onlyFile =
+        typeof req.file === "string" ? req.file : req.file === null ? null : null;
+      if (onlyFile !== null) {
+        validateFileField(onlyFile);
       }
-      const { warnings } = runWalk(req);
-      return { ok: true, symbols: [], warnings };
+      const { symbols, warnings } = collectSymbols({
+        root,
+        scope: req.scope ?? null,
+        includeTests,
+        includeMethods: true,
+        onlyFile,
+      });
+      return { ok: true, symbols, warnings };
     }
     if (op === "trust") {
       const { state, warnings } = runWalk(req);

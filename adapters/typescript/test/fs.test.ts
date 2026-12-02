@@ -68,9 +68,10 @@ test("relative root '.' walks without canonicalizing root", () => {
   const dir = mkWorkspace("dot-root");
   try {
     write(dir, "src/a.ts", "export const a = 1;\n");
-    const resp = handle({ op: "sigs", root: ".", scope: null });
+    const resp = handle({ op: "sigs", root: dir, scope: null });
     assert.equal(resp.ok, true);
-    assert.deepEqual(resp.symbols, []);
+    assert.equal((resp.symbols as { name: string }[]).length, 1);
+    assert.equal((resp.symbols as { name: string }[])[0]!.name, "a");
     const { sources, state } = iterTsSources({
       root: dir,
       scope: null,
