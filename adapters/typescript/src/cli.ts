@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
+import { runCheck } from "./check.js";
 import { ADAPTER_VERSION, PROTOCOL, parseRelSegments } from "./fs.js";
 import { collectHoles } from "./holes.js";
 import { collectSymbols } from "./sigs.js";
@@ -14,7 +15,7 @@ const HANDSHAKE = {
   version: ADAPTER_VERSION,
   detect_files: ["tsconfig.json"],
   detect_extensions: [".ts", ".tsx", ".mts", ".cts"],
-  capabilities: ["sigs", "lookup", "trust", "holes"],
+  capabilities: ["sigs", "lookup", "trust", "holes", "check"],
 } as const;
 
 export type AdapterRequest = {
@@ -25,6 +26,10 @@ export type AdapterRequest = {
   file?: string | null;
   extra_files?: unknown;
   scan_vendor?: boolean;
+  offline?: boolean;
+  scopes?: unknown;
+  package_only?: boolean;
+  packages?: unknown;
 };
 
 function validateScopeField(scope: unknown): void {
@@ -61,6 +66,50 @@ function validateExtraFiles(extra: unknown): string[] {
     parseRelSegments(item, "extra_files");
   }
   return extra;
+}
+
+function packagesField(value: unknown): string[] {
+  if (value === null || value === undefined) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    throw new Error("packages must be an array");
+  }
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") {
+      throw new Error("packages must contain only strings");
+    }
+    const trimmed = item.trim();
+    if (!trimmed) {
+      continue;
+    }
+    if (
+      trimmed.includes("/") &&
+      !trimmed.startsWith("@") &&
+      !trimmed.includes(":")
+    ) {
+      parseRelSegments(trimmed.replace(/^\.\//, ""), "packages");
+    }
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function stringArrayField(value: unknown, label: string): string[] {
+  if (value === null || value === undefined) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    throw new Error(`${label} must be an array`);
+  }
+  for (const item of value) {
+    if (typeof item !== "string") {
+      throw new Error(`${label} must contain only strings`);
+    }
+    parseRelSegments(item, label);
+  }
+  return value;
 }
 
 export function handle(req: AdapterRequest): Record<string, unknown> {
@@ -121,6 +170,18 @@ export function handle(req: AdapterRequest): Record<string, unknown> {
         includeTests,
         scanVendor: Boolean(req.scan_vendor),
       });
+    }
+    if (op === "check") {
+      const packages = packagesField(req.packages);
+      return {
+        ...runCheck({
+          root,
+          offline: Boolean(req.offline),
+          scopes: stringArrayField(req.scopes, "scopes"),
+          packageOnly: Boolean(req.package_only),
+          packages,
+        }),
+      };
     }
     return { ok: false, message: `unsupported op: ${op}` };
   } catch (exc) {
