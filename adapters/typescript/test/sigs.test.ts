@@ -317,3 +317,129 @@ test("mode 000 unreadable file is reported in warnings", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+test("multiline exported function signature is collapsed", () => {
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "multi.ts",
+      `export function multilineFn(
+  first: string,
+  second: number,
+): boolean {
+  return true;
+}
+`,
+    );
+    const { symbols } = collectSymbols({
+      root: dir,
+      includeTests: false,
+      includeMethods: false,
+    });
+    const sym = symbols.find((s) => s.name === "multilineFn");
+    assert.ok(sym, "expected multilineFn");
+    assert.match(sym!.signature, /first: string/);
+    assert.match(sym!.signature, /second: number/);
+    assert.match(sym!.signature, /: boolean/);
+    assert.ok(!sym!.signature.includes("\n"));
+    assert.ok(!sym!.signature.endsWith("("));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("multiline TSX component props collapse in signature", () => {
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "Component.tsx",
+      `export function AssetPreview({
+  asset,
+  label,
+}: {
+  asset: string;
+  label: string;
+}): JSX.Element | null {
+  return null;
+}
+`,
+    );
+    const { symbols } = collectSymbols({
+      root: dir,
+      includeTests: false,
+      includeMethods: false,
+    });
+    const sym = symbols.find((s) => s.name === "AssetPreview");
+    assert.ok(sym, "expected AssetPreview");
+    assert.match(sym!.signature, /asset/);
+    assert.match(sym!.signature, /label/);
+    assert.match(sym!.signature, /JSX\.Element \| null/);
+    assert.ok(!sym!.signature.includes("\n"));
+    assert.ok(!sym!.signature.endsWith("("));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("multiline class method signature is collapsed", () => {
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "klass.ts",
+      `export class Worker {
+  run(
+    id: string,
+    retries: number,
+  ): Promise<void> {
+    return Promise.resolve();
+  }
+}
+`,
+    );
+    const { symbols } = collectSymbols({
+      root: dir,
+      includeTests: true,
+      includeMethods: true,
+    });
+    const sym = symbols.find((s) => s.kind === "method" && s.name === "run");
+    assert.ok(sym, "expected run method");
+    assert.match(sym!.signature, /id: string/);
+    assert.match(sym!.signature, /retries: number/);
+    assert.match(sym!.signature, /Promise<void>/);
+    assert.ok(!sym!.signature.includes("\n"));
+    assert.ok(!sym!.signature.endsWith("("));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("multiline arrow function signature is collapsed", () => {
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "arrow.ts",
+      `export const multilineArrow = (
+  x: number,
+  y: string,
+): void => {};
+`,
+    );
+    const { symbols } = collectSymbols({
+      root: dir,
+      includeTests: false,
+      includeMethods: false,
+    });
+    const sym = symbols.find((s) => s.name === "multilineArrow");
+    assert.ok(sym, "expected multilineArrow");
+    assert.match(sym!.signature, /x: number/);
+    assert.match(sym!.signature, /y: string/);
+    assert.match(sym!.signature, /: void/);
+    assert.ok(!sym!.signature.includes("\n"));
+    assert.ok(!sym!.signature.endsWith("("));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -109,10 +109,126 @@ function declVisibility(node: ts.Node): Visibility {
   return hasExportModifier(node) ? "public" : "private";
 }
 
+const SIGNATURE_MAX = 240;
+
+function openBraceStart(node: ts.Node, sourceFile: ts.SourceFile): number | undefined {
+  for (const child of node.getChildren()) {
+    if (child.kind === ts.SyntaxKind.OpenBraceToken) {
+      return child.getStart(sourceFile);
+    }
+  }
+  return undefined;
+}
+
+function balanceOpeningParens(s: string): string {
+  let depth = 0;
+  let lastBalanced = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "(") {
+      depth++;
+    } else if (ch === ")") {
+      depth--;
+      if (depth === 0) {
+        lastBalanced = i + 1;
+      }
+    }
+  }
+  if (depth <= 0) {
+    return s;
+  }
+  if (lastBalanced > 0) {
+    return s.slice(0, lastBalanced).trimEnd();
+  }
+  return s.trimEnd();
+}
+
+function normalizeSignatureHeader(raw: string): string {
+  let s = raw.replace(/\s+/g, " ").trim();
+  s = s.replace(/\(\s+/g, "(").replace(/\s+\)/g, ")");
+  if (s.endsWith(";")) {
+    s = s.slice(0, -1).trimEnd();
+  }
+  if (s.length > SIGNATURE_MAX) {
+    s = s.slice(0, SIGNATURE_MAX).trimEnd();
+    s = balanceOpeningParens(s);
+    if (s.length > SIGNATURE_MAX) {
+      s = s.slice(0, SIGNATURE_MAX - 1).trimEnd() + "…";
+      s = balanceOpeningParens(s);
+    } else if (!s.endsWith("…")) {
+      s = s + "…";
+    }
+  } else {
+    s = balanceOpeningParens(s);
+  }
+  return s;
+}
+
+function declarationHeaderEnd(node: ts.Node, sourceFile: ts.SourceFile): number {
+  if (ts.isVariableDeclaration(node)) {
+    const init = node.initializer;
+    if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
+      return declarationHeaderEnd(init, sourceFile);
+    }
+    return node.end;
+  }
+  if (
+    ts.isFunctionDeclaration(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isConstructorDeclaration(node) ||
+    ts.isFunctionExpression(node)
+  ) {
+    const body = node.body;
+    if (body) {
+      return body.getStart(sourceFile);
+    }
+    return node.end;
+  }
+  if (ts.isArrowFunction(node)) {
+    if (ts.isBlock(node.body)) {
+      return node.body.getStart(sourceFile);
+    }
+    const gt = node.equalsGreaterThanToken;
+    return gt ? gt.getStart(sourceFile) : node.body.getStart(sourceFile);
+  }
+  if (ts.isGetAccessor(node) || ts.isSetAccessor(node)) {
+    if (node.body) {
+      return node.body.getStart(sourceFile);
+    }
+    return node.end;
+  }
+  if (ts.isMethodSignature(node)) {
+    return node.end;
+  }
+  if (ts.isClassDeclaration(node) || ts.isInterfaceDeclaration(node) || ts.isEnumDeclaration(node)) {
+    const brace = openBraceStart(node, sourceFile);
+    if (brace !== undefined) {
+      return brace;
+    }
+    return node.end;
+  }
+  if (ts.isTypeAliasDeclaration(node) || ts.isModuleDeclaration(node)) {
+    if (ts.isModuleDeclaration(node) && node.body && ts.isModuleBlock(node.body)) {
+      const brace = openBraceStart(node.body, sourceFile);
+      if (brace !== undefined) {
+        return brace;
+      }
+      return node.body.getStart(sourceFile);
+    }
+    return node.end;
+  }
+  const brace = openBraceStart(node, sourceFile);
+  if (brace !== undefined) {
+    return brace;
+  }
+  return node.end;
+}
+
 function compactSignature(node: ts.Node, sourceFile: ts.SourceFile): string {
-  const printed = printer.printNode(ts.EmitHint.Unspecified, node, sourceFile);
-  const noBody = printed.split("{")[0]?.split("=>")[0]?.trim() ?? printed.trim();
-  return noBody.replace(/\s+/g, " ").trim();
+  const start = node.getStart(sourceFile);
+  const end = declarationHeaderEnd(node, sourceFile);
+  const raw = sourceFile.text.slice(start, end).trimEnd();
+  return normalizeSignatureHeader(raw);
 }
 
 function formatMethodMember(node: ts.Node, sourceFile: ts.SourceFile): string {
