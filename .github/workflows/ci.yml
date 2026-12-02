@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Build, Test, Lint & Profile Check (Rust + Go)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.22"
+          cache-dependency-path: go-helper/go.mod
+
+      - name: Install Rust toolchain (rustfmt + clippy + rust-analyzer)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, rust-analyzer
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Test and build Go companion helper
+        working-directory: go-helper
+        run: |
+          go test -v ./...
+          go build -o sirius-go-helper .
+
+      - name: Check Rust formatting
+        run: cargo fmt --all --check
+
+      - name: Run Clippy with -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build standalone workspace binaries (sirius, sirius-mcp, sirius-eval)
+        run: cargo build --workspace --locked
+
+      - name: Run Rust unit and end-to-end integration tests
+        run: cargo test --workspace --locked
+
+      - name: Validate Sirius dialect profile on self
+        run: ./target/debug/sirius profile check --human
+
+      - name: Verify reference external adapter conformance
+        run: ./target/debug/sirius adapter-test ./examples/sirius-adapter-python --human
+
+      - name: Validate sirius-eval pilot task suite
+        run: ./target/debug/sirius-eval validate --suite eval/pilot-suite.json
+
+  verify-macos:
+    name: Build & Test Confinement Suite (macOS)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.22"
+          cache-dependency-path: go-helper/go.mod
+
+      - name: Install Rust toolchain and rust-analyzer
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-analyzer
+
+      - name: Test and build Go companion helper on macOS
+        working-directory: go-helper
+        run: |
+          go test -v ./...
+          go build -o sirius-go-helper .
+
+      - name: Run Rust unit and integration tests on macOS
+        env:
+          # macOS's default temporary path can exceed the Unix socket path limit in fixtures.
+          TMPDIR: /tmp
+        run: cargo test --workspace --locked
+
+      - name: Verify reference external adapter conformance on macOS
+        run: ./target/debug/sirius adapter-test ./examples/sirius-adapter-python --human

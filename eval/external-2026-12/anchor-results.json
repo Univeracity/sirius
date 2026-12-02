@@ -1,0 +1,318 @@
+{
+  "old_sha256": "69f434b4854b9f923eeff19bcba38a866e80d431177ac63dbeba6ef659fce238",
+  "new_sha256": "420c19746cb157eb5eca987cc08eafe6f8e2a73c47149c626cbb3342cd764ac7",
+  "measurements": [
+    {
+      "repository": "ripgrep",
+      "query": "crates/matcher/src/lib.rs:94",
+      "total_references": 73,
+      "provenance": "lsp_resolved",
+      "samples": {
+        "old": [
+          {
+            "elapsed_ms": 302.76,
+            "analyzer_ms": 38
+          },
+          {
+            "elapsed_ms": 295.66,
+            "analyzer_ms": 36
+          },
+          {
+            "elapsed_ms": 284.48,
+            "analyzer_ms": 27
+          },
+          {
+            "elapsed_ms": 303.02,
+            "analyzer_ms": 44
+          },
+          {
+            "elapsed_ms": 300.24,
+            "analyzer_ms": 42
+          },
+          {
+            "elapsed_ms": 277.71,
+            "analyzer_ms": 24
+          },
+          {
+            "elapsed_ms": 282.88,
+            "analyzer_ms": 25
+          }
+        ],
+        "new": [
+          {
+            "elapsed_ms": 100.47,
+            "analyzer_ms": 42
+          },
+          {
+            "elapsed_ms": 103.49,
+            "analyzer_ms": 42
+          },
+          {
+            "elapsed_ms": 105.04,
+            "analyzer_ms": 47
+          },
+          {
+            "elapsed_ms": 94.43,
+            "analyzer_ms": 37
+          },
+          {
+            "elapsed_ms": 80.14,
+            "analyzer_ms": 23
+          },
+          {
+            "elapsed_ms": 83.33,
+            "analyzer_ms": 25
+          },
+          {
+            "elapsed_ms": 82.2,
+            "analyzer_ms": 26
+          }
+        ]
+      },
+      "median": {
+        "old": {
+          "elapsed_ms": 295.66,
+          "analyzer_ms": 36
+        },
+        "new": {
+          "elapsed_ms": 94.43,
+          "analyzer_ms": 37
+        }
+      }
+    },
+    {
+      "repository": "tokio",
+      "query": "tokio/src/sync/mpsc/bounded.rs:159",
+      "total_references": 156,
+      "provenance": "lsp_resolved",
+      "samples": {
+        "old": [
+          {
+            "elapsed_ms": 755.41,
+            "analyzer_ms": 245
+          },
+          {
+            "elapsed_ms": 766.97,
+            "analyzer_ms": 259
+          },
+          {
+            "elapsed_ms": 778.01,
+            "analyzer_ms": 264
+          },
+          {
+            "elapsed_ms": 737.62,
+            "analyzer_ms": 239
+          },
+          {
+            "elapsed_ms": 746.33,
+            "analyzer_ms": 240
+          },
+          {
+            "elapsed_ms": 744.47,
+            "analyzer_ms": 234
+          },
+          {
+            "elapsed_ms": 747.88,
+            "analyzer_ms": 239
+          }
+        ],
+        "new": [
+          {
+            "elapsed_ms": 322.24,
+            "analyzer_ms": 267
+          },
+          {
+            "elapsed_ms": 316.48,
+            "analyzer_ms": 257
+          },
+          {
+            "elapsed_ms": 324.52,
+            "analyzer_ms": 269
+          },
+          {
+            "elapsed_ms": 305.15,
+            "analyzer_ms": 249
+          },
+          {
+            "elapsed_ms": 300.45,
+            "analyzer_ms": 244
+          },
+          {
+            "elapsed_ms": 300.8,
+            "analyzer_ms": 245
+          },
+          {
+            "elapsed_ms": 321.36,
+            "analyzer_ms": 265
+          }
+        ]
+      },
+      "median": {
+        "old": {
+          "elapsed_ms": 747.88,
+          "analyzer_ms": 240
+        },
+        "new": {
+          "elapsed_ms": 316.48,
+          "analyzer_ms": 257
+        }
+      }
+    },
+    {
+      "repository": "clap",
+      "query": "clap_builder/src/builder/command.rs:813",
+      "total_references": 722,
+      "provenance": "lsp_resolved",
+      "samples": {
+        "old": [
+          {
+            "elapsed_ms": 448.7,
+            "analyzer_ms": 132
+          },
+          {
+            "elapsed_ms": 459.96,
+            "analyzer_ms": 130
+          },
+          {
+            "elapsed_ms": 461.59,
+            "analyzer_ms": 138
+          },
+          {
+            "elapsed_ms": 424.04,
+            "analyzer_ms": 115
+          },
+          {
+            "elapsed_ms": 440.63,
+            "analyzer_ms": 121
+          },
+          {
+            "elapsed_ms": 424.86,
+            "analyzer_ms": 114
+          },
+          {
+            "elapsed_ms": 445.61,
+            "analyzer_ms": 125
+          }
+        ],
+        "new": [
+          {
+            "elapsed_ms": 284.93,
+            "analyzer_ms": 130
+          },
+          {
+            "elapsed_ms": 272.06,
+            "analyzer_ms": 115
+          },
+          {
+            "elapsed_ms": 328.46,
+            "analyzer_ms": 171
+          },
+          {
+            "elapsed_ms": 271.54,
+            "analyzer_ms": 117
+          },
+          {
+            "elapsed_ms": 285.31,
+            "analyzer_ms": 128
+          },
+          {
+            "elapsed_ms": 274.28,
+            "analyzer_ms": 119
+          },
+          {
+            "elapsed_ms": 298.0,
+            "analyzer_ms": 143
+          }
+        ]
+      },
+      "median": {
+        "old": {
+          "elapsed_ms": 445.61,
+          "analyzer_ms": 125
+        },
+        "new": {
+          "elapsed_ms": 284.93,
+          "analyzer_ms": 128
+        }
+      }
+    },
+    {
+      "repository": "sirius",
+      "query": "crates/sirius-core/src/explain.rs:63",
+      "total_references": 8,
+      "provenance": "lsp_resolved",
+      "samples": {
+        "old": [
+          {
+            "elapsed_ms": 157.32,
+            "analyzer_ms": 6
+          },
+          {
+            "elapsed_ms": 159.48,
+            "analyzer_ms": 11
+          },
+          {
+            "elapsed_ms": 160.3,
+            "analyzer_ms": 10
+          },
+          {
+            "elapsed_ms": 157.33,
+            "analyzer_ms": 10
+          },
+          {
+            "elapsed_ms": 161.67,
+            "analyzer_ms": 12
+          },
+          {
+            "elapsed_ms": 158.88,
+            "analyzer_ms": 6
+          },
+          {
+            "elapsed_ms": 166.94,
+            "analyzer_ms": 7
+          }
+        ],
+        "new": [
+          {
+            "elapsed_ms": 42.96,
+            "analyzer_ms": 16
+          },
+          {
+            "elapsed_ms": 39.91,
+            "analyzer_ms": 13
+          },
+          {
+            "elapsed_ms": 72.04,
+            "analyzer_ms": 44
+          },
+          {
+            "elapsed_ms": 51.92,
+            "analyzer_ms": 25
+          },
+          {
+            "elapsed_ms": 42.3,
+            "analyzer_ms": 16
+          },
+          {
+            "elapsed_ms": 40.51,
+            "analyzer_ms": 14
+          },
+          {
+            "elapsed_ms": 43.69,
+            "analyzer_ms": 16
+          }
+        ]
+      },
+      "median": {
+        "old": {
+          "elapsed_ms": 159.48,
+          "analyzer_ms": 10
+        },
+        "new": {
+          "elapsed_ms": 42.96,
+          "analyzer_ms": 16
+        }
+      }
+    }
+  ]
+}

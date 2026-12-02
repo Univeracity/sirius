@@ -1,0 +1,18 @@
+# Rust build output
+/target/
+
+# Go helper build output
+/go-helper/sirius-go-helper
+/go-helper/bin/
+
+# Sirius transient local state
+.sirius-artifacts/
+.agent-state/
+.agent-artifacts/
+
+# Editor & OS files
+*.swp
+*.swo
+.DS_Store
+__pycache__/
+*.pyc

@@ -1,0 +1,19 @@
+[package]
+name = "sirius-eval"
+description = "Internal benchmark and multi-model evaluation harness for Sirius"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "sirius-eval"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sirius-core.workspace = true
+walkdir.workspace = true

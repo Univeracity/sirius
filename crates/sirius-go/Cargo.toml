@@ -1,0 +1,16 @@
+[package]
+name = "sirius-go"
+description = "Go language adapter for Sirius (go vet/test, gofmt, and sirius-go-helper bridge)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+exclude = ["go-helper-src/sirius-go-helper", "go-helper-src/*_test.go"]
+
+[dependencies]
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sirius-core.workspace = true

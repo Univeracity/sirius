@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            goos: linux
+            goarch: amd64
+          - os: macos-15
+            target: aarch64-apple-darwin
+            goos: darwin
+            goarch: arm64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            goos: darwin
+            goarch: amd64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.22"
+          cache-dependency-path: go-helper/go.mod
+
+      - name: Build Go companion helper
+        working-directory: go-helper
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+        run: go build -trimpath -ldflags="-s -w" -o sirius-go-helper .
+
+      - name: Build Rust release binaries
+        run: cargo build --release --target ${{ matrix.target }} --bin sirius --bin sirius-mcp
+
+      - name: Package release archive
+        env:
+          TARGET: ${{ matrix.target }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist/pkg
+          cp "target/${TARGET}/release/sirius" dist/pkg/
+          cp "target/${TARGET}/release/sirius-mcp" dist/pkg/
+          cp "go-helper/sirius-go-helper" dist/pkg/
+          cp LICENSE NOTICE README.md dist/pkg/
+          ARCHIVE="sirius-${REF_NAME}-${TARGET}.tar.gz"
+          tar -czf "dist/${ARCHIVE}" -C dist/pkg .
+          rm -rf dist/pkg
+
+      - name: Upload target archive
+        uses: actions/upload-artifact@v6
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download all archives
+        uses: actions/download-artifact@v7
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: sha256sum *.tar.gz > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          body: |
+            See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/CHANGELOG.md) for the full release summary, and verify downloaded archives against `SHA256SUMS.txt`.
+          generate_release_notes: true
+          files: |
+            release-assets/*.tar.gz
+            release-assets/SHA256SUMS.txt

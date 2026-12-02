@@ -1,0 +1,141 @@
+name: "Sirius PR Review (Rust + Go)"
+description: "Run diff-scoped advisory hazard auditing, dialect profile checks, and typed hole detection on Rust and Go pull requests (prefer pull_request; under pull_request_target, mode=auto forces read-only trust and mode=review is refused)."
+inputs:
+  mode:
+    description: "Execution mode: auto (default — uses read-only 'trust' on fork PRs and full 'review' otherwise), review (runs clippy/vet/fmt + trust + holes), or trust (read-only AST/diff hazard audit; never compiles or executes repo code)"
+    required: false
+    default: "auto"
+  base-ref:
+    description: "Git ref or SHA to diff against (defaults to github.event.pull_request.base.sha on PRs; requires checkout with fetch-depth: 0 or fetched base commit)"
+    required: false
+    default: ${{ github.event.pull_request.base.sha }}
+  lang:
+    description: "Optional language filter: rust or go"
+    required: false
+    default: ""
+  fail-on-hazards:
+    description: "Fail the step when newly added advisory hazards appear in the diff: auto (default — enabled in read-only 'trust' mode / fork PRs, advisory in 'review' mode), true, or false"
+    required: false
+    default: "auto"
+  fail-on-holes:
+    description: "Fail the step when newly added open typed holes (todo!/sirius:hole) appear in the diff (review mode)"
+    required: false
+    default: "false"
+  strict-baseline:
+    description: "Gate on repo-wide profile violations and typed holes instead of diff-only (review mode)"
+    required: false
+    default: "false"
+  scan-vendor:
+    description: "Also scan diff-changed Go vendor/ source files"
+    required: false
+    default: "false"
+  sirius-bin:
+    description: "Path to the sirius executable (defaults to sirius on PATH)"
+    required: false
+    default: "sirius"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run Sirius review and write GitHub Step Summary
+      shell: bash
+      env:
+        SIRIUS_BIN: ${{ inputs.sirius-bin }}
+        REVIEW_MODE: ${{ inputs.mode }}
+        EVENT_NAME: ${{ github.event_name }}
+        IS_FORK_PR: ${{ github.event.pull_request.head.repo.fork }}
+        BASE_REF: ${{ inputs.base-ref }}
+        LANG_FILTER: ${{ inputs.lang }}
+        FAIL_ON_HAZARDS: ${{ inputs.fail-on-hazards }}
+        FAIL_ON_HOLES: ${{ inputs.fail-on-holes }}
+        STRICT_BASELINE: ${{ inputs.strict-baseline }}
+        SCAN_VENDOR: ${{ inputs.scan-vendor }}
+        SIRIUS_TRUST_WORKSPACE_ADAPTERS: "0"
+      run: |
+        set -euo pipefail
+        if [ -z "$BASE_REF" ]; then
+          echo "::error::sirius-review requires a non-empty base-ref (on pull_request events this defaults to github.event.pull_request.base.sha; on push/manual workflows pass inputs.base-ref explicitly)." >&2
+          exit 1
+        fi
+        case "$BASE_REF" in
+          -*)
+            echo "::error::base-ref '${BASE_REF}' must not start with '-'." >&2
+            exit 1
+            ;;
+        esac
+        if ! git rev-parse --verify --end-of-options "${BASE_REF}^{commit}" >/dev/null 2>&1; then
+          echo "::error::base-ref '${BASE_REF}' is not present in this checkout. Configure actions/checkout with 'fetch-depth: 0' (or fetch the base commit) before running sirius-review." >&2
+          exit 1
+        fi
+
+        EFFECTIVE_EVENT="${EVENT_NAME:-${GITHUB_EVENT_NAME:-}}"
+        EFFECTIVE_MODE="$REVIEW_MODE"
+        if [ "$EFFECTIVE_MODE" = "auto" ]; then
+          if [ "$IS_FORK_PR" = "true" ] || [ "$EFFECTIVE_EVENT" = "pull_request_target" ]; then
+            EFFECTIVE_MODE="trust"
+          else
+            EFFECTIVE_MODE="review"
+          fi
+        fi
+
+        if [ "$EFFECTIVE_EVENT" = "pull_request_target" ] && [ "$EFFECTIVE_MODE" = "review" ]; then
+          echo "::error::refusing mode=review under pull_request_target (would execute untrusted build config with secrets); use mode: trust" >&2
+          exit 1
+        fi
+
+        case "$EFFECTIVE_MODE" in
+          review)
+            ARGS=(review --format markdown --base "$BASE_REF")
+            if [ "$FAIL_ON_HOLES" = "true" ]; then
+              ARGS+=(--fail-on-holes)
+            fi
+            if [ "$STRICT_BASELINE" = "true" ]; then
+              ARGS+=(--strict-baseline)
+            fi
+            ;;
+          trust)
+            ARGS=(trust --diff --format markdown --base "$BASE_REF")
+            ;;
+          *)
+            echo "::error::invalid mode '${REVIEW_MODE}' (expected auto, review, or trust)." >&2
+            exit 1
+            ;;
+        esac
+
+        EFFECTIVE_FAIL_ON_HAZARDS="$FAIL_ON_HAZARDS"
+        case "$EFFECTIVE_FAIL_ON_HAZARDS" in
+          auto)
+            if [ "$EFFECTIVE_MODE" = "trust" ]; then
+              EFFECTIVE_FAIL_ON_HAZARDS="true"
+            else
+              EFFECTIVE_FAIL_ON_HAZARDS="false"
+            fi
+            ;;
+          true|false)
+            ;;
+          *)
+            echo "::error::invalid fail-on-hazards '${FAIL_ON_HAZARDS}' (expected auto, true, or false)." >&2
+            exit 1
+            ;;
+        esac
+
+        if [ -n "$LANG_FILTER" ]; then
+          ARGS+=(--lang "$LANG_FILTER")
+        fi
+        if [ "$EFFECTIVE_FAIL_ON_HAZARDS" = "true" ]; then
+          ARGS+=(--fail-on-hazards)
+        fi
+        if [ "$SCAN_VENDOR" = "true" ]; then
+          ARGS+=(--scan-vendor)
+        fi
+
+        set +e
+        OUTPUT="$("$SIRIUS_BIN" "${ARGS[@]}")"
+        STATUS=$?
+        set -e
+
+        printf '%s\n' "$OUTPUT"
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          printf '%s\n' "$OUTPUT" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit "$STATUS"

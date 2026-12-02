@@ -1,0 +1,5 @@
+{"repo": "ripgrep", "query": "grep_searcher::Searcher::search_path", "target": "crates/searcher/src/searcher/mod.rs:658", "positions": 4, "wall_ms": 396.98, "shared_broker": true}
+{"repo": "ripgrep", "query": "grep::searcher::Searcher::search_path", "target": "crates/searcher/src/searcher/mod.rs:658", "positions": 4, "wall_ms": 383.89, "shared_broker": true}
+{"repo": "tokio", "query": "tokio::sync::mpsc::channel", "target": "tokio/src/sync/mpsc/bounded.rs:159", "positions": 156, "wall_ms": 3902.76, "shared_broker": true}
+{"repo": "clap", "query": "clap::Command::try_get_matches_from", "target": "clap_builder/src/builder/command.rs:813", "positions": 722, "wall_ms": 923.7, "shared_broker": true}
+{"repo": "clap", "query": "clap_builder::Command::try_get_matches_from", "target": "clap_builder/src/builder/command.rs:813", "positions": 722, "wall_ms": 3931.87, "shared_broker": true}

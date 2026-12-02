@@ -1,0 +1,22 @@
+[package]
+name = "sirius-mcp"
+description = "Stdio MCP server for Rust and Go code intelligence, with compact context for lower token use"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "sirius-mcp"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sirius-core.workspace = true
+sirius-go.workspace = true
+sirius-rust.workspace = true

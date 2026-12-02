@@ -1,0 +1,109 @@
+{
+  "rust-ripgrep-callers": {
+    "repo": "BurntSushi/ripgrep",
+    "checkout": "ripgrep",
+    "commit": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+    "task": "Find the definition and all direct call sites of grep_searcher::Searcher::search_path among tracked Rust sources in the pinned ripgrep workspace, including examples and tests. Exclude same-name functions and methods with different receivers, comments and declarations from the caller set.",
+    "sirius_command": "sirius impact 'Searcher::search_path' --lang rust --strict-provenance",
+    "expected": {
+      "definition": {
+        "file": "crates/searcher/src/searcher/mod.rs",
+        "line": 658,
+        "function": "search_path"
+      },
+      "callers": [
+        {
+          "file": "crates/core/search.rs",
+          "line": 423,
+          "function": "search_path"
+        },
+        {
+          "file": "crates/core/search.rs",
+          "line": 431,
+          "function": "search_path"
+        },
+        {
+          "file": "crates/core/search.rs",
+          "line": 439,
+          "function": "search_path"
+        },
+        {
+          "file": "crates/grep/examples/simplegrep.rs",
+          "line": 58,
+          "function": "search"
+        }
+      ]
+    }
+  },
+  "go-cobra-callers": {
+    "repo": "spf13/cobra",
+    "checkout": "cobra",
+    "commit": "adbc8813901bba65827259daa8e22ff94ec1f30e",
+    "task": "Find the definition and all direct call sites of (*Command).Find in Go sources belonging to the Cobra root package. Include production and same-package test files. Exclude declarations and distinct symbols from the caller set.",
+    "sirius_command": "sirius explain 'Command.Find' --lang go --with-impact --strict-provenance",
+    "expected": {
+      "callers": [
+        {
+          "file": "command.go",
+          "line": 1123,
+          "function": "ExecuteC"
+        },
+        {
+          "file": "command.go",
+          "line": 1276,
+          "function": "InitDefaultHelpCmd"
+        },
+        {
+          "file": "command.go",
+          "line": 1294,
+          "function": "InitDefaultHelpCmd"
+        },
+        {
+          "file": "command_test.go",
+          "line": 2866,
+          "function": "TestFind"
+        },
+        {
+          "file": "completions.go",
+          "line": 297,
+          "function": "initCompleteCmd"
+        },
+        {
+          "file": "completions.go",
+          "line": 343,
+          "function": "getCompletions"
+        },
+        {
+          "file": "completions.go",
+          "line": 792,
+          "function": "InitDefaultCompletionCmd"
+        },
+        {
+          "file": "completions_test.go",
+          "line": 2549,
+          "function": "TestDefaultCompletionCmd"
+        },
+        {
+          "file": "completions_test.go",
+          "line": 2563,
+          "function": "TestDefaultCompletionCmd"
+        },
+        {
+          "file": "completions_test.go",
+          "line": 2579,
+          "function": "TestDefaultCompletionCmd"
+        },
+        {
+          "file": "completions_test.go",
+          "line": 2594,
+          "function": "TestDefaultCompletionCmd"
+        }
+      ],
+      "definition": {
+        "file": "command.go",
+        "line": 757,
+        "function": "Find"
+      }
+    }
+  }
+}

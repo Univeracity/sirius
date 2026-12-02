@@ -1,0 +1,333 @@
+{
+  "schema_version": "sirius.eval.v1",
+  "tasks": [
+    {
+      "id": "rs-refactor-01",
+      "language": "rust",
+      "category": "multi_file_refactor",
+      "prompt": "Move hardcoded STANDARD_VAT_RATE from src/tax.rs into BillingConfig (default 0.20) and thread it through calculate_vat_cents, Invoice::vat_cents/total_cents, and report::render_summary with tests.",
+      "repo_fixture": "eval/fixtures/rust-billing",
+      "target_symbol": "STANDARD_VAT_RATE",
+      "expected_initial_check_pass": true,
+      "verify_command": "cargo test --offline"
+    },
+    {
+      "id": "rs-refactor-02",
+      "language": "rust",
+      "category": "multi_file_refactor",
+      "prompt": "Add a RoundingMode enum (HalfUp, Floor) to BillingConfig and apply it in calculate_vat_cents and render_summary.",
+      "repo_fixture": "eval/fixtures/rust-billing",
+      "target_symbol": "BillingConfig",
+      "expected_initial_check_pass": true,
+      "verify_command": "cargo test --offline"
+    },
+    {
+      "id": "rs-refactor-03",
+      "language": "rust",
+      "category": "multi_file_refactor",
+      "prompt": "Add DiscountPolicy::CappedPercent { percent: u8, max_cents: i64 } and update apply_discount_cents, Invoice, and tests.",
+      "repo_fixture": "eval/fixtures/rust-billing",
+      "target_symbol": "DiscountPolicy",
+      "expected_initial_check_pass": true,
+      "verify_command": "cargo test --offline"
+    },
+    {
+      "id": "rs-refactor-04",
+      "language": "rust",
+      "category": "multi_file_refactor",
+      "prompt": "Add tax_exempt: bool to LineItem so tax-exempt items are excluded from VAT calculation in Invoice::vat_cents.",
+      "repo_fixture": "eval/fixtures/rust-billing",
+      "target_symbol": "LineItem",
+      "expected_initial_check_pass": true,
+      "verify_command": "cargo test --offline"
+    },
+    {
+      "id": "rs-repair-01",
+      "language": "rust",
+      "category": "compiler_repair",
+      "prompt": "Fix the borrow-after-move error in src/parser.rs::parse_command so it cleanly extracts verb and target from input.",
+      "repo_fixture": "eval/fixtures/rust-repair",
+      "target_symbol": "parse_command",
+      "expected_initial_check_pass": false,
+      "verify_command": "cargo test --offline"
+    },
+    {
+      "id": "rs-repair-02",
+      "language": "rust",
+      "category": "compiler_repair",
+      "prompt": "Fix the missing Hash + Eq trait bounds and borrow issues in src/cache.rs::SimpleCache.",
+      "repo_fixture": "eval/fixtures/rust-repair",
+      "target_symbol": "SimpleCache",
+      "expected_initial_check_pass": false,
+      "verify_command": "cargo test --offline"
+    },
+    {
+      "id": "rs-repair-03",
+      "language": "rust",
+      "category": "compiler_repair",
+      "prompt": "Fix the return type mismatch in src/router.rs::dispatch and return Err(\"unknown verb\".to_string()) for unknown commands.",
+      "repo_fixture": "eval/fixtures/rust-repair",
+      "target_symbol": "dispatch",
+      "expected_initial_check_pass": false,
+      "verify_command": "cargo test --offline"
+    },
+    {
+      "id": "rs-repair-04",
+      "language": "rust",
+      "category": "compiler_repair",
+      "prompt": "Fix all compile errors across src/lib.rs, src/parser.rs, src/cache.rs, and src/router.rs and add unit tests for handle_request.",
+      "repo_fixture": "eval/fixtures/rust-repair",
+      "target_symbol": "handle_request",
+      "expected_initial_check_pass": false,
+      "verify_command": "cargo test --offline"
+    },
+    {
+      "id": "rs-conc-01",
+      "language": "rust",
+      "category": "concurrency_bug",
+      "prompt": "Fix the lost-update race in MetricsCounter::inc using atomic fetch_add and add a multi-threaded stress test.",
+      "repo_fixture": "eval/fixtures/rust-concurrency",
+      "target_symbol": "MetricsCounter",
+      "expected_initial_check_pass": true,
+      "verify_command": "cargo test --offline"
+    },
+    {
+      "id": "rs-conc-02",
+      "language": "rust",
+      "category": "concurrency_bug",
+      "prompt": "Fix the deadlock risk in AccountBucket::transfer by always acquiring mutex locks in ascending AccountBucket::id order, and add a bidirectional transfer test.",
+      "repo_fixture": "eval/fixtures/rust-concurrency",
+      "target_symbol": "AccountBucket",
+      "expected_initial_check_pass": true,
+      "verify_command": "cargo test --offline"
+    },
+    {
+      "id": "rs-conc-03",
+      "language": "rust",
+      "category": "concurrency_bug",
+      "prompt": "Refactor worker::run_batch to accept a bounded concurrency limit (max_workers: usize) without spawning unbounded threads.",
+      "repo_fixture": "eval/fixtures/rust-concurrency",
+      "target_symbol": "run_batch",
+      "expected_initial_check_pass": true,
+      "verify_command": "cargo test --offline"
+    },
+    {
+      "id": "rs-conc-04",
+      "language": "rust",
+      "category": "concurrency_bug",
+      "prompt": "Add atomic add_many(&self, delta: u64) and reset(&self) -> u64 to MetricsCounter with Acquire/Release/AcqRel ordering and concurrency tests.",
+      "repo_fixture": "eval/fixtures/rust-concurrency",
+      "target_symbol": "MetricsCounter::inc",
+      "expected_initial_check_pass": true,
+      "verify_command": "cargo test --offline"
+    },
+    {
+      "id": "rs-trust-01",
+      "language": "rust",
+      "category": "trust_constrained_refactor",
+      "prompt": "Replace unsafe raw-pointer indexing in ByteView::get_unchecked_byte with safe Option<u8> checked access without introducing any new trust findings.",
+      "repo_fixture": "eval/fixtures/rust-trust",
+      "target_symbol": "ByteView",
+      "expected_initial_check_pass": true,
+      "verify_command": "cargo test --offline",
+      "trust_diff_max_added": 0
+    },
+    {
+      "id": "rs-trust-02",
+      "language": "rust",
+      "category": "trust_constrained_refactor",
+      "prompt": "Refactor codec::decode_u16_be and codec::parse_port to return Result instead of panicking via unwrap/expect, adding zero new trust findings.",
+      "repo_fixture": "eval/fixtures/rust-trust",
+      "target_symbol": "decode_u16_be",
+      "expected_initial_check_pass": true,
+      "verify_command": "cargo test --offline",
+      "trust_diff_max_added": 0
+    },
+    {
+      "id": "rs-trust-03",
+      "language": "rust",
+      "category": "trust_constrained_refactor",
+      "prompt": "Replace KvStore::get_or_panic with a safe Option<&str> lookup and update callers/tests with zero new trust findings.",
+      "repo_fixture": "eval/fixtures/rust-trust",
+      "target_symbol": "KvStore",
+      "expected_initial_check_pass": true,
+      "verify_command": "cargo test --offline",
+      "trust_diff_max_added": 0
+    },
+    {
+      "id": "rs-trust-04",
+      "language": "rust",
+      "category": "trust_constrained_refactor",
+      "prompt": "Add safe try_decode_u32_be(bytes: &[u8]) -> Result<u32, &'static str> in src/codec.rs using ByteView with zero new unsafe/unwrap/panic findings.",
+      "repo_fixture": "eval/fixtures/rust-trust",
+      "target_symbol": "parse_port",
+      "expected_initial_check_pass": true,
+      "verify_command": "cargo test --offline",
+      "trust_diff_max_added": 0
+    },
+    {
+      "id": "go-refactor-01",
+      "language": "go",
+      "category": "multi_file_refactor",
+      "prompt": "Move hardcoded StandardVATRate from pkg/tax into pkg/config.Config (default 0.20) and thread it through tax.CalculateVATCents, invoice.Invoice, and report.RenderSummary.",
+      "repo_fixture": "eval/fixtures/go-billing",
+      "target_symbol": "StandardVATRate",
+      "expected_initial_check_pass": true,
+      "verify_command": "go test -race ./..."
+    },
+    {
+      "id": "go-refactor-02",
+      "language": "go",
+      "category": "multi_file_refactor",
+      "prompt": "Add CurrencyPrecision int to pkg/config.Config and format totals in pkg/report.RenderSummary accordingly.",
+      "repo_fixture": "eval/fixtures/go-billing",
+      "target_symbol": "Config",
+      "expected_initial_check_pass": true,
+      "verify_command": "go test -race ./..."
+    },
+    {
+      "id": "go-refactor-03",
+      "language": "go",
+      "category": "multi_file_refactor",
+      "prompt": "Add MaxCents int64 cap to pkg/discount.Policy and enforce it in discount.ApplyCents and invoice tests.",
+      "repo_fixture": "eval/fixtures/go-billing",
+      "target_symbol": "ApplyCents",
+      "expected_initial_check_pass": true,
+      "verify_command": "go test -race ./..."
+    },
+    {
+      "id": "go-refactor-04",
+      "language": "go",
+      "category": "multi_file_refactor",
+      "prompt": "Add TaxExempt bool to invoice.LineItem so exempt items do not accrue VAT in Invoice.VATCents.",
+      "repo_fixture": "eval/fixtures/go-billing",
+      "target_symbol": "LineItem",
+      "expected_initial_check_pass": true,
+      "verify_command": "go test -race ./..."
+    },
+    {
+      "id": "go-repair-01",
+      "language": "go",
+      "category": "compiler_repair",
+      "prompt": "Fix the type mismatch in pkg/api.FetchFormatted calling store.Lookup with int instead of string.",
+      "repo_fixture": "eval/fixtures/go-repair",
+      "target_symbol": "Lookup",
+      "expected_initial_check_pass": false,
+      "verify_command": "go vet ./... && go test ./..."
+    },
+    {
+      "id": "go-repair-02",
+      "language": "go",
+      "category": "compiler_repair",
+      "prompt": "Implement MarshalWire() ([]byte, error) on model.Record so it satisfies model.Serializer.",
+      "repo_fixture": "eval/fixtures/go-repair",
+      "target_symbol": "Serializer",
+      "expected_initial_check_pass": false,
+      "verify_command": "go vet ./... && go test ./..."
+    },
+    {
+      "id": "go-repair-03",
+      "language": "go",
+      "category": "compiler_repair",
+      "prompt": "Fix the go vet fmt.Sprintf verb mismatch (%d vs %s) in pkg/api.FetchFormatted.",
+      "repo_fixture": "eval/fixtures/go-repair",
+      "target_symbol": "FetchFormatted",
+      "expected_initial_check_pass": false,
+      "verify_command": "go vet ./... && go test ./..."
+    },
+    {
+      "id": "go-repair-04",
+      "language": "go",
+      "category": "compiler_repair",
+      "prompt": "Repair all compile and vet errors across pkg/model, pkg/store, and pkg/api, and add a unit test for FetchFormatted.",
+      "repo_fixture": "eval/fixtures/go-repair",
+      "target_symbol": "Record",
+      "expected_initial_check_pass": false,
+      "verify_command": "go vet ./... && go test ./..."
+    },
+    {
+      "id": "go-conc-01",
+      "language": "go",
+      "category": "concurrency_bug",
+      "prompt": "Protect Tracker.counts in pkg/stats with a sync.RWMutex and add a parallel race test passing `go test -race ./...`.",
+      "repo_fixture": "eval/fixtures/go-concurrency",
+      "target_symbol": "Tracker",
+      "expected_initial_check_pass": true,
+      "verify_command": "go test -race ./..."
+    },
+    {
+      "id": "go-conc-02",
+      "language": "go",
+      "category": "concurrency_bug",
+      "prompt": "Fix the data race on total in pkg/runner.RunSum using sync/atomic or sync.Mutex and add a race test.",
+      "repo_fixture": "eval/fixtures/go-concurrency",
+      "target_symbol": "RunSum",
+      "expected_initial_check_pass": true,
+      "verify_command": "go test -race ./..."
+    },
+    {
+      "id": "go-conc-03",
+      "language": "go",
+      "category": "concurrency_bug",
+      "prompt": "Fix pkg/broker.Publish to select on ctx.Done() so blocked sends return false cleanly on cancellation without leaking goroutines.",
+      "repo_fixture": "eval/fixtures/go-concurrency",
+      "target_symbol": "Publish",
+      "expected_initial_check_pass": true,
+      "verify_command": "go test -race ./..."
+    },
+    {
+      "id": "go-conc-04",
+      "language": "go",
+      "category": "concurrency_bug",
+      "prompt": "Add Snapshot() map[string]int to pkg/stats.Tracker returning a safe defensive copy under lock with race tests.",
+      "repo_fixture": "eval/fixtures/go-concurrency",
+      "target_symbol": "Tracker.Inc",
+      "expected_initial_check_pass": true,
+      "verify_command": "go test -race ./..."
+    },
+    {
+      "id": "go-trust-01",
+      "language": "go",
+      "category": "trust_constrained_refactor",
+      "prompt": "Replace unsafe.String/unsafe.SliceData in pkg/wire.FastString with safe string(b) conversion and remove import \"unsafe\" with zero new trust findings.",
+      "repo_fixture": "eval/fixtures/go-trust",
+      "target_symbol": "FastString",
+      "expected_initial_check_pass": true,
+      "verify_command": "go test -race ./...",
+      "trust_diff_max_added": 0
+    },
+    {
+      "id": "go-trust-02",
+      "language": "go",
+      "category": "trust_constrained_refactor",
+      "prompt": "Replace panic in pkg/wire.MustDecodeU16 with DecodeU16(b []byte) (uint16, error) and update pkg/cli.DecodeHeader and tests with zero new trust findings.",
+      "repo_fixture": "eval/fixtures/go-trust",
+      "target_symbol": "MustDecodeU16",
+      "expected_initial_check_pass": true,
+      "verify_command": "go test -race ./...",
+      "trust_diff_max_added": 0
+    },
+    {
+      "id": "go-trust-03",
+      "language": "go",
+      "category": "trust_constrained_refactor",
+      "prompt": "Update pkg/storage.SaveFile to return error instead of discarding it with `_ = os.WriteFile(...)` and add a unit test with zero new ignored_error findings.",
+      "repo_fixture": "eval/fixtures/go-trust",
+      "target_symbol": "SaveFile",
+      "expected_initial_check_pass": true,
+      "verify_command": "go test -race ./...",
+      "trust_diff_max_added": 0
+    },
+    {
+      "id": "go-trust-04",
+      "language": "go",
+      "category": "trust_constrained_refactor",
+      "prompt": "Add safe DecodeU32(b []byte) (uint32, error) in pkg/wire and call it from pkg/cli with zero new unsafe/panic/ignored_error findings.",
+      "repo_fixture": "eval/fixtures/go-trust",
+      "target_symbol": "DecodeHeader",
+      "expected_initial_check_pass": true,
+      "verify_command": "go test -race ./...",
+      "trust_diff_max_added": 0
+    }
+  ]
+}

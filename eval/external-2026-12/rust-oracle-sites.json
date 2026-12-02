@@ -1,0 +1,18 @@
+[
+  {
+    "file": "crates/core/search.rs",
+    "line": 423
+  },
+  {
+    "file": "crates/core/search.rs",
+    "line": 431
+  },
+  {
+    "file": "crates/core/search.rs",
+    "line": 439
+  },
+  {
+    "file": "crates/grep/examples/simplegrep.rs",
+    "line": 58
+  }
+]

@@ -1,0 +1,13 @@
+# Sirius agent-friendly dialect profile (sirius.code.v1)
+[profile]
+canonical_format = true
+
+[profile.rust]
+forbid_unwrap_in_non_test = true
+forbid_expect_in_non_test = true
+forbid_wildcard_imports = true
+
+[profile.go]
+race_detector_in_tests = true
+forbid_init_side_effects = true
+forbid_ignored_call_results = true

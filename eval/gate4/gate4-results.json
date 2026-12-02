@@ -1,0 +1,579 @@
+[
+  {
+    "run_id": "X1_claude_raw_cli_run1",
+    "task": "X1-rust-callers",
+    "model": "claude",
+    "arm": "raw_cli",
+    "phase": "run1",
+    "telemetry": {
+      "exit_code": 0,
+      "wall_ms": 22142,
+      "input_tokens": 47982,
+      "output_tokens": 1982,
+      "total_tokens": 49964,
+      "cache_read_tokens": 36924,
+      "num_turns": 3,
+      "cost_usd": 0.10710120000000001,
+      "mcp_calls": null
+    },
+    "grade": {
+      "passed": false,
+      "def_ok": true,
+      "src_precision": 0.3077,
+      "src_recall": 1.0,
+      "src_f1": 0.4706,
+      "test_precision": 0.1429,
+      "test_recall": 1.0,
+      "test_f1": 0.25,
+      "all_f1": 0.3415,
+      "pred_src_count": 13,
+      "pred_test_count": 21,
+      "detail": "def_ok=True src_f1=0.4706 test_f1=0.25"
+    }
+  },
+  {
+    "run_id": "X1_claude_raw_cli_run2",
+    "task": "X1-rust-callers",
+    "model": "claude",
+    "arm": "raw_cli",
+    "phase": "run2",
+    "telemetry": {
+      "exit_code": 0,
+      "wall_ms": 22876,
+      "input_tokens": 47969,
+      "output_tokens": 1954,
+      "total_tokens": 49923,
+      "cache_read_tokens": 46808,
+      "num_turns": 3,
+      "cost_usd": 0.05026439999999999,
+      "mcp_calls": null
+    },
+    "grade": {
+      "passed": false,
+      "def_ok": true,
+      "src_precision": 0.3077,
+      "src_recall": 1.0,
+      "src_f1": 0.4706,
+      "test_precision": 0.1429,
+      "test_recall": 1.0,
+      "test_f1": 0.25,
+      "all_f1": 0.3415,
+      "pred_src_count": 13,
+      "pred_test_count": 21,
+      "detail": "def_ok=True src_f1=0.4706 test_f1=0.25"
+    }
+  },
+  {
+    "run_id": "X1_claude_sirius_cli_cold",
+    "task": "X1-rust-callers",
+    "model": "claude",
+    "arm": "sirius_cli",
+    "phase": "cold",
+    "telemetry": {
+      "exit_code": 0,
+      "wall_ms": 32542,
+      "input_tokens": 78414,
+      "output_tokens": 1333,
+      "total_tokens": 79747,
+      "cache_read_tokens": 68007,
+      "num_turns": 3,
+      "cost_usd": 0.1027611,
+      "mcp_calls": null
+    },
+    "grade": {
+      "passed": true,
+      "def_ok": true,
+      "src_precision": 1.0,
+      "src_recall": 1.0,
+      "src_f1": 1.0,
+      "test_precision": 1.0,
+      "test_recall": 1.0,
+      "test_f1": 1.0,
+      "all_f1": 1.0,
+      "pred_src_count": 4,
+      "pred_test_count": 3,
+      "detail": "def_ok=True src_f1=1.0 test_f1=1.0"
+    }
+  },
+  {
+    "run_id": "X1_claude_sirius_cli_warm",
+    "task": "X1-rust-callers",
+    "model": "claude",
+    "arm": "sirius_cli",
+    "phase": "warm",
+    "telemetry": {
+      "exit_code": 0,
+      "wall_ms": 19381,
+      "input_tokens": 50466,
+      "output_tokens": 1344,
+      "total_tokens": 51810,
+      "cache_read_tokens": 46858,
+      "num_turns": 2,
+      "cost_usd": 0.0558114,
+      "mcp_calls": null
+    },
+    "grade": {
+      "passed": true,
+      "def_ok": true,
+      "src_precision": 1.0,
+      "src_recall": 1.0,
+      "src_f1": 1.0,
+      "test_precision": 1.0,
+      "test_recall": 1.0,
+      "test_f1": 1.0,
+      "all_f1": 1.0,
+      "pred_src_count": 4,
+      "pred_test_count": 3,
+      "detail": "def_ok=True src_f1=1.0 test_f1=1.0"
+    }
+  },
+  {
+    "run_id": "X1_claude_sirius_mcp_cold",
+    "task": "X1-rust-callers",
+    "model": "claude",
+    "arm": "sirius_mcp",
+    "phase": "cold",
+    "telemetry": {
+      "exit_code": 0,
+      "wall_ms": 28453,
+      "input_tokens": 75428,
+      "output_tokens": 1017,
+      "total_tokens": 76445,
+      "cache_read_tokens": 65420,
+      "num_turns": 3,
+      "cost_usd": 0.094845,
+      "mcp_calls": null
+    },
+    "grade": {
+      "passed": true,
+      "def_ok": true,
+      "src_precision": 1.0,
+      "src_recall": 1.0,
+      "src_f1": 1.0,
+      "test_precision": 1.0,
+      "test_recall": 1.0,
+      "test_f1": 1.0,
+      "all_f1": 1.0,
+      "pred_src_count": 4,
+      "pred_test_count": 3,
+      "detail": "def_ok=True src_f1=1.0 test_f1=1.0"
+    }
+  },
+  {
+    "run_id": "X1_claude_sirius_mcp_warm",
+    "task": "X1-rust-callers",
+    "model": "claude",
+    "arm": "sirius_mcp",
+    "phase": "warm",
+    "telemetry": {
+      "exit_code": 0,
+      "wall_ms": 22218,
+      "input_tokens": 75642,
+      "output_tokens": 1388,
+      "total_tokens": 77030,
+      "cache_read_tokens": 71461,
+      "num_turns": 3,
+      "cost_usd": 0.0672603,
+      "mcp_calls": null
+    },
+    "grade": {
+      "passed": true,
+      "def_ok": true,
+      "src_precision": 1.0,
+      "src_recall": 1.0,
+      "src_f1": 1.0,
+      "test_precision": 1.0,
+      "test_recall": 1.0,
+      "test_f1": 1.0,
+      "all_f1": 1.0,
+      "pred_src_count": 4,
+      "pred_test_count": 3,
+      "detail": "def_ok=True src_f1=1.0 test_f1=1.0"
+    }
+  },
+  {
+    "run_id": "X1_codex_raw_cli_run1",
+    "task": "X1-rust-callers",
+    "model": "codex",
+    "arm": "raw_cli",
+    "phase": "run1",
+    "telemetry": {
+      "exit_code": 0,
+      "wall_ms": 19453,
+      "input_tokens": 43128,
+      "output_tokens": 420,
+      "total_tokens": 43548,
+      "cache_read_tokens": 29184,
+      "num_turns": 3,
+      "cost_usd": 0.0,
+      "mcp_calls": 0,
+      "mcp_tools_used": []
+    },
+    "grade": {
+      "passed": true,
+      "def_ok": true,
+      "src_precision": 1.0,
+      "src_recall": 1.0,
+      "src_f1": 1.0,
+      "test_precision": 1.0,
+      "test_recall": 1.0,
+      "test_f1": 1.0,
+      "all_f1": 1.0,
+      "pred_src_count": 4,
+      "pred_test_count": 3,
+      "detail": "def_ok=True src_f1=1.0 test_f1=1.0"
+    }
+  },
+  {
+    "run_id": "X1_codex_raw_cli_run2",
+    "task": "X1-rust-callers",
+    "model": "codex",
+    "arm": "raw_cli",
+    "phase": "run2",
+    "telemetry": {
+      "exit_code": 0,
+      "wall_ms": 16377,
+      "input_tokens": 65831,
+      "output_tokens": 435,
+      "total_tokens": 66266,
+      "cache_read_tokens": 50048,
+      "num_turns": 4,
+      "cost_usd": 0.0,
+      "mcp_calls": 0,
+      "mcp_tools_used": []
+    },
+    "grade": {
+      "passed": true,
+      "def_ok": true,
+      "src_precision": 1.0,
+      "src_recall": 1.0,
+      "src_f1": 1.0,
+      "test_precision": 1.0,
+      "test_recall": 1.0,
+      "test_f1": 1.0,
+      "all_f1": 1.0,
+      "pred_src_count": 4,
+      "pred_test_count": 3,
+      "detail": "def_ok=True src_f1=1.0 test_f1=1.0"
+    }
+  },
+  {
+    "run_id": "X1_codex_sirius_cli_cold",
+    "task": "X1-rust-callers",
+    "model": "codex",
+    "arm": "sirius_cli",
+    "phase": "cold",
+    "telemetry": {
+      "exit_code": 0,
+      "wall_ms": 27451,
+      "input_tokens": 66798,
+      "output_tokens": 447,
+      "total_tokens": 67245,
+      "cache_read_tokens": 41728,
+      "num_turns": 5,
+      "cost_usd": 0.0,
+      "mcp_calls": 0,
+      "mcp_tools_used": []
+    },
+    "grade": {
+      "passed": true,
+      "def_ok": true,
+      "src_precision": 1.0,
+      "src_recall": 1.0,
+      "src_f1": 1.0,
+      "test_precision": 1.0,
+      "test_recall": 1.0,
+      "test_f1": 1.0,
+      "all_f1": 1.0,
+      "pred_src_count": 4,
+      "pred_test_count": 3,
+      "detail": "def_ok=True src_f1=1.0 test_f1=1.0"
+    }
+  },
+  {
+    "run_id": "X1_codex_sirius_cli_warm",
+    "task": "X1-rust-callers",
+    "model": "codex",
+    "arm": "sirius_cli",
+    "phase": "warm",
+    "telemetry": {
+      "exit_code": 0,
+      "wall_ms": 27731,
+      "input_tokens": 68021,
+      "output_tokens": 496,
+      "total_tokens": 68517,
+      "cache_read_tokens": 49536,
+      "num_turns": 4,
+      "cost_usd": 0.0,
+      "mcp_calls": 0,
+      "mcp_tools_used": []
+    },
+    "grade": {
+      "passed": true,
+      "def_ok": true,
+      "src_precision": 1.0,
+      "src_recall": 1.0,
+      "src_f1": 1.0,
+      "test_precision": 1.0,
+      "test_recall": 1.0,
+      "test_f1": 1.0,
+      "all_f1": 1.0,
+      "pred_src_count": 4,
+      "pred_test_count": 3,
+      "detail": "def_ok=True src_f1=1.0 test_f1=1.0"
+    }
+  },
+  {
+    "run_id": "X1_codex_sirius_mcp_cold",
+    "task": "X1-rust-callers",
+    "model": "codex",
+    "arm": "sirius_mcp",
+    "phase": "cold",
+    "telemetry": {
+      "exit_code": 0,
+      "wall_ms": 31076,
+      "input_tokens": 125841,
+      "output_tokens": 598,
+      "total_tokens": 126439,
+      "cache_read_tokens": 96000,
+      "num_turns": 3,
+      "cost_usd": 0.0,
+      "mcp_calls": 2,
+      "mcp_tools_used": [
+        "sirius_explain:completed",
+        "sirius_impact:completed"
+      ]
+    },
+    "grade": {
+      "passed": true,
+      "def_ok": true,
+      "src_precision": 1.0,
+      "src_recall": 1.0,
+      "src_f1": 1.0,
+      "test_precision": 1.0,
+      "test_recall": 1.0,
+      "test_f1": 1.0,
+      "all_f1": 1.0,
+      "pred_src_count": 4,
+      "pred_test_count": 3,
+      "detail": "def_ok=True src_f1=1.0 test_f1=1.0"
+    }
+  },
+  {
+    "run_id": "X1_codex_sirius_mcp_warm",
+    "task": "X1-rust-callers",
+    "model": "codex",
+    "arm": "sirius_mcp",
+    "phase": "warm",
+    "telemetry": {
+      "exit_code": 0,
+      "wall_ms": 34399,
+      "input_tokens": 103410,
+      "output_tokens": 728,
+      "total_tokens": 104138,
+      "cache_read_tokens": 87552,
+      "num_turns": 3,
+      "cost_usd": 0.0,
+      "mcp_calls": 2,
+      "mcp_tools_used": [
+        "sirius_explain:completed",
+        "sirius_impact:completed"
+      ]
+    },
+    "grade": {
+      "passed": true,
+      "def_ok": true,
+      "src_precision": 1.0,
+      "src_recall": 1.0,
+      "src_f1": 1.0,
+      "test_precision": 1.0,
+      "test_recall": 1.0,
+      "test_f1": 1.0,
+      "all_f1": 1.0,
+      "pred_src_count": 4,
+      "pred_test_count": 3,
+      "detail": "def_ok=True src_f1=1.0 test_f1=1.0"
+    }
+  },
+  {
+    "run_id": "X2_claude_raw_cli",
+    "task": "X2-go-edit-and-verify",
+    "model": "claude",
+    "arm": "raw_cli",
+    "phase": "single",
+    "telemetry": {
+      "exit_code": 0,
+      "wall_ms": 44544,
+      "input_tokens": 209926,
+      "output_tokens": 3106,
+      "total_tokens": 213032,
+      "cache_read_tokens": 194661,
+      "num_turns": 10,
+      "cost_usd": 0.19638029999999998,
+      "mcp_calls": null
+    },
+    "grade": {
+      "passed": true,
+      "def_ok": true,
+      "ref_precision": 1.0,
+      "ref_recall": 1.0,
+      "ref_f1": 1.0,
+      "fn_present": true,
+      "test_present": true,
+      "go_test_passed": true,
+      "detail": "def_ok=True ref_f1=1.0 fn=True test=True go_test=True"
+    }
+  },
+  {
+    "run_id": "X2_claude_sirius_cli",
+    "task": "X2-go-edit-and-verify",
+    "model": "claude",
+    "arm": "sirius_cli",
+    "phase": "single",
+    "telemetry": {
+      "exit_code": 0,
+      "wall_ms": 61669,
+      "input_tokens": 309171,
+      "output_tokens": 3389,
+      "total_tokens": 312560,
+      "cache_read_tokens": 295740,
+      "num_turns": 14,
+      "cost_usd": 0.21987299999999999,
+      "mcp_calls": null
+    },
+    "grade": {
+      "passed": true,
+      "def_ok": true,
+      "ref_precision": 1.0,
+      "ref_recall": 1.0,
+      "ref_f1": 1.0,
+      "fn_present": true,
+      "test_present": true,
+      "go_test_passed": true,
+      "detail": "def_ok=True ref_f1=1.0 fn=True test=True go_test=True"
+    }
+  },
+  {
+    "run_id": "X2_claude_sirius_mcp",
+    "task": "X2-go-edit-and-verify",
+    "model": "claude",
+    "arm": "sirius_mcp",
+    "phase": "single",
+    "telemetry": {
+      "exit_code": 0,
+      "wall_ms": 68303,
+      "input_tokens": 370473,
+      "output_tokens": 3493,
+      "total_tokens": 373966,
+      "cache_read_tokens": 356260,
+      "num_turns": 14,
+      "cost_usd": 0.24422700000000003,
+      "mcp_calls": null
+    },
+    "grade": {
+      "passed": true,
+      "def_ok": true,
+      "ref_precision": 1.0,
+      "ref_recall": 1.0,
+      "ref_f1": 1.0,
+      "fn_present": true,
+      "test_present": true,
+      "go_test_passed": true,
+      "detail": "def_ok=True ref_f1=1.0 fn=True test=True go_test=True"
+    }
+  },
+  {
+    "run_id": "X2_codex_raw_cli",
+    "task": "X2-go-edit-and-verify",
+    "model": "codex",
+    "arm": "raw_cli",
+    "phase": "single",
+    "telemetry": {
+      "exit_code": 0,
+      "wall_ms": 78706,
+      "input_tokens": 368852,
+      "output_tokens": 2692,
+      "total_tokens": 371544,
+      "cache_read_tokens": 319232,
+      "num_turns": 20,
+      "cost_usd": 0.0,
+      "mcp_calls": 0,
+      "mcp_tools_used": []
+    },
+    "grade": {
+      "passed": true,
+      "def_ok": true,
+      "ref_precision": 1.0,
+      "ref_recall": 1.0,
+      "ref_f1": 1.0,
+      "fn_present": true,
+      "test_present": true,
+      "go_test_passed": true,
+      "detail": "def_ok=True ref_f1=1.0 fn=True test=True go_test=True"
+    }
+  },
+  {
+    "run_id": "X2_codex_sirius_cli",
+    "task": "X2-go-edit-and-verify",
+    "model": "codex",
+    "arm": "sirius_cli",
+    "phase": "single",
+    "telemetry": {
+      "exit_code": 0,
+      "wall_ms": 84660,
+      "input_tokens": 332747,
+      "output_tokens": 2400,
+      "total_tokens": 335147,
+      "cache_read_tokens": 306432,
+      "num_turns": 16,
+      "cost_usd": 0.0,
+      "mcp_calls": 0,
+      "mcp_tools_used": []
+    },
+    "grade": {
+      "passed": true,
+      "def_ok": true,
+      "ref_precision": 1.0,
+      "ref_recall": 1.0,
+      "ref_f1": 1.0,
+      "fn_present": true,
+      "test_present": true,
+      "go_test_passed": true,
+      "detail": "def_ok=True ref_f1=1.0 fn=True test=True go_test=True"
+    }
+  },
+  {
+    "run_id": "X2_codex_sirius_mcp",
+    "task": "X2-go-edit-and-verify",
+    "model": "codex",
+    "arm": "sirius_mcp",
+    "phase": "single",
+    "telemetry": {
+      "exit_code": 0,
+      "wall_ms": 84762,
+      "input_tokens": 427421,
+      "output_tokens": 2483,
+      "total_tokens": 429904,
+      "cache_read_tokens": 398336,
+      "num_turns": 24,
+      "cost_usd": 0.0,
+      "mcp_calls": 3,
+      "mcp_tools_used": [
+        "sirius_explain:completed",
+        "sirius_explain:completed",
+        "sirius_impact:completed"
+      ]
+    },
+    "grade": {
+      "passed": true,
+      "def_ok": true,
+      "ref_precision": 1.0,
+      "ref_recall": 1.0,
+      "ref_f1": 1.0,
+      "fn_present": true,
+      "test_present": true,
+      "go_test_passed": true,
+      "detail": "def_ok=True ref_f1=1.0 fn=True test=True go_test=True"
+    }
+  }
+]
