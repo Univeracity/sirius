@@ -185,4 +185,12 @@ $results = ($results | append (judge "package_repeat" (
   and ($argv_pkg | any {|a| $a == "--package=pkg-b" })
 ) ($argv_pkg | to json)))
 
+$env.SIRIUS_STUB_CASE = "ok"
+let _ = (run-skill ["trust" "--diff" "--base" "origin/main"])
+let argv_tr = (trace-argv $trace)
+$results = ($results | append (judge "trust_base_not_scope" (
+  (not ($argv_tr | any {|a| $a == "origin/main" }))
+  and ($argv_tr | any {|a| $a == "--base=origin/main" })
+) ($argv_tr | to json)))
+
 print-results $results

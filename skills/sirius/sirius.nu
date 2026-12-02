@@ -203,11 +203,20 @@ def parse-common-flags [argv: list<string>] {
     } else if $t == "--since" {
       $i = $i + 1
       if $i < ($argv | length) { $since = ($argv | get $i) }
+    } else if $t == "--base" {
+      $i = $i + 1
+      if $i < ($argv | length) {
+        $rest = ($rest | append ["--base" ($argv | get $i)])
+      } else {
+        $rest = ($rest | append "--base")
+      }
     } else if (take-eq $t "--repo") != null { $repo = (take-eq $t "--repo")
     } else if (take-eq $t "--session") != null { $session = (take-eq $t "--session")
     } else if (take-eq $t "--budget") != null { $budget = ((take-eq $t "--budget") | into int)
     } else if (take-eq $t "--lang") != null { $lang = (take-eq $t "--lang")
     } else if (take-eq $t "--since") != null { $since = (take-eq $t "--since")
+    } else if (take-eq $t "--base") != null {
+      $rest = ($rest | append ["--base" (take-eq $t "--base")])
     } else if ($t | str starts-with "--") or (($t | str starts-with "-") and ($t | str length) == 2) {
       $rest = ($rest | append $t)
     } else {
