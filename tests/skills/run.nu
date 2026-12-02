@@ -146,4 +146,43 @@ $env.SIRIUS_STUB_CASE = "ok"
 let _ = (run-skill ["check" "--repo" "/tmp/ws"])
 $results = ($results | append (judge "repo_to_root" ((trace-argv $trace) | any {|a| $a == "--root=/tmp/ws" }) (trace-argv $trace | to json)))
 
+$env.SIRIUS_STUB_CASE = "ok"
+let r = (run-skill ["sigs" "--scope" "src/lib.rs"])
+$results = ($results | append (judge "scope_space" (($r.doc | get -o ok | default false) == true) ($r.doc | to json)))
+let argv_sc = (trace-argv $trace)
+$results = ($results | append (judge "scope_space_argv" ($argv_sc | any {|a| $a == "--scope=src/lib.rs" }) ($argv_sc | to json)))
+
+let r = (run-skill ["sigs" "--scope=crates/a"])
+$results = ($results | append (judge "scope_equals" (($r.doc | get -o ok | default false) == true) ""))
+$results = ($results | append (judge "scope_equals_argv" ((trace-argv $trace) | any {|a| $a == "--scope=crates/a" }) ""))
+
+let r = (run-skill ["sigs" "--scope" "crates/a,crates/b"])
+let argv_comma = (trace-argv $trace)
+$results = ($results | append (judge "scope_comma" (
+  ($argv_comma | any {|a| $a == "--scope=crates/a" })
+  and ($argv_comma | any {|a| $a == "--scope=crates/b" })
+) ($argv_comma | to json)))
+
+let r = (run-skill ["sigs" "-s" "crates/a" "--scope" "crates/b"])
+let argv_rep = (trace-argv $trace)
+$results = ($results | append (judge "scope_repeat" (
+  ($argv_rep | any {|a| $a == "--scope=crates/a" })
+  and ($argv_rep | any {|a| $a == "--scope=crates/b" })
+) ($argv_rep | to json)))
+
+let r = (run-skill ["check" "--package" "sirius-cli"])
+$results = ($results | append (judge "package_space" (($r.doc | get -o ok | default false) == true) ""))
+$results = ($results | append (judge "package_space_argv" ((trace-argv $trace) | any {|a| $a == "--package=sirius-cli" }) ""))
+
+let r = (run-skill ["check" "--package=sirius-core"])
+$results = ($results | append (judge "package_equals" (($r.doc | get -o ok | default false) == true) ""))
+$results = ($results | append (judge "package_equals_argv" ((trace-argv $trace) | any {|a| $a == "--package=sirius-core" }) ""))
+
+let r = (run-skill ["check" "-p" "pkg-a" "-p" "pkg-b"])
+let argv_pkg = (trace-argv $trace)
+$results = ($results | append (judge "package_repeat" (
+  ($argv_pkg | any {|a| $a == "--package=pkg-a" })
+  and ($argv_pkg | any {|a| $a == "--package=pkg-b" })
+) ($argv_pkg | to json)))
+
 print-results $results
