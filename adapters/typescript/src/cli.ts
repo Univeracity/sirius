@@ -1,5 +1,7 @@
 #!/usr/bin/env node
+import fs from "node:fs";
 import readline from "node:readline";
+import { fileURLToPath } from "node:url";
 import { ADAPTER_VERSION, PROTOCOL, parseRelSegments } from "./fs.js";
 import { collectHoles } from "./holes.js";
 import { collectSymbols } from "./sigs.js";
@@ -146,8 +148,22 @@ function main(): void {
   });
 }
 
-import { fileURLToPath } from "node:url";
+function isExecutedAsCli(): boolean {
+  const modulePath = fileURLToPath(import.meta.url);
+  const entry = process.argv[1];
+  if (!entry) {
+    return false;
+  }
+  if (entry === modulePath) {
+    return true;
+  }
+  try {
+    return fs.realpathSync(entry) === fs.realpathSync(modulePath);
+  } catch {
+    return false;
+  }
+}
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (isExecutedAsCli()) {
   main();
 }
