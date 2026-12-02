@@ -81,6 +81,17 @@ Every Sirius result carries an explicit provenance tier—treat each accurately:
 - **Fail-closed statuses:** If `check` or `test` returns `status: "invocation_failed"`, `status: "incomplete"`, or `status: "no_targets"`, do **not** treat it as a clean pass—inspect `invocation_errors` / `warnings`.
 - **Untrusted repositories:** External adapters in workspace `.sirius.toml` are inert by default. Never pass `--trust-workspace-adapters` on untrusted codebases.
 
+## Optional Nushell wrapper (`sirius.nu`)
+
+Agents with [Nushell](https://www.nushell.sh/) 0.108+ may call the skill script beside this file instead of hand-assembling CLI flags:
+
+```bash
+nu skills/sirius/sirius.nu sigs --repo . --budget 1500
+nu skills/sirius/sirius.nu explain 'my_crate::foo' --repo .
+```
+
+Each invocation prints one JSON envelope (`ok`, `command`, `exit_code`, `code`, `data`, `error`, `stderr`) and exits non-zero on fail-closed states. Set `SIRIUS_BIN` when the `sirius` binary is not on `PATH`. The wrapper is optional: MCP, raw `sirius` CLI, and `agent-connect --with-skill` do not require `nu`.
+
 ## Troubleshooting & Overrides
 
 - Run `sirius doctor --text` to check `cargo`, `rustc`, `clippy`, `rustfmt`, `rust-analyzer`, `go`, and `sirius-go-helper`.
