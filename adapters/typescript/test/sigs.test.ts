@@ -39,6 +39,7 @@ export class Example {
   }
   private secret(): void {}
   #hash = 0;
+  #seal(): void {}
   constructor(readonly id: string) {}
 }
 
@@ -271,15 +272,48 @@ test("parse errors produce warnings not crash", () => {
   }
 });
 
-test("unreadable file adds warning via handle sigs", () => {
+test("lookup private identifier uses single leading hash", () => {
   const dir = mkWorkspace();
   try {
-    write(dir, "ok.ts", "export function ok(): void {}\n");
+    write(dir, "priv.ts", "export class Box { #seal(): void {} }\n");
+    const { symbols } = collectSymbols({
+      root: dir,
+      includeTests: false,
+      includeMethods: true,
+    });
+    const seal = symbols.find((s) => s.kind === "method" && s.name.includes("seal"));
+    assert.ok(seal, "expected lookup method for #seal");
+    assert.equal(seal!.name, "#seal");
+    assert.notEqual(seal!.name, "##seal");
+    assert.equal(seal!.visibility, "private");
+    assert.ok(seal!.qualified_name.endsWith(".#seal"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("mode 000 unreadable file is reported in warnings", () => {
+  const dir = mkWorkspace();
+  const secret = joinUnderRoot(dir, "src/secret.ts");
+  try {
+    write(dir, "src/ok.ts", "export function ok(): void {}\n");
+    fs.mkdirSync(path.dirname(secret), { recursive: true });
+    fs.writeFileSync(secret, "export function secret(): void {}\n", "utf8");
+    fs.chmodSync(secret, 0o000);
     const resp = handle({ op: "sigs", root: dir });
     assert.equal(resp.ok, true);
-    assert.ok(Array.isArray(resp.warnings));
-    assert.notEqual(resp.warnings, null);
+    const warnings = resp.warnings as string[];
+    assert.ok(Array.isArray(warnings));
+    assert.ok(
+      warnings.some((w) => w.includes("secret.ts")),
+      `expected unreadable secret.ts in warnings, got: ${JSON.stringify(warnings)}`,
+    );
   } finally {
+    try {
+      fs.chmodSync(secret, 0o644);
+    } catch {
+      /* ignore cleanup errors */
+    }
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

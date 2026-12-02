@@ -11,7 +11,8 @@
   },
   "scripts": {
     "build": "tsc && node scripts/chmod-cli.cjs",
-    "test": "npm run build && node --experimental-strip-types --test test/*.test.ts"
+    "build:test": "tsc -p tsconfig.test.json",
+    "test": "npm run build && npm run build:test && node --test dist-test/*.test.js"
   },
   "dependencies": {
     "typescript": "5.7.2"

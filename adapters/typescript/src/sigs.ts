@@ -152,7 +152,7 @@ function symbolName(name: ts.PropertyName | undefined): string | null {
     return name.text;
   }
   if (ts.isPrivateIdentifier(name)) {
-    return `#${name.text}`;
+    return name.text;
   }
   return null;
 }
@@ -427,7 +427,7 @@ export function collectSymbols(options: CollectSymbolsOptions): {
   });
 
   const symbols: SymbolEntry[] = [];
-  const warnings = [...state.warnings];
+  const parseWarnings: string[] = [];
 
   for (const { rel, text } of sources) {
     const { symbols: fileSyms, warnings: parseWarn } = extractFromSource(
@@ -436,9 +436,10 @@ export function collectSymbols(options: CollectSymbolsOptions): {
       options.includeMethods,
     );
     symbols.push(...fileSyms);
-    warnings.push(...parseWarn);
+    parseWarnings.push(...parseWarn);
   }
 
+  const warnings = [...state.warnings, ...parseWarnings];
   const sorted = sortSymbols(symbols).map(serializeSymbol);
   const uniqWarnings = [...new Set(warnings)].slice(0, 32);
   return { ok: true, symbols: sorted, warnings: uniqWarnings };
