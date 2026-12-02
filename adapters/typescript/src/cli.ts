@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import readline from "node:readline";
-import { ADAPTER_VERSION, PROTOCOL, iterTsSources, parseRelSegments } from "./fs.js";
+import { ADAPTER_VERSION, PROTOCOL, parseRelSegments } from "./fs.js";
+import { collectHoles } from "./holes.js";
 import { collectSymbols } from "./sigs.js";
+import { collectTrust } from "./trust.js";
 
 const HANDSHAKE = {
   ok: true,
@@ -59,38 +61,6 @@ function validateExtraFiles(extra: unknown): string[] {
   return extra;
 }
 
-function runWalk(req: AdapterRequest): {
-  state: ReturnType<typeof iterTsSources>["state"];
-  warnings: string[];
-} {
-  const root = typeof req.root === "string" ? req.root : ".";
-  const includeTests = Boolean(req.include_tests);
-  const scanVendor = Boolean(req.scan_vendor);
-  const extraFiles = validateExtraFiles(req.extra_files);
-  const onlyFile =
-    typeof req.file === "string" ? req.file : req.file === null ? null : undefined;
-
-  validateScopeField(req.scope);
-  if (onlyFile !== undefined && onlyFile !== null) {
-    validateFileField(onlyFile);
-  }
-
-  const { sources, state } = iterTsSources({
-    root,
-    scope: req.scope ?? null,
-    includeTests,
-    scanVendor,
-    extraFiles,
-    onlyFile: onlyFile ?? null,
-  });
-
-  for (const _ of sources) {
-    /* drain */
-  }
-
-  return { state, warnings: [...state.warnings] };
-}
-
 export function handle(req: AdapterRequest): Record<string, unknown> {
   const op = req.op;
   if (op === "handshake") {
@@ -132,20 +102,23 @@ export function handle(req: AdapterRequest): Record<string, unknown> {
       return { ok: true, symbols, warnings };
     }
     if (op === "trust") {
-      const { state, warnings } = runWalk(req);
-      return {
-        ok: true,
-        findings: [],
-        warnings,
-        skipped_symlinks: state.skippedSymlinks,
-        excluded_dirs_with_sources: state.excludedDirsWithSources,
-        changed_unscanned_files: [],
-      };
+      validateScopeField(req.scope);
+      return collectTrust({
+        root,
+        scope: req.scope ?? null,
+        includeTests,
+        extraFiles: validateExtraFiles(req.extra_files),
+        scanVendor: Boolean(req.scan_vendor),
+      });
     }
     if (op === "holes") {
       validateScopeField(req.scope);
-      const { warnings } = runWalk(req);
-      return { ok: true, holes: [], warnings };
+      return collectHoles({
+        root,
+        scope: req.scope ?? null,
+        includeTests,
+        scanVendor: Boolean(req.scan_vendor),
+      });
     }
     return { ok: false, message: `unsupported op: ${op}` };
   } catch (exc) {

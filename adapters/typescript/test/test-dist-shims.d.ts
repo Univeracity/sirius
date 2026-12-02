@@ -36,3 +36,10 @@ declare module "../dist/sigs.js" {
     warnings: string[];
   };
 }
+declare module "../dist/trust.js" {
+  export function collectTrust(options: Record<string, unknown>): Record<string, unknown>;
+}
+
+declare module "../dist/holes.js" {
+  export function collectHoles(options: Record<string, unknown>): Record<string, unknown>;
+}
