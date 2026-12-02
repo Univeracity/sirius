@@ -167,6 +167,35 @@ test("extra_files .gen TS and unscanned_source symlink + changed", () => {
   }
 });
 
+test("unreadable ts in walk yields unscanned_source finding and warning", () => {
+  const dir = mk();
+  const unreadable = joinUnderRoot(dir, "src/unreadable.ts");
+  try {
+    write(dir, "src/ok.ts", `export {};\n`);
+    fs.mkdirSync(path.dirname(unreadable), { recursive: true });
+    fs.writeFileSync(unreadable, `import "node:tls";\n`, "utf8");
+    fs.chmodSync(unreadable, 0o000);
+    const resp = handle({ op: "trust", root: dir });
+    assert.equal(resp.ok, true);
+    const findings = resp.findings as { category: string; file: string }[];
+    const warnings = resp.warnings as string[];
+    assert.ok(
+      findings.some(
+        (f) =>
+          f.category === "unscanned_source" && f.file === "src/unreadable.ts",
+      ),
+    );
+    assert.ok(warnings.some((w) => w.includes("unreadable.ts")));
+  } finally {
+    try {
+      fs.chmodSync(unreadable, 0o644);
+    } catch {
+      /* ignore */
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("mode 000 extra file warning after walk drain", () => {
   const dir = mk();
   const secret = joinUnderRoot(dir, "src/secret.ts");

@@ -602,6 +602,7 @@ export function collectTrust(
 
   const walkWarnings = [...state.warnings];
 
+  const symlinked = new Set(state.symlinkedTsFiles);
   for (const symRel of [...new Set(state.symlinkedTsFiles)].sort()) {
     pushFinding(
       findings,
@@ -610,6 +611,21 @@ export function collectTrust(
       "unscanned_source",
       "symlinked TypeScript source file was skipped and not scanned",
       "(symlink)",
+      "ast_only",
+    );
+  }
+
+  for (const unreadRel of [...new Set(state.unreadableTsFiles)].sort()) {
+    if (symlinked.has(unreadRel)) {
+      continue;
+    }
+    pushFinding(
+      findings,
+      unreadRel,
+      1,
+      "unscanned_source",
+      "unreadable TypeScript source file could not be read",
+      "(unreadable)",
       "ast_only",
     );
   }

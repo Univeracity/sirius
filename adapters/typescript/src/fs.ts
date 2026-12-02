@@ -121,6 +121,7 @@ export class ScanState {
   skippedSymlinks = 0;
   excludedDirsWithSources = 0;
   symlinkedTsFiles: string[] = [];
+  unreadableTsFiles: string[] = [];
 
   warn(msg: string): void {
     if (this.warnings.length < MAX_WARNINGS) {
@@ -136,6 +137,13 @@ export class ScanState {
     }
     if (isTs && !this.symlinkedTsFiles.includes(norm)) {
       this.symlinkedTsFiles.push(norm);
+    }
+  }
+
+  recordUnreadable(rel: string): void {
+    const norm = rel.replace(/\\/g, "/");
+    if (!this.unreadableTsFiles.includes(norm)) {
+      this.unreadableTsFiles.push(norm);
     }
   }
 }
@@ -310,6 +318,7 @@ function* walkDir(
         const text = readRegularFileUtf8(abs);
         yield { rel: rel.replace(/\\/g, "/"), text };
       } catch (exc) {
+        state.recordUnreadable(rel);
         state.warn(`failed to read ${rel}: ${exc}`);
       }
     }
@@ -476,6 +485,7 @@ function readExtraFile(
     if (strict) {
       throw new Error(`cannot read ${JSON.stringify(norm)}: ${exc}`);
     }
+    state.recordUnreadable(norm);
     state.warn(`failed to read ${norm}: ${exc}`);
     return null;
   }
