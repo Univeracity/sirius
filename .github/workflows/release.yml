@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -80,6 +80,8 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     steps:
       - name: Download all archives
         uses: actions/download-artifact@v7
@@ -100,3 +102,38 @@ jobs:
           files: |
             release-assets/*.tar.gz
             release-assets/SHA256SUMS.txt
+
+  publish-crates:
+    name: Publish Crates to crates.io
+    needs: publish
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment: publish-crates
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify release tag matches workspace version
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          WORKSPACE_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "v${WORKSPACE_VER}" != "${REF_NAME}" ]; then
+            echo "Tag ${REF_NAME} does not match Cargo.toml workspace version v${WORKSPACE_VER}" >&2
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Authenticate with crates.io (Trusted Publishing)
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish workspace crates to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --workspace --locked
