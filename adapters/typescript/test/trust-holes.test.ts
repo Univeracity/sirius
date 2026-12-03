@@ -415,3 +415,61 @@ function g() { // sirius:hole
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("symlinked root package.json warns without extra_files", () => {
+  const dir = mk();
+  try {
+    write(dir, "real-package.json", `{"scripts":{"prepare":"echo x"}}\n`);
+    fs.symlinkSync(
+      "real-package.json",
+      joinUnderRoot(dir, "package.json"),
+    );
+    const resp = collectTrust({
+      root: dir,
+      includeTests: true,
+    }) as {
+      findings: { category: string; file: string }[];
+      warnings: string[];
+    };
+    assert.ok(
+      resp.findings.some(
+        (f) => f.category === "unscanned_source" && f.file === "package.json",
+      ),
+    );
+    assert.ok(resp.warnings.length > 0);
+    assert.ok(
+      resp.warnings.some((w) => w.includes("skipped symlinked package.json")),
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("symlinked root package.json in extra_files records changed_unscanned_files", () => {
+  const dir = mk();
+  try {
+    write(dir, "real-package.json", `{"scripts":{"prepare":"echo x"}}\n`);
+    fs.symlinkSync(
+      "real-package.json",
+      joinUnderRoot(dir, "package.json"),
+    );
+    const resp = collectTrust({
+      root: dir,
+      includeTests: true,
+      extraFiles: ["package.json"],
+    }) as {
+      findings: { category: string; file: string }[];
+      warnings: string[];
+      changed_unscanned_files: string[];
+    };
+    assert.ok(
+      resp.findings.some(
+        (f) => f.category === "unscanned_source" && f.file === "package.json",
+      ),
+    );
+    assert.deepEqual(resp.changed_unscanned_files, ["package.json"]);
+    assert.ok(resp.warnings.length > 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

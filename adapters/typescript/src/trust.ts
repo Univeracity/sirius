@@ -778,8 +778,10 @@ export function collectTrust(
       ? "symlinked package.json was skipped and not scanned"
       : "unreadable or non-regular package.json could not be read";
     recordPackageJsonUnscanned(findings, rel, reason);
-    if (fromExtra) {
-      state.warn(`failed to read package.json extra file ${rel}`);
+    if (isSym) {
+      state.warn(`skipped symlinked package.json: ${rel}`);
+    } else {
+      state.warn(`failed to read package.json: ${rel}`);
     }
   };
 
