@@ -254,12 +254,26 @@ test("unresolvable extends fails closed", () => {
     write(
       dir,
       "tsconfig.json",
-      JSON.stringify({ extends: "./missing-base.json", include: ["src"] }),
+      JSON.stringify({ extends: "./missing.json", include: ["src"] }),
     );
     const out = resolveTsconfigTargets({ root: dir });
     assert.equal(out.ok, false);
     if (out.ok) return;
     assert.equal(out.reason, "unresolvable_extends");
+    assert.match(
+      out.message,
+      /^unresolvable extends in tsconfig\.json: cannot resolve \.\/missing\.json$/,
+      `unexpected message: ${out.message}`,
+    );
+    assert.ok(
+      !out.message.startsWith("Error: unresolvable extends in"),
+      "must not nest Error: before extends prefix",
+    );
+    assert.equal(
+      (out.message.match(/unresolvable extends in/g) ?? []).length,
+      1,
+      "extends error prefix must not be double-wrapped",
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

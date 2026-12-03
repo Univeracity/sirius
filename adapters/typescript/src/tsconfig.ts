@@ -311,6 +311,10 @@ function resolveExtendsRel(
   throw new Error(`cannot resolve ${extendsField}`);
 }
 
+function extendsFailureReason(exc: unknown): string {
+  return String(exc).replace(/^Error:\s*/, "");
+}
+
 function validateExtendsResolvable(
   root: string,
   configRel: string,
@@ -350,9 +354,9 @@ function validateExtendsResolvable(
       const extendsRel = resolveExtendsRel(root, configRel, ext);
       errors.push(...validateExtendsResolvable(root, extendsRel, seen));
     } catch (exc) {
-      const msg = String(exc);
+      const msg = extendsFailureReason(exc);
       errors.push(
-        msg.includes("unresolvable extends")
+        msg.includes("unresolvable extends in ")
           ? msg
           : `unresolvable extends in ${configRel}: ${msg}`,
       );
@@ -399,7 +403,7 @@ function collectSolutionTargets(
 
   const extendsErrors = validateExtendsResolvable(root, configRel);
   if (extendsErrors.length > 0) {
-    throw new Error(`unresolvable extends in ${configRel}: ${extendsErrors[0]}`);
+    throw new Error(extendsErrors[0]);
   }
 
   if (isSolutionStyle(raw)) {
@@ -648,7 +652,8 @@ function expandEntryTarget(root: string, configRel: string): string[] {
   try {
     return dedupeSort(collectSolutionTargets(root, configRel, []));
   } catch (exc) {
-    const msg = String(exc);
+    const msg =
+      exc instanceof Error ? exc.message : extendsFailureReason(exc);
     if (msg.includes("reference cycle")) {
       throw Object.assign(new Error(msg), {
         reason: "reference_cycle" as const,
