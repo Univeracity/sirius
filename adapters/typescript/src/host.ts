@@ -95,6 +95,39 @@ function relPosixFromAbs(rootAbs: string, absPath: string): string | null {
   return rel;
 }
 
+function realpathSafe(absPath: string): string {
+  try {
+    return fs.realpathSync.native(absPath);
+  } catch {
+    return path.resolve(absPath);
+  }
+}
+
+/** Map an absolute path to a workspace-relative POSIX path (macOS /private vs /var). */
+function relUnderWorkspaceRoot(rootAbs: string, absPath: string): string | null {
+  const rootReal = realpathSafe(rootAbs);
+  const absReal = realpathSafe(absPath);
+  const pairs: [string, string][] = [
+    [rootAbs, absPath],
+    [rootAbs, absReal],
+    [rootReal, absPath],
+    [rootReal, absReal],
+  ];
+  const seen = new Set<string>();
+  for (const [root, p] of pairs) {
+    const key = `${root}\0${p}`;
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    const rel = relPosixFromAbs(root, p);
+    if (rel !== null) {
+      return rel;
+    }
+  }
+  return null;
+}
+
 function hasNodeModulesSegment(relPosix: string): boolean {
   return relPosix.split("/").some((s) => s === "node_modules");
 }
@@ -130,7 +163,7 @@ function readRegularNoFollow(absPath: string): string | undefined {
 
 /** Workspace configs & sources: no symlink in any ancestor segment, O_NOFOLLOW leaf. */
 export function segmentsUnderRoot(rootAbs: string, absPath: string): string[] | null {
-  const rel = relPosixFromAbs(rootAbs, absPath);
+  const rel = relUnderWorkspaceRoot(rootAbs, absPath);
   if (rel === null) {
     return null;
   }
@@ -248,7 +281,7 @@ function resolveWorkspaceAbsPath(
   state: ConfinedHostState,
 ): WorkspacePathResolution {
   const rootAbs = workspaceRootAbs(root);
-  const rel = relPosixFromAbs(rootAbs, absPath);
+  const rel = relUnderWorkspaceRoot(rootAbs, absPath);
   const displayRel = rel ?? absPath;
   const segs = segmentsUnderRoot(rootAbs, absPath);
   if (segs === null) {
@@ -368,7 +401,7 @@ function readNodeModulesWorkspaceFile(
   state: ConfinedHostState,
 ): string | undefined {
   const rootAbs = workspaceRootAbs(root);
-  const rel = relPosixFromAbs(rootAbs, absPath);
+  const rel = relUnderWorkspaceRoot(rootAbs, absPath);
   if (rel === null || !hasNodeModulesSegment(rel)) {
     return undefined;
   }
@@ -396,31 +429,21 @@ export function readFileConfined(
   options: ts.CompilerOptions,
   state: ConfinedHostState,
 ): string | undefined {
-  const rootAbs = workspaceRootAbs(root);
-  const rel = relPosixFromAbs(rootAbs, absPath);
-
-  if (rel !== null && !hasNodeModulesSegment(rel)) {
-    const strict = readStrictWorkspaceFile(root, absPath);
-    if (strict !== undefined) {
-      return strict;
-    }
-  } else if (rel !== null && hasNodeModulesSegment(rel)) {
-    const nm = readNodeModulesWorkspaceFile(root, absPath, state);
-    if (nm !== undefined) {
-      return nm;
-    }
-    return undefined;
-  }
-
-  if (rel === null) {
-    return undefined;
-  }
-
   if (isUnderBundledLib(options, absPath)) {
     return ts.sys.readFile(absPath);
   }
 
-  return undefined;
+  const rootAbs = workspaceRootAbs(root);
+  const rel = relUnderWorkspaceRoot(rootAbs, absPath);
+  if (rel === null) {
+    return undefined;
+  }
+
+  if (!hasNodeModulesSegment(rel)) {
+    return readStrictWorkspaceFile(root, absPath);
+  }
+
+  return readNodeModulesWorkspaceFile(root, absPath, state);
 }
 
 function mergeExtensions(
@@ -552,6 +575,42 @@ export function makeConfinedCompilerHost(
   );
   const base = ts.createCompilerHost(effectiveOptions, true);
 
+  const sourceFileFromConfinedRead = (
+    fileName: string,
+    languageVersionOrOptions: ts.ScriptTarget | ts.CreateSourceFileOptions,
+    scriptKind?: ts.ScriptKind,
+  ): ts.SourceFile | undefined => {
+    if (isCachedDeclarationFile(fileName)) {
+      const hit = state.sourceFileCache?.get(fileName);
+      if (hit) {
+        return hit;
+      }
+    }
+    const text = readFileConfined(root, fileName, effectiveOptions, state);
+    if (text === undefined) {
+      return undefined;
+    }
+    const languageVersion =
+      typeof languageVersionOrOptions === "number"
+        ? languageVersionOrOptions
+        : languageVersionOrOptions.languageVersion;
+    const resolvedScriptKind = scriptKind ?? ts.ScriptKind.TS;
+    const sf = ts.createSourceFile(
+      fileName,
+      text,
+      languageVersion,
+      false,
+      resolvedScriptKind,
+    );
+    if (isCachedDeclarationFile(fileName)) {
+      if (!state.sourceFileCache) {
+        state.sourceFileCache = new Map();
+      }
+      state.sourceFileCache.set(fileName, sf);
+    }
+    return sf;
+  };
+
   const host = {
     ...base,
     getCurrentDirectory: () => rootAbs,
@@ -572,44 +631,28 @@ export function makeConfinedCompilerHost(
     directoryExists: (dir) =>
       confinedDirectoryExists(root, dir, state),
     getDirectories: (dir) => confinedGetDirectories(root, dir, state),
-  } as ts.CompilerHost & {
-    createSourceFile?: (
-      fileName: string,
-      languageVersion: ts.ScriptTarget,
-      scriptKind: ts.ScriptKind,
-    ) => ts.SourceFile | undefined;
-  };
-
-  host.createSourceFile = (
-    fileName: string,
-    languageVersion: ts.ScriptTarget,
-    scriptKind: ts.ScriptKind,
-  ): ts.SourceFile | undefined => {
-    if (isCachedDeclarationFile(fileName)) {
-      const hit = state.sourceFileCache?.get(fileName);
-      if (hit) {
-        return hit;
-      }
-    }
-    const text = readFileConfined(root, fileName, effectiveOptions, state);
-    if (text === undefined) {
-      return undefined;
-    }
-    const sf = ts.createSourceFile(
+    getSourceFile: (
       fileName,
-      text,
-      languageVersion,
-      false,
-      scriptKind,
-    );
-    if (isCachedDeclarationFile(fileName)) {
-      if (!state.sourceFileCache) {
-        state.sourceFileCache = new Map();
-      }
-      state.sourceFileCache.set(fileName, sf);
-    }
-    return sf;
-  };
+      languageVersionOrOptions,
+      _onError?,
+      _shouldCreateNewSourceFile?,
+    ) =>
+      sourceFileFromConfinedRead(fileName, languageVersionOrOptions),
+    createSourceFile: (
+      fileName: string,
+      languageVersionOrOptions: ts.ScriptTarget | ts.CreateSourceFileOptions,
+      scriptKind?: ts.ScriptKind,
+    ) =>
+      sourceFileFromConfinedRead(fileName, languageVersionOrOptions, scriptKind),
+  } as ts.CompilerHost;
+
+  if ("getSourceFileByPath" in base) {
+    (host as ts.CompilerHost).getSourceFileByPath = (
+      fileName: string,
+      _path: string,
+      languageVersionOrOptions: ts.ScriptTarget | ts.CreateSourceFileOptions,
+    ) => sourceFileFromConfinedRead(fileName, languageVersionOrOptions);
+  }
 
   const resolveOptions = withWorkspacePackagePaths(
     root,

@@ -4,11 +4,16 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { handle } from "../dist/cli.js";
+import ts from "typescript";
 import {
   fingerprintForDiagnostic,
   runCheck,
 } from "../dist/check.js";
 import { joinUnderRoot } from "../dist/fs.js";
+import {
+  readFileConfined,
+  type ConfinedHostState,
+} from "../dist/host.js";
 
 function mkWorkspace(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "sirius-ts-g1-"));
@@ -276,7 +281,9 @@ test("in-workspace absolute node_modules symlink is rejected with warning", () =
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
-});test("pnpm-style node_modules symlink resolves package import", () => {
+});
+
+test("pnpm-style node_modules symlink resolves package import", () => {
   const dir = mkWorkspace();
   try {
     const pkgDir = joinUnderRoot(
@@ -373,7 +380,116 @@ test("escaping node_modules symlink warns and surfaces TS2307", () => {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(outside, { recursive: true, force: true });
   }
-});test("cli handshake advertises check capability", () => {
+});
+
+function outsideBadTsPath(): string {
+  return path.join(
+    os.tmpdir(),
+    `sirius-outside-bad-${process.pid}-${Date.now()}.ts`,
+  );
+}
+
+function writeOutsideBadTs(absPath: string): void {
+  fs.writeFileSync(absPath, 'export const n: number = "no";\n', "utf8");
+}
+
+test("tsconfig files list outside workspace path is not typechecked", () => {
+  const outsideBadTs = outsideBadTsPath();
+  writeOutsideBadTs(outsideBadTs);
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { strict: true },
+        files: [outsideBadTs],
+      }),
+    );
+    const out = runCheck({ root: dir });
+    assert.ok(
+      !out.diagnostics.some(
+        (d) => d.code === "TS2322" && d.file === outsideBadTs,
+      ),
+      `outside file must not be typechecked; diagnostics: ${JSON.stringify(out.diagnostics)}`,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    try {
+      fs.unlinkSync(outsideBadTs);
+    } catch {
+      /* ignore */
+    }
+  }
+});
+
+test("triple-slash reference to outside workspace path is not typechecked", () => {
+  const outsideBadTs = outsideBadTsPath();
+  writeOutsideBadTs(outsideBadTs);
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { strict: true },
+        include: ["src"],
+      }),
+    );
+    write(
+      dir,
+      "src/entry.ts",
+      `/// <reference path="${outsideBadTs}" />\nexport const ok = 1;\n`,
+    );
+    const out = runCheck({ root: dir });
+    assert.ok(
+      !out.diagnostics.some(
+        (d) => d.code === "TS2322" && d.file === outsideBadTs,
+      ),
+      `outside file must not be typechecked; diagnostics: ${JSON.stringify(out.diagnostics)}`,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    try {
+      fs.unlinkSync(outsideBadTs);
+    } catch {
+      /* ignore */
+    }
+  }
+});
+
+test("readFileConfined serves bundled lib and rejects outside workspace", () => {
+  const outsideBadTs = outsideBadTsPath();
+  writeOutsideBadTs(outsideBadTs);
+  const dir = mkWorkspace();
+  try {
+    const state: ConfinedHostState = { warnings: [] };
+    const opts: ts.CompilerOptions = {
+      target: ts.ScriptTarget.ES2022,
+      noEmit: true,
+    };
+    const libPath = ts.getDefaultLibFilePath(opts);
+    const libText = readFileConfined(dir, libPath, opts, state);
+    assert.ok(
+      libText !== undefined && libText.length > 0,
+      "bundled lib.d.ts must be readable",
+    );
+    assert.equal(
+      readFileConfined(dir, outsideBadTs, opts, state),
+      undefined,
+      "outside workspace .ts must not be readable",
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    try {
+      fs.unlinkSync(outsideBadTs);
+    } catch {
+      /* ignore */
+    }
+  }
+});
+
+test("cli handshake advertises check capability", () => {
   const resp = handle({ op: "handshake" }) as { capabilities?: string[] };
   assert.ok(resp.capabilities?.includes("check"));
   assert.ok(resp.capabilities?.includes("impact"));
