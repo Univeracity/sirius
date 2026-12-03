@@ -100,3 +100,49 @@ jobs:
 
       - name: Verify reference external adapter conformance on macOS
         run: ./target/debug/sirius adapter-test ./examples/sirius-adapter-python --human
+
+  verify-typescript-adapter:
+    name: TypeScript adapter (Node 20)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Node 20 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: adapters/typescript/package-lock.json
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build and test TypeScript adapter
+        working-directory: adapters/typescript
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          npm test
+
+      - name: Build sirius CLI for adapter-test
+        run: cargo build -p sirius-cli --locked
+
+      - name: adapter-test against fixture workspace
+        run: |
+          ./target/debug/sirius adapter-test "$PWD/adapters/typescript/dist/cli.js" \
+            --root "$PWD/adapters/typescript/test/fixtures/sample-workspace" \
+            --text
