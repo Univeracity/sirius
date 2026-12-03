@@ -364,6 +364,49 @@ function dedupeSort(items: string[]): string[] {
   return [...new Set(items)].sort((a, b) => a.localeCompare(b));
 }
 
+function hasNpmWorkspaces(root: string): boolean {
+  if (!confinedRegularFileExists(root, "package.json")) {
+    return false;
+  }
+  try {
+    const abs = joinUnderRoot(root, "package.json");
+    const text = readRegularFileUtf8(abs);
+    const pkg = parseJsonObject(text, "package.json") as {
+      workspaces?: unknown;
+    };
+    const workspaces = pkg.workspaces;
+    if (Array.isArray(workspaces)) {
+      return workspaces.length > 0;
+    }
+    if (workspaces && typeof workspaces === "object" && !Array.isArray(workspaces)) {
+      const packages = (workspaces as { packages?: unknown }).packages;
+      return Array.isArray(packages) && packages.length > 0;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/** When the root tsconfig covers only a slice (e.g. e2e), union in npm-workspace package tsconfigs. */
+function augmentWorkspacePackageTargets(
+  root: string,
+  targets: string[],
+  options: ResolveTsconfigOptions,
+): string[] {
+  if ((options.scopes ?? []).length > 0) {
+    return targets;
+  }
+  if (options.packageOnly || (options.packages ?? []).length > 0) {
+    return targets;
+  }
+  if (!hasNpmWorkspaces(root)) {
+    return targets;
+  }
+  const discovered = discoverPackages(root).map((p) => p.tsconfigRel);
+  return dedupeSort([...targets, ...discovered]);
+}
+
 function compileTypeScriptVersionWarning(root: string): string | undefined {
   try {
     if (!confinedRegularFileExists(root, "package.json")) {
@@ -632,7 +675,12 @@ export function resolveTsconfigTargets(
         errors: ["no tsconfig targets remained after scope/package filters"],
       };
     }
-    return { ok: true, selected_targets: selected, warnings };
+    const selected_targets = augmentWorkspacePackageTargets(
+      options.root,
+      selected,
+      options,
+    );
+    return { ok: true, selected_targets, warnings };
   } catch (exc) {
     const err = exc as Error & { reason?: TsconfigFailureReason };
     let reason = err.reason;

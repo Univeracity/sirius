@@ -8,7 +8,7 @@ import {
   posixRel,
   readRegularFileUtf8,
 } from "./fs.js";
-import { resolveTsconfigTargets } from "./tsconfig.js";
+import { findNearestTsconfig, resolveTsconfigTargets } from "./tsconfig.js";
 import { compactSignature } from "./sigs.js";
 
 export interface ImpactTarget {
@@ -264,6 +264,44 @@ function buildUnionProgram(
   return { program, compilerHost, warnings };
 }
 
+function buildProgramContainingFile(
+  root: string,
+  fileRel: string,
+  selectedTargets: string[],
+):
+  | { program: ts.Program; compilerHost: ts.CompilerHost; warnings: string[] }
+  | { error: string } {
+  const warnings: string[] = [];
+  const nearest = findNearestTsconfig(root, fileRel);
+  const ordered = [...selectedTargets].sort((a, b) => {
+    if (nearest.ok) {
+      if (a === nearest.tsconfigRel) return -1;
+      if (b === nearest.tsconfigRel) return 1;
+    }
+    return a.localeCompare(b);
+  });
+
+  for (const targetRel of ordered) {
+    const built = createProgramForConfig(root, targetRel);
+    if ("error" in built) {
+      warnings.push(`${targetRel}: ${built.error}`);
+      continue;
+    }
+    const sf = sourceFileForRel(built.program, root, fileRel);
+    if (sf) {
+      return {
+        program: built.program,
+        compilerHost: built.compilerHost,
+        warnings,
+      };
+    }
+  }
+
+  return {
+    error: `target file is not part of any resolved TypeScript program: ${fileRel}`,
+  };
+}
+
 function tokenAtPosition(sourceFile: ts.SourceFile, position: number): ts.Node {
   let token: ts.Node = sourceFile;
   outer: while (true) {
@@ -486,12 +524,17 @@ export function runImpact(options: RunImpactOptions): ImpactResult {
     return unresolved(resolved.message);
   }
 
-  const built = buildUnionProgram(options.root, resolved.selected_targets);
-  if ("error" in built) {
-    return unresolved(built.error);
+  const primary = buildProgramContainingFile(
+    options.root,
+    options.target.file,
+    resolved.selected_targets,
+  );
+  if ("error" in primary) {
+    return unresolved(primary.error);
   }
 
-  const targetSf = sourceFileForRel(
+  let built = primary;
+  let targetSf = sourceFileForRel(
     built.program,
     options.root,
     options.target.file,
@@ -502,7 +545,7 @@ export function runImpact(options: RunImpactOptions): ImpactResult {
     );
   }
 
-  const ident = locateIdentifierAtLine(
+  let ident = locateIdentifierAtLine(
     targetSf,
     options.target.line,
     options.target.name,
@@ -511,6 +554,82 @@ export function runImpact(options: RunImpactOptions): ImpactResult {
     return unresolved(
       `cannot locate symbol ${options.target.name} at ${options.target.file}:${options.target.line}`,
     );
+  }
+
+  const collectReferences = (
+    program: ts.Program,
+    compilerHost: ts.CompilerHost,
+    sf: ts.SourceFile,
+    symbol: ts.Identifier,
+  ): ts.ReferenceEntry[] | undefined => {
+    const languageService = createLanguageServiceFromProgram(
+      program,
+      compilerHost,
+    );
+    const groups = languageService.findReferences(
+      sf.fileName,
+      symbol.getStart(sf),
+    );
+    if (!groups) {
+      return undefined;
+    }
+    const out: ts.ReferenceEntry[] = [];
+    for (const group of groups) {
+      for (const ref of group.references) {
+        if (!ref.isDefinition) {
+          out.push(ref);
+        }
+      }
+    }
+    return out;
+  };
+
+  let nonDefRefs = collectReferences(
+    built.program,
+    built.compilerHost,
+    targetSf,
+    ident,
+  );
+  if (nonDefRefs === undefined) {
+    return unresolved(
+      `findReferences returned no result for ${options.target.name}`,
+    );
+  }
+
+  if (nonDefRefs.length === 0) {
+    const union = buildUnionProgram(options.root, resolved.selected_targets);
+    if (!("error" in union)) {
+      const unionSf = sourceFileForRel(
+        union.program,
+        options.root,
+        options.target.file,
+      );
+      if (unionSf) {
+        const unionIdent = locateIdentifierAtLine(
+          unionSf,
+          options.target.line,
+          options.target.name,
+        );
+        if (unionIdent) {
+          const unionRefs = collectReferences(
+            union.program,
+            union.compilerHost,
+            unionSf,
+            unionIdent,
+          );
+          if (unionRefs && unionRefs.length > 0) {
+            built = {
+              program: union.program,
+              compilerHost: union.compilerHost,
+              warnings: [...primary.warnings, ...union.warnings],
+            };
+            targetSf = unionSf;
+            ident = unionIdent;
+            nonDefRefs = unionRefs;
+          }
+        }
+      }
+    }
   }
 
   const languageService = createLanguageServiceFromProgram(

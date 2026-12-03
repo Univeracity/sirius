@@ -389,3 +389,60 @@ test("explicit referenced tsconfig file path is accepted", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("npm workspaces union root slice tsconfig with package tsconfigs", () => {
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "package.json",
+      JSON.stringify({
+        private: true,
+        workspaces: { packages: ["apps/*", "packages/*"] },
+      }),
+    );
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { strict: true, noEmit: true },
+        include: ["e2e"],
+      }),
+    );
+    write(
+      dir,
+      "apps/web/package.json",
+      JSON.stringify({ name: "@acme/web" }),
+    );
+    write(
+      dir,
+      "apps/web/tsconfig.json",
+      JSON.stringify({ include: ["src"] }),
+    );
+    write(
+      dir,
+      "packages/core/package.json",
+      JSON.stringify({ name: "@acme/core" }),
+    );
+    write(
+      dir,
+      "packages/core/tsconfig.json",
+      JSON.stringify({ include: ["src"] }),
+    );
+    const out = resolveTsconfigTargets({ root: dir });
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    assert.ok(out.selected_targets.includes("tsconfig.json"));
+    assert.ok(out.selected_targets.includes("apps/web/tsconfig.json"));
+    assert.ok(out.selected_targets.includes("packages/core/tsconfig.json"));
+    const scoped = resolveTsconfigTargets({
+      root: dir,
+      scopes: ["apps/web"],
+    });
+    assert.equal(scoped.ok, true);
+    if (!scoped.ok) return;
+    assert.ok(!scoped.selected_targets.includes("packages/core/tsconfig.json"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

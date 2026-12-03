@@ -235,6 +235,67 @@ test("target outside program returns workspace_unresolved", () => {
   }
 });
 
+test("npm workspaces root slice still resolves app package callers", () => {
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "package.json",
+      JSON.stringify({
+        private: true,
+        workspaces: { packages: ["apps/*"] },
+      }),
+    );
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { strict: true, noEmit: true },
+        include: ["e2e"],
+      }),
+    );
+    write(
+      dir,
+      "apps/web/package.json",
+      JSON.stringify({ name: "@acme/web" }),
+    );
+    write(
+      dir,
+      "apps/web/tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { strict: true, module: "NodeNext" },
+        include: ["src"],
+      }),
+    );
+    write(
+      dir,
+      "apps/web/src/widget.tsx",
+      `export function Widget(): JSX.Element { return <span />; }\n`,
+    );
+    write(
+      dir,
+      "apps/web/src/page.tsx",
+      `import { Widget } from "./widget.js";
+export function Page(): JSX.Element { return <Widget />; }
+`,
+    );
+    const out = runImpact({
+      root: dir,
+      target: { name: "Widget", file: "apps/web/src/widget.tsx", line: 1 },
+    });
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    const callRef = out.references.find(
+      (r) => r.file === "apps/web/src/page.tsx" && r.enclosing_symbol === "Page",
+    );
+    assert.ok(callRef, "expected Page caller with compiler_verified ref");
+    assert.equal(callRef!.provenance, "compiler_verified");
+    assert.ok(callRef!.declaration?.signature.includes("Page"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("cli handshake advertises impact capability", () => {
   const resp = handle({ op: "handshake" }) as { capabilities?: string[] };
   assert.ok(resp.capabilities?.includes("impact"));
