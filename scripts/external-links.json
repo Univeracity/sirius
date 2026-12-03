@@ -1,0 +1,21 @@
+{
+  "links": [
+    {
+      "id": "bezel-sirius-skill",
+      "repo": "Hedronite/bezel",
+      "ref": "main",
+      "directory": ".agents/skills/sirius",
+      "reviewed_commit": "81c0c7ddbf712e59c5ea94fbdc0d0ed0dae534a1",
+      "expected_entries": [
+        "SKILL.md",
+        "contract",
+        "fixtures",
+        "sirius.nu"
+      ],
+      "files": {
+        ".agents/skills/sirius/SKILL.md": "e64cc549b00bfd2e3a7e78fc1bdcc0ce41648c1868e5ff5810e919acd9d9d848",
+        ".agents/skills/sirius/sirius.nu": "f0f9c35ebba180a62385e568f32a7f2b24e46cf794728060248b5a45f50e0964"
+      }
+    }
+  ]
+}
