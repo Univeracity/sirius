@@ -240,6 +240,7 @@ Findings carry a provenance tier where applicable. Use `--strict-provenance` whe
 | Security policy and supported use | [SECURITY.md](SECURITY.md) |
 | Security internals and confinement | [docs/SECURITY-INTERNALS.md](docs/SECURITY-INTERNALS.md) |
 | Agent skill | [skills/sirius/SKILL.md](skills/sirius/SKILL.md) |
+| Community Nushell skill wrapper (Bezel) | [Hedronite/bezel](https://github.com/Hedronite/bezel/tree/main/.agents/skills/sirius) |
 | Contributing guide | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | Release history | [CHANGELOG.md](CHANGELOG.md) |
 
