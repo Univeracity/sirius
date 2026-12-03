@@ -5,7 +5,13 @@ import path from "node:path";
 import test from "node:test";
 import { handle } from "../dist/cli.js";
 import { joinUnderRoot } from "../dist/fs.js";
+import { runCheck } from "../dist/check.js";
 import { runImpact } from "../dist/impact.js";
+
+function fixtureRoot(name: string): string {
+  return path.join(import.meta.dirname, "..", "test", "fixtures", name);
+}
+
 
 function mkWorkspace(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "sirius-ts-g2-"));
@@ -299,4 +305,46 @@ export function Page(): JSX.Element { return <Widget />; }
 test("cli handshake advertises impact capability", () => {
   const resp = handle({ op: "handshake" }) as { capabilities?: string[] };
   assert.ok(resp.capabilities?.includes("impact"));
+});
+test("solution-workspace package-name and local callers", () => {
+  const root = fixtureRoot("solution-workspace");
+  const out = runImpact({
+    root,
+    target: { name: "sharedPing", file: "packages/lib/src/shared.ts", line: 1 },
+  });
+  assert.equal(out.ok, true);
+  if (!out.ok) return;
+  assert.ok(
+    out.references.some((r) => r.file === "apps/demo/src/app.tsx"),
+    "package-name consumer caller",
+  );
+  assert.ok(
+    out.references.some(
+      (r) => r.file === "packages/lib/src/shared.ts" && r.line > 1,
+    ),
+    "local caller",
+  );
+});
+
+test("check and impact accept root .", () => {
+  const dir = mkWorkspace();
+  try {
+    process.chdir(dir);
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({ compilerOptions: { strict: true }, include: ["src"] }),
+    );
+    write(dir, "src/a.ts", "export function dotFn(): void {}\n");
+    const check = runCheck({ root: "." });
+    assert.equal(check.ok, true);
+    const impact = runImpact({
+      root: ".",
+      target: { name: "dotFn", file: "src/a.ts", line: 1 },
+    });
+    assert.equal(impact.ok, true);
+  } finally {
+    process.chdir(os.tmpdir());
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

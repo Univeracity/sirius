@@ -33,6 +33,7 @@ test("handshake matches sirius.adapter.v1 contract", () => {
     detect_files: ["tsconfig.json"],
     detect_extensions: [".ts", ".tsx", ".mts", ".cts"],
     capabilities: ["sigs", "lookup", "trust", "holes", "check", "impact"],
+    trust_files: ["package.json"],
   });
 });
 

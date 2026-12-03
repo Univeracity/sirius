@@ -6,9 +6,20 @@ import {
   joinUnderRoot,
   parseRelSegments,
   posixRel,
-  readRegularFileUtf8,
 } from "./fs.js";
-import { findNearestTsconfig, resolveTsconfigTargets } from "./tsconfig.js";
+import {
+  makeConfinedCompilerHost,
+  makeConfinedParseHost,
+  readFileConfined,
+  workspaceRootAbs,
+  withWorkspacePackagePaths,
+  type ConfinedHostState,
+} from "./host.js";
+import {
+  buildWorkspaceModuleResolutions,
+  findNearestTsconfig,
+  resolveTsconfigTargets,
+} from "./tsconfig.js";
 import { compactSignature } from "./sigs.js";
 
 export interface ImpactTarget {
@@ -56,82 +67,8 @@ export interface RunImpactOptions {
   strict_provenance?: boolean;
 }
 
-function workspaceRootAbs(root: string): string {
-  return joinUnderRoot(root, ".");
-}
-
-function assertInsideWorkspace(root: string, absPath: string): void {
-  const rootAbs = workspaceRootAbs(root);
-  const rel = path.relative(rootAbs, absPath);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) {
-    throw new Error(`path escapes workspace: ${absPath}`);
-  }
-}
-
-function readConfinedAbs(root: string, absPath: string): string | undefined {
-  try {
-    assertInsideWorkspace(root, absPath);
-    const st = fs.lstatSync(absPath);
-    if (st.isSymbolicLink() || !st.isFile()) {
-      return undefined;
-    }
-    return readRegularFileUtf8(absPath);
-  } catch {
-    return undefined;
-  }
-}
-
-function makeConfinedParseHost(root: string): ts.ParseConfigHost {
-  return {
-    useCaseSensitiveFileNames: true,
-    fileExists: (absPath) => readConfinedAbs(root, absPath) !== undefined,
-    readFile: (absPath) => readConfinedAbs(root, absPath),
-    readDirectory: (rootDir, extensions, excludes, include, depth) => {
-      try {
-        assertInsideWorkspace(root, rootDir);
-      } catch {
-        return [];
-      }
-      const base = ts.createCompilerHost({ noEmit: true }, true);
-      const readDirectory = base.readDirectory;
-      if (!readDirectory) {
-        return [];
-      }
-      return [...readDirectory(rootDir, extensions, excludes, include, depth)];
-    },
-  };
-}
-
-function makeCompilerHost(
-  root: string,
-  options: ts.CompilerOptions,
-): ts.CompilerHost {
-  const host = ts.createCompilerHost(options, true);
-  const rootAbs = workspaceRootAbs(root);
-  return {
-    ...host,
-    getCurrentDirectory: () => rootAbs,
-    fileExists: (fileName) =>
-      readConfinedAbs(root, fileName) !== undefined || host.fileExists(fileName),
-    readFile: (fileName) =>
-      readConfinedAbs(root, fileName) ?? host.readFile(fileName),
-    readDirectory: (rootDir, extensions, excludes, include, depth) => {
-      try {
-        assertInsideWorkspace(root, rootDir);
-        const st = fs.lstatSync(rootDir);
-        if (st.isSymbolicLink()) {
-          return [];
-        }
-      } catch {
-        return [];
-      }
-      const readDirectory = host.readDirectory;
-      if (!readDirectory) {
-        return [];
-      }
-      return readDirectory(rootDir, extensions, excludes, include, depth);
-    },
-  };
+function pathHasNodeModulesSegment(fileName: string): boolean {
+  return fileName.replace(/\\/g, "/").split("/").some((s) => s === "node_modules");
 }
 
 function sourceFileForRel(
@@ -141,7 +78,7 @@ function sourceFileForRel(
 ): ts.SourceFile | undefined {
   const want = rel.replace(/\\/g, "/");
   for (const sf of program.getSourceFiles()) {
-    if (sf.fileName.includes("node_modules")) {
+    if (pathHasNodeModulesSegment(sf.fileName)) {
       continue;
     }
     const r = relPathFromAbs(root, sf.fileName);
@@ -171,7 +108,7 @@ function isImportReference(token: ts.Node): boolean {
 function relPathFromAbs(root: string, absPath: string): string | null {
   const rootAbs = workspaceRootAbs(root);
   const rel = path.relative(rootAbs, absPath).replace(/\\/g, "/");
-  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+  if (rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) {
     return null;
   }
   return rel;
@@ -184,15 +121,19 @@ function unresolved(message: string): ImpactFailure {
 function parseConfigTarget(
   root: string,
   targetRel: string,
+  state: ConfinedHostState,
 ): { parsed: ts.ParsedCommandLine } | { error: string } {
   const configAbs = joinUnderRoot(root, targetRel);
-  const readResult = ts.readConfigFile(configAbs, (p) => readConfinedAbs(root, p));
+  const stubOpts: ts.CompilerOptions = { noEmit: true };
+  const readResult = ts.readConfigFile(configAbs, (p) =>
+    readFileConfined(root, p, stubOpts, state),
+  );
   if (readResult.error) {
     return {
       error: ts.flattenDiagnosticMessageText(readResult.error.messageText, "\n"),
     };
   }
-  const host = makeConfinedParseHost(root);
+  const host = makeConfinedParseHost(root, state, stubOpts);
   const parsed = ts.parseJsonConfigFileContent(
     readResult.config,
     host,
@@ -204,17 +145,18 @@ function parseConfigTarget(
 function createProgramForConfig(
   root: string,
   targetRel: string,
+  state: ConfinedHostState,
 ): { program: ts.Program; compilerHost: ts.CompilerHost } | { error: string } {
-  const parsedOrErr = parseConfigTarget(root, targetRel);
+  const parsedOrErr = parseConfigTarget(root, targetRel, state);
   if ("error" in parsedOrErr) {
     return { error: parsedOrErr.error };
   }
   const { parsed } = parsedOrErr;
-  const compilerOptions: ts.CompilerOptions = {
+  const compilerOptions = withWorkspacePackagePaths(root, {
     ...parsed.options,
     noEmit: true,
-  };
-  const compilerHost = makeCompilerHost(root, compilerOptions);
+  }, state.workspaceResolutions);
+  const compilerHost = makeConfinedCompilerHost(root, compilerOptions, state);
   const program = ts.createProgram({
     rootNames: parsed.fileNames,
     options: compilerOptions,
@@ -225,49 +167,33 @@ function createProgramForConfig(
   return { program, compilerHost };
 }
 
-function buildUnionProgram(
+interface BuiltProgram {
+  program: ts.Program;
+  compilerHost: ts.CompilerHost;
+  targetRel: string;
+}
+
+function buildProgramsForTargets(
   root: string,
   selectedTargets: string[],
-):
-  | { program: ts.Program; compilerHost: ts.CompilerHost; warnings: string[] }
-  | { error: string } {
-  const rootNames = new Set<string>();
-  let options: ts.CompilerOptions = { noEmit: true };
-  const warnings: string[] = [];
-
+  state: ConfinedHostState,
+): { programs: BuiltProgram[] } | { error: string } {
+  const programs: BuiltProgram[] = [];
   for (const targetRel of selectedTargets) {
-    const built = createProgramForConfig(root, targetRel);
+    const built = createProgramForConfig(root, targetRel, state);
     if ("error" in built) {
-      warnings.push(`${targetRel}: ${built.error}`);
-      continue;
+      return { error: `${targetRel}: ${built.error}` };
     }
-    for (const sf of built.program.getSourceFiles()) {
-      if (sf.isDeclarationFile || sf.fileName.includes("node_modules")) {
-        continue;
-      }
-      rootNames.add(sf.fileName);
-    }
-    options = { ...options, ...built.program.getCompilerOptions(), noEmit: true };
+    programs.push({ ...built, targetRel });
   }
-
-  if (rootNames.size === 0) {
-    return { error: "no source files in resolved tsconfig targets" };
-  }
-
-  const compilerHost = makeCompilerHost(root, options);
-  const program = ts.createProgram({
-    rootNames: [...rootNames],
-    options,
-    host: compilerHost,
-  });
-
-  return { program, compilerHost, warnings };
+  return { programs };
 }
 
 function buildProgramContainingFile(
   root: string,
   fileRel: string,
   selectedTargets: string[],
+  state: ConfinedHostState,
 ):
   | { program: ts.Program; compilerHost: ts.CompilerHost; warnings: string[] }
   | { error: string } {
@@ -282,10 +208,9 @@ function buildProgramContainingFile(
   });
 
   for (const targetRel of ordered) {
-    const built = createProgramForConfig(root, targetRel);
+    const built = createProgramForConfig(root, targetRel, state);
     if ("error" in built) {
-      warnings.push(`${targetRel}: ${built.error}`);
-      continue;
+      return { error: `${targetRel}: ${built.error}` };
     }
     const sf = sourceFileForRel(built.program, root, fileRel);
     if (sf) {
@@ -302,6 +227,66 @@ function buildProgramContainingFile(
   };
 }
 
+function refsToImpact(
+  root: string,
+  program: ts.Program,
+  refs: ts.ReferenceEntry[],
+): ImpactReference[] {
+  const out: ImpactReference[] = [];
+  const dedupe = new Map<string, ImpactReference>();
+  for (const ref of refs) {
+    const absFile = ref.fileName;
+    if (isExternalReference(root, absFile)) {
+      continue;
+    }
+    const relFile = relPathFromAbs(root, absFile);
+    if (!relFile) {
+      continue;
+    }
+    const sf =
+      program.getSourceFile(absFile) ??
+      sourceFileForRel(program, root, relFile);
+    if (!sf) {
+      continue;
+    }
+    const span = ref.textSpan;
+    const startPos = span.start;
+    const startLc = sf.getLineAndCharacterOfPosition(startPos);
+    const line = startLc.line + 1;
+    const column = startLc.character + 1;
+    const key = `${relFile}:${line}:${column}`;
+    if (dedupe.has(key)) {
+      continue;
+    }
+    const token = tokenAtPosition(sf, startPos);
+    if (isImportReference(token)) {
+      continue;
+    }
+    const encDecl = enclosingDeclaration(token, sf);
+    const encName = enclosingSymbolName(encDecl, sf);
+    const declaration =
+      encDecl && !ts.isSourceFile(encDecl)
+        ? {
+            line:
+              sf.getLineAndCharacterOfPosition(encDecl.getStart(sf)).line + 1,
+            signature: compactSignature(encDecl, sf),
+          }
+        : null;
+    const fileName = path.posix.basename(relFile);
+    dedupe.set(key, {
+      file: relFile,
+      line,
+      column,
+      enclosing_symbol: encName,
+      declaration,
+      snippet: lineSnippet(sf, line),
+      is_test: isTestTsPath(relFile, fileName),
+      provenance: "compiler_verified",
+    });
+  }
+  return [...dedupe.values()].sort(sortReferences);
+}
+
 function tokenAtPosition(sourceFile: ts.SourceFile, position: number): ts.Node {
   let token: ts.Node = sourceFile;
   outer: while (true) {
@@ -313,6 +298,69 @@ function tokenAtPosition(sourceFile: ts.SourceFile, position: number): ts.Node {
     }
     return token;
   }
+}
+
+
+function targetExportSymbol(
+  program: ts.Program,
+  targetSf: ts.SourceFile,
+  ident: ts.Identifier,
+): ts.Symbol | undefined {
+  const checker = program.getTypeChecker();
+  const sym = checker.getSymbolAtLocation(ident);
+  if (!sym) {
+    return undefined;
+  }
+  return sym.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(sym) : sym;
+}
+
+function collectUsageRefsForTargetSymbol(
+  program: ts.Program,
+  targetCanon: ts.Symbol,
+  root: string,
+): ts.ReferenceEntry[] {
+  const checker = program.getTypeChecker();
+  const defs = new Set(targetCanon.declarations ?? []);
+  const out: ts.ReferenceEntry[] = [];
+  for (const sf of program.getSourceFiles()) {
+    if (sf.isDeclarationFile || pathHasNodeModulesSegment(sf.fileName)) {
+      continue;
+    }
+    if (relPathFromAbs(root, sf.fileName) === null) {
+      continue;
+    }
+    const visit = (node: ts.Node): void => {
+      if (ts.isIdentifier(node) && !isImportReference(node)) {
+        const sym = checker.getSymbolAtLocation(node);
+        if (!sym) {
+          ts.forEachChild(node, visit);
+          return;
+        }
+        let resolved = sym;
+        if (sym.flags & ts.SymbolFlags.Alias) {
+          try {
+            resolved = checker.getAliasedSymbol(sym);
+          } catch {
+            resolved = sym;
+          }
+        }
+        const decl = resolved.declarations?.[0];
+        if (decl && defs.has(decl)) {
+          out.push({
+            fileName: sf.fileName,
+            textSpan: { start: node.getStart(), length: node.getWidth() },
+            contextSpan: { start: 0, length: 0 },
+            isWriteAccess: false,
+            isDefinition: false,
+            isInString: false,
+          } as unknown as ts.ReferenceEntry);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  }
+  return out;
 }
 
 function createLanguageServiceFromProgram(
@@ -382,12 +430,36 @@ function locateIdentifierAtLine(
     if (found) {
       return;
     }
-    const id = declaredNameNode(node);
-    if (id && id.text === name) {
-      const pos = id.getStart(sourceFile);
-      const { line } = sourceFile.getLineAndCharacterOfPosition(pos);
+  const declLike =
+      ts.isFunctionDeclaration(node) ||
+      ts.isClassDeclaration(node) ||
+      ts.isInterfaceDeclaration(node) ||
+      ts.isTypeAliasDeclaration(node) ||
+      ts.isEnumDeclaration(node) ||
+      ts.isMethodDeclaration(node) ||
+      ts.isGetAccessor(node) ||
+      ts.isSetAccessor(node) ||
+      ts.isVariableDeclaration(node);
+    if (declLike) {
+      const id = declaredNameNode(node);
+      if (id && id.text === name) {
+        const declPos = node.getStart(sourceFile);
+        const idPos = id.getStart(sourceFile);
+        const declLine =
+          sourceFile.getLineAndCharacterOfPosition(declPos).line + 1;
+        const idLine = sourceFile.getLineAndCharacterOfPosition(idPos).line + 1;
+        if (declLine === line1 || idLine === line1) {
+          found = id;
+          return;
+        }
+      }
+    }
+    if (ts.isIdentifier(node) && node.text === name) {
+      const { line } = sourceFile.getLineAndCharacterOfPosition(
+        node.getStart(sourceFile),
+      );
       if (line + 1 === line1) {
-        found = id;
+        found = node;
         return;
       }
     }
@@ -420,10 +492,14 @@ function enclosingDeclaration(
       return cur;
     }
     if (ts.isArrowFunction(cur)) {
-      return cur;
+      cur = cur.parent;
+      continue;
     }
     if (ts.isFunctionExpression(cur)) {
-      return cur;
+      const parent = cur.parent;
+      if (ts.isVariableDeclaration(parent) || ts.isPropertyAssignment(parent)) {
+        return cur;
+      }
     }
     if (ts.isVariableDeclaration(cur)) {
       return cur;
@@ -440,7 +516,19 @@ function enclosingSymbolName(
   if (!decl) {
     return null;
   }
-  if (ts.isMethodDeclaration(decl) && ts.isIdentifier(decl.name)) {
+  if (ts.isConstructorDeclaration(decl)) {
+    const parent = decl.parent;
+    if (parent && ts.isClassDeclaration(parent) && parent.name) {
+      return `${parent.name.text}.constructor`;
+    }
+    return "constructor";
+  }
+  if (
+  (ts.isMethodDeclaration(decl) ||
+      ts.isGetAccessor(decl) ||
+      ts.isSetAccessor(decl)) &&
+    ts.isIdentifier(decl.name)
+  ) {
     const parent = decl.parent;
     if (parent && ts.isClassDeclaration(parent) && parent.name) {
       return `${parent.name.text}.${decl.name.text}`;
@@ -462,7 +550,7 @@ function enclosingSymbolName(
 
 function isExternalReference(root: string, absFile: string): boolean {
   const norm = absFile.replace(/\\/g, "/");
-  if (norm.includes("/node_modules/")) {
+  if (pathHasNodeModulesSegment(norm)) {
     return true;
   }
   const rel = relPathFromAbs(root, absFile);
@@ -524,39 +612,31 @@ export function runImpact(options: RunImpactOptions): ImpactResult {
     return unresolved(resolved.message);
   }
 
+  const hostState: ConfinedHostState = {
+    warnings: [],
+    workspaceResolutions: buildWorkspaceModuleResolutions(options.root),
+  };
+
+  const builtAll = buildProgramsForTargets(
+    options.root,
+    resolved.selected_targets,
+    hostState,
+  );
+  if ("error" in builtAll) {
+    return unresolved(builtAll.error);
+  }
+
   const primary = buildProgramContainingFile(
     options.root,
     options.target.file,
     resolved.selected_targets,
+    hostState,
   );
   if ("error" in primary) {
     return unresolved(primary.error);
   }
 
-  let built = primary;
-  let targetSf = sourceFileForRel(
-    built.program,
-    options.root,
-    options.target.file,
-  );
-  if (!targetSf) {
-    return unresolved(
-      `target file is not part of any resolved TypeScript program: ${options.target.file}`,
-    );
-  }
-
-  let ident = locateIdentifierAtLine(
-    targetSf,
-    options.target.line,
-    options.target.name,
-  );
-  if (!ident) {
-    return unresolved(
-      `cannot locate symbol ${options.target.name} at ${options.target.file}:${options.target.line}`,
-    );
-  }
-
-  const collectReferences = (
+  const collectNonDefRefs = (
     program: ts.Program,
     compilerHost: ts.CompilerHost,
     sf: ts.SourceFile,
@@ -584,23 +664,97 @@ export function runImpact(options: RunImpactOptions): ImpactResult {
     return out;
   };
 
-  let nonDefRefs = collectReferences(
-    built.program,
-    built.compilerHost,
-    targetSf,
-    ident,
-  );
-  if (nonDefRefs === undefined) {
+  const mergeDedupe = new Map<string, ImpactReference>();
+  let extraWarnings: string[] = [...primary.warnings];
+
+  const programsToSearch =
+    resolved.selected_targets.length > 1 ? builtAll.programs : builtAll.programs.filter((p) => {
+      const sf = sourceFileForRel(p.program, options.root, options.target.file);
+      return sf !== undefined;
+    });
+
+  if (programsToSearch.length === 0) {
     return unresolved(
-      `findReferences returned no result for ${options.target.name}`,
+      `target file is not part of any resolved TypeScript program: ${options.target.file}`,
     );
   }
 
-  if (nonDefRefs.length === 0) {
-    const union = buildUnionProgram(options.root, resolved.selected_targets);
-    if (!("error" in union)) {
+  for (const entry of programsToSearch) {
+    const sf = sourceFileForRel(
+      entry.program,
+      options.root,
+      options.target.file,
+    );
+    if (!sf) {
+      continue;
+    }
+    const ident = locateIdentifierAtLine(
+      sf,
+      options.target.line,
+      options.target.name,
+    );
+    if (!ident) {
+      continue;
+    }
+    const nonDef = collectNonDefRefs(
+      entry.program,
+      entry.compilerHost,
+      sf,
+      ident,
+    );
+    if (nonDef === undefined) {
+      return unresolved(
+        `findReferences returned no result for ${options.target.name}`,
+      );
+    }
+    const targetCanon = targetExportSymbol(entry.program, sf, ident);
+    const mergedRefs = [...nonDef];
+    if (targetCanon) {
+      mergedRefs.push(
+        ...collectUsageRefsForTargetSymbol(
+          entry.program,
+          targetCanon,
+          options.root,
+        ),
+      );
+    }
+    for (const ref of refsToImpact(options.root, entry.program, mergedRefs)) {
+      mergeDedupe.set(`${ref.file}:${ref.line}:${ref.column}`, ref);
+    }
+  }
+
+  if (resolved.selected_targets.length > 1) {
+    const rootNames = new Set<string>();
+    for (const entry of builtAll.programs) {
+      for (const sf of entry.program.getSourceFiles()) {
+        if (sf.isDeclarationFile || pathHasNodeModulesSegment(sf.fileName)) {
+          continue;
+        }
+        rootNames.add(sf.fileName);
+      }
+    }
+    if (rootNames.size > 0) {
+      const consumerProgram =
+        builtAll.programs.find((p) =>
+          p.targetRel.includes("apps/") || p.targetRel.includes("packages/"),
+        ) ?? builtAll.programs[0]!;
+      const unionOptions = {
+        ...(consumerProgram?.program.getCompilerOptions() ??
+          primary.program.getCompilerOptions()),
+        noEmit: true,
+      };
+      const unionHost = makeConfinedCompilerHost(
+        options.root,
+        unionOptions,
+        hostState,
+      );
+      const unionProgram = ts.createProgram({
+        rootNames: [...rootNames],
+        options: unionOptions,
+        host: unionHost,
+      });
       const unionSf = sourceFileForRel(
-        union.program,
+        unionProgram,
         options.root,
         options.target.file,
       );
@@ -611,107 +765,50 @@ export function runImpact(options: RunImpactOptions): ImpactResult {
           options.target.name,
         );
         if (unionIdent) {
-          const unionRefs = collectReferences(
-            union.program,
-            union.compilerHost,
+          const unionRefs = collectNonDefRefs(
+            unionProgram,
+            unionHost,
             unionSf,
             unionIdent,
           );
-          if (unionRefs && unionRefs.length > 0) {
-            built = {
-              program: union.program,
-              compilerHost: union.compilerHost,
-              warnings: [...primary.warnings, ...union.warnings],
-            };
-            targetSf = unionSf;
-            ident = unionIdent;
-            nonDefRefs = unionRefs;
+          if (unionRefs) {
+            for (const ref of refsToImpact(
+              options.root,
+              unionProgram,
+              unionRefs,
+            )) {
+              mergeDedupe.set(`${ref.file}:${ref.line}:${ref.column}`, ref);
+            }
           }
         }
       }
     }
   }
 
-  const languageService = createLanguageServiceFromProgram(
-    built.program,
-    built.compilerHost,
-  );
-  const rawRefs = languageService.findReferences(
-    targetSf.fileName,
-    ident.getStart(targetSf),
-  );
-  if (!rawRefs) {
-    return unresolved(
-      `findReferences returned no result for ${options.target.name}`,
+  if (mergeDedupe.size === 0) {
+    const primarySf = sourceFileForRel(
+      primary.program,
+      options.root,
+      options.target.file,
     );
-  }
-
-  const dedupe = new Map<string, ImpactReference>();
-
-  for (const group of rawRefs) {
-    for (const ref of group.references) {
-      if (ref.isDefinition) {
-        continue;
-      }
-      const absFile = ref.fileName;
-      if (isExternalReference(options.root, absFile)) {
-        continue;
-      }
-      const relFile = relPathFromAbs(options.root, absFile);
-      if (!relFile) {
-        continue;
-      }
-      const relFromAbs = relPathFromAbs(options.root, absFile);
-      if (!relFromAbs) {
-        continue;
-      }
-      const sf =
-        built.program.getSourceFile(absFile) ??
-        sourceFileForRel(built.program, options.root, relFromAbs);
-      if (!sf) {
-        continue;
-      }
-      const span = ref.textSpan;
-      const startPos = span.start;
-      const startLc = sf.getLineAndCharacterOfPosition(startPos);
-      const line = startLc.line + 1;
-      const column = startLc.character + 1;
-      const key = `${relFile}:${line}:${column}`;
-      if (dedupe.has(key)) {
-        continue;
-      }
-
-      const token = tokenAtPosition(sf, startPos);
-      if (isImportReference(token)) {
-        continue;
-      }
-
-      const encDecl = enclosingDeclaration(token, sf);
-      const encName = enclosingSymbolName(encDecl, sf);
-      const declaration =
-        encDecl && !ts.isSourceFile(encDecl)
-          ? {
-              line:
-                sf.getLineAndCharacterOfPosition(encDecl.getStart(sf)).line + 1,
-              signature: compactSignature(encDecl, sf),
-            }
-          : null;
-
-      const fileName = path.posix.basename(relFile);
-      dedupe.set(key, {
-        file: relFile,
-        line,
-        column,
-        enclosing_symbol: encName,
-        declaration,
-        snippet: lineSnippet(sf, line),
-        is_test: isTestTsPath(relFile, fileName),
-        provenance: "compiler_verified",
-      });
+    if (!primarySf) {
+      return unresolved(
+        `target file is not part of any resolved TypeScript program: ${options.target.file}`,
+      );
+    }
+    const identCheck = locateIdentifierAtLine(
+      primarySf,
+      options.target.line,
+      options.target.name,
+    );
+    if (!identCheck) {
+      return unresolved(
+        `cannot locate symbol ${options.target.name} at ${options.target.file}:${options.target.line}`,
+      );
     }
   }
 
-  const references = [...dedupe.values()].sort(sortReferences);
+  const references = [...mergeDedupe.values()].sort(sortReferences);
   const cold_start_ms = Math.max(0, Date.now() - started);
 
   return {
@@ -719,6 +816,6 @@ export function runImpact(options: RunImpactOptions): ImpactResult {
     provenance: "compiler_verified",
     cold_start_ms,
     references,
-    warnings: [...resolved.warnings, ...built.warnings],
+    warnings: [...resolved.warnings, ...extraWarnings, ...hostState.warnings],
   };
 }

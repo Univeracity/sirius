@@ -3,11 +3,21 @@ import path from "node:path";
 import ts from "typescript";
 import {
   joinUnderRoot,
+  normalizeWorkspaceRoot,
   parseRelSegments,
   posixRel,
   readRegularFileUtf8,
   shouldSkipDirName,
 } from "./fs.js";
+import {
+  hasNodeModulesInConfigRel,
+  parsePackageJsonObject,
+  parseTsconfigJsonObject,
+  readStrictConfigText,
+  resolveRelFromDir,
+  strictConfigExists,
+  workspaceRootAbs,
+} from "./host.js";
 
 export const BUNDLED_TYPESCRIPT_VERSION = ts.version;
 
@@ -46,7 +56,7 @@ export interface ResolveTsconfigOptions {
 interface TsconfigJsonShape {
   files?: unknown;
   references?: { path?: string }[];
-  extends?: string;
+  extends?: string | string[];
 }
 
 export interface PackageTarget {
@@ -72,101 +82,78 @@ function posixParent(dirRel: string): string {
   return idx < 0 ? "" : dirRel.slice(0, idx);
 }
 
-function resolveRelFromDir(dirRel: string, ref: string): string {
-  const segs = dirRel ? dirRel.split("/").filter(Boolean) : [];
-  for (const part of ref.replace(/\\/g, "/").split("/")) {
-    if (!part || part === ".") {
-      continue;
-    }
-    if (part === "..") {
-      if (segs.length === 0) {
-        throw new Error(`reference escapes workspace: ${ref}`);
-      }
-      segs.pop();
-      continue;
-    }
-    if (part.includes("\0")) {
-      throw new Error(`invalid path segment: ${ref}`);
-    }
-    segs.push(part);
-  }
-  return posixRel(segs);
-}
-
-function rootAbsFrom(root: string): string {
-  return joinUnderRoot(root, ".");
-}
-
-function assertInsideWorkspace(rootAbs: string, absPath: string): void {
-  const rel = path.relative(rootAbs, absPath);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) {
-    throw new Error(`path escapes workspace: ${absPath}`);
-  }
-}
-
-function relFromAbs(rootAbs: string, absPath: string): string {
-  assertInsideWorkspace(rootAbs, absPath);
-  return path.relative(rootAbs, absPath).replace(/\\/g, "/");
-}
-
-function ensureNotSymlink(absPath: string, displayRel: string): void {
-  const st = fs.lstatSync(absPath);
-  if (st.isSymbolicLink()) {
-    throw new Error(`symlinked tsconfig rejected: ${displayRel}`);
-  }
-}
-
 function confinedRegularFileExists(root: string, rel: string): boolean {
   try {
     const abs = joinUnderRoot(root, rel);
-    ensureNotSymlink(abs, rel);
     const st = fs.lstatSync(abs);
-    return st.isFile();
+    return st.isFile() || st.isSymbolicLink();
   } catch {
     return false;
   }
 }
 
 function confinedConfigExists(root: string, configRel: string): boolean {
-  return confinedRegularFileExists(root, configRel);
+  return strictConfigExists(root, configRel);
 }
 
 function readConfinedConfigText(root: string, configRel: string): string {
-  const abs = joinUnderRoot(root, configRel);
-  ensureNotSymlink(abs, configRel);
-  return readRegularFileUtf8(abs);
+  return readStrictConfigText(root, configRel);
 }
 
-function parseJsonObject(text: string, label: string): Record<string, unknown> {
-  let data: unknown;
-  try {
-    data = JSON.parse(text);
-  } catch (exc) {
-    throw new Error(`malformed JSON in ${label}: ${exc}`);
-  }
-  if (data === null || typeof data !== "object" || Array.isArray(data)) {
-    throw new Error(`malformed JSON in ${label}: expected object`);
-  }
-  return data as Record<string, unknown>;
-}
-
-function readConfinedByAbs(root: string, absPath: string): string | undefined {
-  const rootAbs = rootAbsFrom(root);
-  try {
-    assertInsideWorkspace(rootAbs, absPath);
-    ensureNotSymlink(absPath, relFromAbs(rootAbs, absPath));
-    if (!fs.lstatSync(absPath).isFile()) {
-      return undefined;
+function readPackageJsonText(root: string, pkgRel: string): string {
+  const abs = joinUnderRoot(root, pkgRel);
+  const st = fs.lstatSync(abs);
+  if (st.isSymbolicLink()) {
+    const target = fs.readlinkSync(abs);
+    if (path.isAbsolute(target)) {
+      throw new Error(`package.json symlink target escapes workspace: ${pkgRel}`);
     }
-    return readRegularFileUtf8(absPath);
-  } catch {
-    return undefined;
+    const resolved = path.resolve(path.dirname(abs), target);
+    const rootAbs = workspaceRootAbs(root);
+    const rel = path.relative(rootAbs, resolved).replace(/\\/g, "/");
+    if (rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) {
+      throw new Error(`package.json symlink target escapes workspace: ${pkgRel}`);
+    }
+    return readRegularFileUtf8(resolved);
   }
+  return readStrictConfigText(root, pkgRel);
 }
 
 function normalizeExtendsTarget(extendsRef: string): string {
   const norm = extendsRef.replace(/\\/g, "/");
   return norm.endsWith(".json") ? norm : `${norm}.json`;
+}
+
+function resolveExtendsRel(
+  root: string,
+  configRel: string,
+  extendsField: string,
+): string {
+  const configDirRel = posixDir(configRel);
+  let extendsRel = normalizeExtendsTarget(
+    resolveRelFromDir(configDirRel, extendsField),
+  );
+  if (confinedConfigExists(root, extendsRel)) {
+    return extendsRel;
+  }
+  if (!extendsField.startsWith(".") && !extendsField.startsWith("/")) {
+    const underNm = configDirRel
+      ? `${configDirRel}/node_modules/${extendsField}`
+      : `node_modules/${extendsField}`;
+    extendsRel = normalizeExtendsTarget(underNm);
+    if (confinedConfigExists(root, extendsRel)) {
+      return extendsRel;
+    }
+    if (!extendsRel.endsWith("/tsconfig.json") && hasNodeModulesInConfigRel(extendsRel)) {
+      const withTs = extendsRel.endsWith(".json")
+        ? extendsRel.replace(/\.json$/, "/tsconfig.json")
+        : `${extendsRel}/tsconfig.json`;
+      if (confinedConfigExists(root, withTs)) {
+        return withTs;
+      }
+    }
+  }
+  throw new Error(`cannot resolve ${extendsField}`);
 }
 
 function validateExtendsResolvable(
@@ -182,33 +169,36 @@ function validateExtendsResolvable(
   let raw: TsconfigJsonShape;
   try {
     const text = readConfinedConfigText(root, configRel);
-    raw = parseJsonObject(text, configRel) as TsconfigJsonShape;
+    raw = parseTsconfigJsonObject(text, configRel) as TsconfigJsonShape;
   } catch (exc) {
     return [String(exc)];
   }
 
   const extendsField = raw.extends;
-  if (typeof extendsField !== "string" || !extendsField.trim()) {
+  const refs: string[] = [];
+  if (typeof extendsField === "string" && extendsField.trim()) {
+    refs.push(extendsField.trim());
+  } else if (Array.isArray(extendsField)) {
+    for (const item of extendsField) {
+      if (typeof item === "string" && item.trim()) {
+        refs.push(item.trim());
+      }
+    }
+  }
+  if (refs.length === 0) {
     return [];
   }
 
-  const configDirRel = posixDir(configRel);
-  let extendsRel: string;
-  try {
-    extendsRel = normalizeExtendsTarget(
-      resolveRelFromDir(configDirRel, extendsField),
-    );
-  } catch (exc) {
-    return [`unresolvable extends in ${configRel}: ${exc}`];
+  const errors: string[] = [];
+  for (const ext of refs) {
+    try {
+      const extendsRel = resolveExtendsRel(root, configRel, ext);
+      errors.push(...validateExtendsResolvable(root, extendsRel, seen));
+    } catch (exc) {
+      errors.push(`unresolvable extends in ${configRel}: ${exc}`);
+    }
   }
-
-  if (!confinedConfigExists(root, extendsRel)) {
-    return [
-      `unresolvable extends in ${configRel}: cannot resolve ${extendsField}`,
-    ];
-  }
-
-  return validateExtendsResolvable(root, extendsRel, seen);
+  return errors;
 }
 
 function isSolutionStyle(cfg: TsconfigJsonShape): boolean {
@@ -245,7 +235,7 @@ function collectSolutionTargets(
   const nextStack = [...stack, configRel];
 
   const rawText = readConfinedConfigText(root, configRel);
-  const raw = parseJsonObject(rawText, configRel) as TsconfigJsonShape;
+  const raw = parseTsconfigJsonObject(rawText, configRel) as TsconfigJsonShape;
 
   const extendsErrors = validateExtendsResolvable(root, configRel);
   if (extendsErrors.length > 0) {
@@ -294,6 +284,17 @@ function targetUnderScope(targetRel: string, scopeNorm: string): boolean {
   return targetRel === scopeNorm || targetRel.startsWith(`${scopeNorm}/`);
 }
 
+function tsconfigCoversScope(tsconfigRel: string, scopeNorm: string): boolean {
+  if (!scopeNorm) {
+    return true;
+  }
+  const dir = posixDir(tsconfigRel);
+  if (dir === "") {
+    return true;
+  }
+  return scopeNorm === dir || scopeNorm.startsWith(`${dir}/`);
+}
+
 function readPackageJsonName(root: string, dirRel: string): string | undefined {
   const pkgRel = dirRel ? `${dirRel}/package.json` : "package.json";
   if (!confinedRegularFileExists(root, pkgRel)) {
@@ -301,8 +302,8 @@ function readPackageJsonName(root: string, dirRel: string): string | undefined {
   }
   try {
     const abs = joinUnderRoot(root, pkgRel);
-    const text = readRegularFileUtf8(abs);
-    const data = parseJsonObject(text, pkgRel) as { name?: unknown };
+    const text = readPackageJsonText(root, pkgRel);
+    const data = parsePackageJsonObject(text, pkgRel) as { name?: unknown };
     return typeof data.name === "string" ? data.name : undefined;
   } catch {
     return undefined;
@@ -310,7 +311,7 @@ function readPackageJsonName(root: string, dirRel: string): string | undefined {
 }
 
 function discoverPackages(root: string): PackageTarget[] {
-  const rootAbs = rootAbsFrom(root);
+  const rootAbs = workspaceRootAbs(root);
   const out: PackageTarget[] = [];
 
   function walk(dirRel: string, absDir: string, visited: Set<string>): void {
@@ -370,8 +371,8 @@ function hasNpmWorkspaces(root: string): boolean {
   }
   try {
     const abs = joinUnderRoot(root, "package.json");
-    const text = readRegularFileUtf8(abs);
-    const pkg = parseJsonObject(text, "package.json") as {
+    const text = readPackageJsonText(root, "package.json");
+    const pkg = parsePackageJsonObject(text, "package.json") as {
       workspaces?: unknown;
     };
     const workspaces = pkg.workspaces;
@@ -397,9 +398,6 @@ function augmentWorkspacePackageTargets(
   if ((options.scopes ?? []).length > 0) {
     return targets;
   }
-  if (options.packageOnly || (options.packages ?? []).length > 0) {
-    return targets;
-  }
   if (!hasNpmWorkspaces(root)) {
     return targets;
   }
@@ -413,8 +411,8 @@ function compileTypeScriptVersionWarning(root: string): string | undefined {
       return undefined;
     }
     const abs = joinUnderRoot(root, "package.json");
-    const text = readRegularFileUtf8(abs);
-    const pkg = parseJsonObject(text, "package.json") as {
+    const text = readPackageJsonText(root, "package.json");
+    const pkg = parsePackageJsonObject(text, "package.json") as {
       dependencies?: Record<string, string>;
       devDependencies?: Record<string, string>;
     };
@@ -535,14 +533,7 @@ function filterTargets(
 
   if (scopeNorms.length > 0) {
     filtered = filtered.filter((t) =>
-      scopeNorms.some((scope) => {
-        const dir = posixDir(t);
-        return (
-          targetUnderScope(t, scope) ||
-          targetUnderScope(dir, scope) ||
-          (scope && t === `${scope}/tsconfig.json`)
-        );
-      }),
+      scopeNorms.some((scope) => tsconfigCoversScope(t, scope)),
     );
   }
 
@@ -600,8 +591,9 @@ function filterTargets(
 export function resolveTsconfigTargets(
   options: ResolveTsconfigOptions,
 ): ResolveTsconfigResult {
+  const root = normalizeWorkspaceRoot(options.root);
   const warnings: string[] = [];
-  const versionWarn = compileTypeScriptVersionWarning(options.root);
+  const versionWarn = compileTypeScriptVersionWarning(root);
   if (versionWarn) {
     warnings.push(versionWarn);
   }
@@ -613,19 +605,19 @@ export function resolveTsconfigTargets(
     for (const scope of scopes) {
       const norm = normalizeScope(scope);
       const direct = norm ? `${norm}/tsconfig.json` : "tsconfig.json";
-      if (confinedConfigExists(options.root, direct)) {
+      if (confinedConfigExists(root, direct)) {
         entryConfigs.add(direct);
         continue;
       }
       const probe = norm ? `${norm}/index.ts` : "index.ts";
-      const nearest = findNearestTsconfig(options.root, probe);
+      const nearest = findNearestTsconfig(root, probe);
       if (nearest.ok) {
         entryConfigs.add(nearest.tsconfigRel);
       }
     }
   } else {
     const rootTs = "tsconfig.json";
-    const rootAbs = joinUnderRoot(options.root, rootTs);
+    const rootAbs = joinUnderRoot(root, rootTs);
     try {
       const st = fs.lstatSync(rootAbs);
       if (st.isSymbolicLink()) {
@@ -639,8 +631,12 @@ export function resolveTsconfigTargets(
     } catch {
       /* missing below */
     }
-    if (confinedConfigExists(options.root, rootTs)) {
+    if (confinedConfigExists(root, rootTs)) {
       entryConfigs.add(rootTs);
+    } else if (hasNpmWorkspaces(root)) {
+      for (const pkg of discoverPackages(root)) {
+        entryConfigs.add(pkg.tsconfigRel);
+      }
     }
   }
   if (entryConfigs.size === 0 && (options.scopes ?? []).length === 0) {
@@ -664,9 +660,22 @@ export function resolveTsconfigTargets(
   try {
     const expanded: string[] = [];
     for (const entry of entryConfigs) {
-      expanded.push(...expandEntryTarget(options.root, entry));
+      expanded.push(...expandEntryTarget(root, entry));
     }
-    const selected = filterTargets(options.root, dedupeSort(expanded), options);
+  let union = augmentWorkspacePackageTargets(
+    root,
+    dedupeSort(expanded),
+    options,
+  );
+  const validated: string[] = [];
+  for (const targetRel of union) {
+    validated.push(...expandEntryTarget(root, targetRel));
+  }
+  const selected = filterTargets(
+    root,
+    dedupeSort(validated),
+    options,
+  );
     if (selected.length === 0) {
       return {
         ok: false,
@@ -675,12 +684,7 @@ export function resolveTsconfigTargets(
         errors: ["no tsconfig targets remained after scope/package filters"],
       };
     }
-    const selected_targets = augmentWorkspacePackageTargets(
-      options.root,
-      selected,
-      options,
-    );
-    return { ok: true, selected_targets, warnings };
+    return { ok: true, selected_targets: selected, warnings };
   } catch (exc) {
     const err = exc as Error & { reason?: TsconfigFailureReason };
     let reason = err.reason;
@@ -700,4 +704,72 @@ export function resolveTsconfigTargets(
       errors: [err.message || String(err)],
     };
   }
+}
+
+function packageEntrySource(root: string, dirRel: string): string | undefined {
+  const pkgRel = dirRel ? `${dirRel}/package.json` : "package.json";
+  if (!confinedRegularFileExists(root, pkgRel)) {
+    return undefined;
+  }
+  try {
+    const data = parsePackageJsonObject(
+      readPackageJsonText(root, pkgRel),
+      pkgRel,
+    ) as {
+      main?: unknown;
+      types?: unknown;
+      module?: unknown;
+      exports?: unknown;
+    };
+    const candidates: string[] = [];
+    const pushIf = (v: unknown) => {
+      if (typeof v === "string" && v.trim()) {
+        candidates.push(v.trim());
+      }
+    };
+    pushIf(data.types);
+    pushIf(data.module);
+    pushIf(data.main);
+    if (data.exports && typeof data.exports === "object" && data.exports !== null) {
+      const exp = data.exports as Record<string, unknown>;
+      pushIf(exp.types);
+      pushIf(exp.import);
+      pushIf(exp.default);
+    }
+    if (candidates.length === 0) {
+      candidates.push("src/index.ts", "index.ts");
+    }
+    for (const c of candidates) {
+      const norm = c.replace(/^\.\//, "");
+      const rel = dirRel ? `${dirRel}/${norm}` : norm;
+      try {
+        const abs = joinUnderRoot(root, rel);
+        const st = fs.lstatSync(abs);
+        if (st.isFile() && !st.isSymbolicLink()) {
+          return abs;
+        }
+      } catch {
+        /* try next */
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+export function buildWorkspaceModuleResolutions(
+  root: string,
+): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const pkg of discoverPackages(root)) {
+    if (!pkg.name) {
+      continue;
+    }
+    const abs = packageEntrySource(root, pkg.dirRel);
+    if (abs) {
+      out.set(pkg.name, abs);
+    }
+  }
+  return out;
 }

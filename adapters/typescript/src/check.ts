@@ -1,8 +1,14 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
-import { joinUnderRoot, readRegularFileUtf8 } from "./fs.js";
+import { joinUnderRoot } from "./fs.js";
+import {
+  makeConfinedCompilerHost,
+  makeConfinedParseHost,
+  readFileConfined,
+  workspaceRootAbs,
+  type ConfinedHostState,
+} from "./host.js";
 import { resolveTsconfigTargets, type ResolveTsconfigResult } from "./tsconfig.js";
 
 export interface RunCheckOptions {
@@ -36,84 +42,6 @@ export interface CheckResponse {
   warnings: string[];
 }
 
-function workspaceRootAbs(root: string): string {
-  return joinUnderRoot(root, ".");
-}
-
-function assertInsideWorkspace(root: string, absPath: string): void {
-  const rootAbs = workspaceRootAbs(root);
-  const rel = path.relative(rootAbs, absPath);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) {
-    throw new Error(`path escapes workspace: ${absPath}`);
-  }
-}
-
-function readConfinedAbs(root: string, absPath: string): string | undefined {
-  try {
-    assertInsideWorkspace(root, absPath);
-    const st = fs.lstatSync(absPath);
-    if (st.isSymbolicLink() || !st.isFile()) {
-      return undefined;
-    }
-    return readRegularFileUtf8(absPath);
-  } catch {
-    return undefined;
-  }
-}
-
-function makeConfinedParseHost(root: string): ts.ParseConfigHost {
-  const rootAbs = workspaceRootAbs(root);
-  return {
-    useCaseSensitiveFileNames: true,
-    fileExists: (absPath) => readConfinedAbs(root, absPath) !== undefined,
-    readFile: (absPath) => readConfinedAbs(root, absPath),
-    readDirectory: (rootDir, extensions, excludes, include, depth) => {
-      try {
-        assertInsideWorkspace(root, rootDir);
-      } catch {
-        return [];
-      }
-      const base = ts.createCompilerHost({ noEmit: true }, true);
-      const readDirectory = base.readDirectory;
-      if (!readDirectory) {
-        return [];
-      }
-      return [...readDirectory(rootDir, extensions, excludes, include, depth)];
-    },
-  };
-}
-
-function makeCompilerHost(
-  root: string,
-  options: ts.CompilerOptions,
-): ts.CompilerHost {
-  const host = ts.createCompilerHost(options, true);
-  const rootAbs = workspaceRootAbs(root);
-  return {
-    ...host,
-    getCurrentDirectory: () => rootAbs,
-    fileExists: (fileName) =>
-      readConfinedAbs(root, fileName) !== undefined || host.fileExists(fileName),
-    readFile: (fileName) =>
-      readConfinedAbs(root, fileName) ?? host.readFile(fileName),
-    readDirectory: (rootDir, extensions, excludes, include, depth) => {
-      try {
-        assertInsideWorkspace(root, rootDir);
-        const st = fs.lstatSync(rootDir);
-        if (st.isSymbolicLink()) {
-          return [];
-        }
-      } catch {
-        return [];
-      }
-      const readDirectory = host.readDirectory;
-      if (!readDirectory) {
-        return [];
-      }
-      return readDirectory(rootDir, extensions, excludes, include, depth);
-    },
-  };
-}
 
 function severityFromCategory(
   category: ts.DiagnosticCategory,
@@ -130,7 +58,7 @@ function severityFromCategory(
 function relPathFromAbs(root: string, absPath: string): string | null {
   const rootAbs = workspaceRootAbs(root);
   const rel = path.relative(rootAbs, absPath).replace(/\\/g, "/");
-  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+  if (rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) {
     return null;
   }
   return rel;
@@ -255,11 +183,15 @@ function formatRawLog(entries: DiagnosticEntry[]): string {
 function checkProgramForTarget(
   root: string,
   targetRel: string,
+  state: ConfinedHostState,
 ): { diagnostics: ts.Diagnostic[]; invocationError?: string } {
   const configAbs = joinUnderRoot(root, targetRel);
-  const host = makeConfinedParseHost(root);
+  const compilerOptions: ts.CompilerOptions = { noEmit: true };
+  const host = makeConfinedParseHost(root, state, compilerOptions);
 
-  const readResult = ts.readConfigFile(configAbs, (p) => readConfinedAbs(root, p));
+  const readResult = ts.readConfigFile(configAbs, (p) =>
+    readFileConfined(root, p, compilerOptions, state),
+  );
   if (readResult.error) {
     return {
       diagnostics: [],
@@ -276,15 +208,15 @@ function checkProgramForTarget(
     path.dirname(configAbs),
   );
 
-  const compilerOptions: ts.CompilerOptions = {
+  const programOptions: ts.CompilerOptions = {
     ...parsed.options,
     noEmit: true,
   };
 
-  const compilerHost = makeCompilerHost(root, compilerOptions);
+  const compilerHost = makeConfinedCompilerHost(root, programOptions, state);
   const program = ts.createProgram({
     rootNames: parsed.fileNames,
-    options: compilerOptions,
+    options: programOptions,
     host: compilerHost,
     configFileParsingDiagnostics: parsed.errors,
     projectReferences: parsed.projectReferences,
@@ -325,11 +257,13 @@ export function runCheck(options: RunCheckOptions): CheckResponse {
 
   const invocation_errors: string[] = [];
   const collected: DiagnosticEntry[] = [];
+  const hostState: ConfinedHostState = { warnings: [] };
 
   for (const target of resolved.selected_targets) {
     const { diagnostics: tsDiags, invocationError } = checkProgramForTarget(
       options.root,
       target,
+      hostState,
     );
     if (invocationError) {
       invocation_errors.push(`${target}: ${invocationError}`);
@@ -353,7 +287,7 @@ export function runCheck(options: RunCheckOptions): CheckResponse {
       exit_code: 1,
       invocation_errors,
       selected_targets: resolved.selected_targets,
-      warnings: resolved.warnings,
+      warnings: [...resolved.warnings, ...hostState.warnings],
     };
   }
 
@@ -366,6 +300,6 @@ export function runCheck(options: RunCheckOptions): CheckResponse {
     exit_code: hasErrors ? 1 : 0,
     invocation_errors: [],
     selected_targets: resolved.selected_targets,
-    warnings: resolved.warnings,
+    warnings: [...resolved.warnings, ...hostState.warnings],
   };
 }

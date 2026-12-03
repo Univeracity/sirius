@@ -1,5 +1,5 @@
-import { Panel } from "./panel.js";
+import { sharedPing } from "@fixture/lib";
 
-export function App(): JSX.Element {
-  return <Panel label="ok" />;
+export function App(): string {
+  return sharedPing();
 }

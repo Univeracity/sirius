@@ -148,13 +148,22 @@ export class ScanState {
   }
 }
 
+export function normalizeWorkspaceRoot(root: string): string {
+  const t = root.trim();
+  if (t === "" || t === ".") {
+    return process.cwd();
+  }
+  return path.isAbsolute(t) ? t : path.resolve(t);
+}
+
 /** Join under workspace root without calling path.resolve(root). */
 export function joinUnderRoot(root: string, relPosix: string): string {
+  const base = normalizeWorkspaceRoot(root);
   if (!relPosix || relPosix === ".") {
-    return root;
+    return base;
   }
   const segs = relPosix.split("/").filter(Boolean);
-  return path.join(root, ...segs);
+  return path.join(base, ...segs);
 }
 
 function lstatNoFollow(absPath: string): fs.Stats {
