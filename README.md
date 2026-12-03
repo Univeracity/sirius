@@ -131,7 +131,7 @@ Commands emit compact JSON by default with total-response token budgeting and a 
 
 Sirius supports Claude Code, Codex CLI, Grok Build, and Antigravity over stdio MCP. For Claude Code, Codex CLI, or Antigravity, preview registration with `sirius agent-connect HOST --dry-run`, using `claude`, `codex`, or `antigravity` for `HOST`.
 
-Run `sirius agent-connect HOST` to register MCP. Add `--with-skill` to install the [Sirius agent skill](skills/sirius/SKILL.md) alongside it, or use `--skill-only` for shell use. Check the result with `sirius agent-status --text` and open a fresh session to load it.
+Run `sirius agent-connect HOST` to register MCP. Add `--with-skill` to install the [Sirius agent skill](skills/sirius/SKILL.md) alongside it, or use `--skill-only` for shell use. Check the result with `sirius agent-status --text` and open a fresh session to load it. For Nushell-based skill harnesses, [Hedronite/bezel](https://github.com/Hedronite/bezel/tree/main/.agents/skills/sirius) also maintains a community `sirius.nu` skill wrapper.
 
 For Grok Build's Terminal UI, run the following from a trusted workspace with `sirius-mcp` on your `PATH`:
 
