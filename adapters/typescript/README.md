@@ -86,25 +86,36 @@ sirius explain EffectStage --with-impact --strict-provenance --lang typescript -
 
 `workspace_unresolved` means the adapter could not place the symbol in any resolved program (missing `tsconfig`, broken graph, or path outside selected targets). Fix config coverage or pass `--scope` to the package that owns the file.
 
-## Latency (measured on Apple Silicon macOS, PATH symlink adapter, no workspace adapter trust)
+`workspace_unresolved` means the adapter could not place the symbol in any resolved program (missing `tsconfig`, broken graph, or path outside selected targets). Fix config coverage or pass `--scope` to the package that owns the file.
 
-Three consecutive runs against a **477-file TypeScript/TSX monorepo** (fresh clone, no `npm install`; compiler missing modules are expected and do not block `impact` reference resolution).
+## Latency (measured on Apple Silicon macOS, PATH symlink adapter, `--no-daemon`)
 
-| Op | Run | Wall ms (CLI) | Adapter `duration_ms` / `cold_start_ms` |
-| --- | --- | ---: | --- |
-| `check --lang typescript` | 1 (cold) | 6837 | 5353 (`duration_ms`) |
-| `check --lang typescript` | 2 | 6765 | 5433 |
-| `check --lang typescript` | 3 | 6768 | 5429 |
-| `impact CopyButton` | 1 (cold) | 1758 | 422 (`cold_start_ms`) |
-| `impact CopyButton` | 2 | 1738 | 413 |
-| `impact CopyButton` | 3 | 1759 | 417 |
-| `impact EffectStage` | 1 (cold) | 1753 | 415 |
-| `impact EffectStage` | 2 | 1719 | 411 |
-| `impact EffectStage` | 3 | 1748 | 418 |
+Bench repo: **TypeScript/TSX monorepo** (~470+ `.ts`/`.tsx` sources, npm/Bun workspaces). Fresh git clone under `/tmp` on the same class of host.
 
-**Daemon recommendation:** Full-workspace `check` over this monorepo costs ~6.7s wall per invoke (~5.4s inside the adapter) because every package `tsconfig` is typechecked separately after npm-workspace target union. Scoped `impact` on a single app package stabilizes at ~1.7s wall (~0.41s adapter `cold_start_ms`) with warm runs within a few milliseconds—there is no cross-invoke program cache today. Use `--scope apps/…` or `--scope packages/…` when iterating; reserve full-workspace `check` for CI-style sweeps. A future Sirius adapter pool/daemon would amortize `createProgram` across calls; until then one-shot CLI is appropriate for occasional lookups and scoped paths for tight loops.
+**Without `node_modules`:** full-workspace `sirius check --lang typescript -r .` fails closed (`invocation_failed` / `workspace_unresolved`) when a discovered `tsconfig` uses package `extends` that are not present locally (for example `astro/tsconfigs/strict` on the site app). Scoped checks still run: `sirius check --lang typescript -r . --scope apps/catalog` selects that package `tsconfig` and reports ordinary compiler diagnostics (missing workspace packages are expected until install).
+
+**After workspace install** (`bun install --ignore-scripts` when the repo ships `bun.lock`; otherwise `npm ci --ignore-scripts` when an npm lockfile is present): package `extends` resolve under confined `node_modules/` (including relative pnpm-style symlinks). `sirius adapter-test` on the repo root reports **0 invocation errors** for `check`.
+
+Three consecutive cold CLI runs on the installed tree:
+
+| Op | Run | Wall ms (CLI) | Adapter ms |
+| --- | --- | ---: | ---: |
+| `check --lang typescript -r .` | 1 | 26310 | 25025 (`duration_ms`) |
+| `check --lang typescript -r .` | 2 | 26320 | 25035 |
+| `check --lang typescript -r .` | 3 | 26560 | 25279 |
+| `impact CopyButton` (`--scope apps/catalog`) | 1 | 21260 | 19748 (`cold_start_ms`) |
+| `impact CopyButton` | 2 | 21430 | 20057 |
+| `impact CopyButton` | 3 | 21490 | 20100 |
+| `impact EffectStage` (`--scope apps/catalog`) | 1 | 21080 | 19713 |
+| `impact EffectStage` | 2 | 20680 | 19280 |
+| `impact EffectStage` | 3 | 20430 | 19074 |
+| `impact createRandom` (`--scope packages/core`) | 1 | 27100 | 25734 |
+| `impact createRandom` | 2 | 27410 | 26028 |
+| `impact createRandom` | 3 | 27120 | 25746 |
+
+Each impact target returned `compiler_verified` reference groups with the expected caller counts on the installed tree.
+
+**Daemon recommendation:** Full-workspace `check` materializes every workspace `tsconfig` target (~25s adapter time on this tree after install). Prefer `--scope apps/…` or `--scope packages/…` when iterating; reserve full-workspace `check` for CI-style sweeps. There is still no cross-invoke TypeScript program cache; repeated impact on large roots is dominated by multi-target program construction (sequential programs with shared `.d.ts` `SourceFile` cache within one invocation).
 
 ## Trust boundary
-
-
 The adapter imports **only** its pinned `typescript` dependency from `adapters/typescript/package-lock.json`. It never loads `target_workspace/node_modules/typescript`, so untrusted checkouts cannot substitute the compiler used for read-only scans or semantic ops.

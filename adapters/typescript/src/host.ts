@@ -11,6 +11,8 @@ const SYMLINK_HOP_LIMIT = 32;
 export interface ConfinedHostState {
   warnings: string[];
   workspaceResolutions?: Map<string, string>;
+  /** Parsed SourceFile cache for lib + node_modules declaration files (per invocation). */
+  sourceFileCache?: Map<string, ts.SourceFile>;
 }
 
 export function workspaceRootAbs(root: string): string {
@@ -168,20 +170,96 @@ function resolveRelativeLink(fromDir: string, linkTarget: string): string {
   return path.resolve(fromDir, linkTarget);
 }
 
-/** In-workspace node_modules/: resolve relative symlinks segment-by-segment. */
-function readNodeModulesWorkspaceFile(
+function resolveNodeModulesSymlinkTarget(
+  rootAbs: string,
+  linkParentAbs: string,
+  linkTarget: string,
+  state: ConfinedHostState,
+  displayRel: string,
+): WorkspacePathResolution {
+  const norm = linkTarget.replace(/\\/g, "/").trim();
+  if (
+    path.isAbsolute(norm) ||
+    norm.startsWith("/") ||
+    norm.startsWith("\\")
+  ) {
+    pushNmEscapeWarning(state, displayRel);
+    return { kind: "escaped", displayRel };
+  }
+  const parentRel = relPosixFromAbs(rootAbs, linkParentAbs);
+  if (parentRel === null) {
+    pushNmEscapeWarning(state, displayRel);
+    return { kind: "escaped", displayRel };
+  }
+  const stack = parentRel ? parentRel.split("/").filter(Boolean) : [];
+  for (const part of norm.split("/")) {
+    if (!part || part === ".") {
+      continue;
+    }
+    if (part === "..") {
+      if (stack.length === 0) {
+        pushNmEscapeWarning(state, displayRel);
+        return { kind: "escaped", displayRel };
+      }
+      stack.pop();
+      continue;
+    }
+    stack.push(part);
+  }
+  const abs =
+    stack.length === 0 ? rootAbs : path.join(rootAbs, ...stack);
+  const inner = relPosixFromAbs(rootAbs, abs);
+  if (inner === null) {
+    pushNmEscapeWarning(state, displayRel);
+    return { kind: "escaped", displayRel };
+  }
+  return { kind: "ok", absPath: abs };
+}
+
+function isCachedDeclarationFile(fileName: string): boolean {
+  const norm = fileName.replace(/\\/g, "/");
+  if (hasNodeModulesSegment(norm) && norm.endsWith(".d.ts")) {
+    return true;
+  }
+  if (norm.includes("/typescript/lib/") && norm.endsWith(".d.ts")) {
+    return true;
+  }
+  return false;
+}
+
+function pushNmEscapeWarning(
+  state: ConfinedHostState,
+  displayRel: string,
+): void {
+  const msg = `skipped node_modules symlink escaping the workspace: ${displayRel}`;
+  if (!state.warnings.includes(msg)) {
+    state.warnings.push(msg);
+  }
+}
+
+type WorkspacePathResolution =
+  | { kind: "ok"; absPath: string }
+  | { kind: "missing" }
+  | { kind: "escaped"; displayRel: string };
+
+function resolveWorkspaceAbsPath(
   root: string,
   absPath: string,
   state: ConfinedHostState,
-): string | undefined {
+): WorkspacePathResolution {
   const rootAbs = workspaceRootAbs(root);
   const rel = relPosixFromAbs(rootAbs, absPath);
   const displayRel = rel ?? absPath;
   const segs = segmentsUnderRoot(rootAbs, absPath);
-  if (segs === null || !hasNodeModulesSegment(rel ?? "")) {
-    return undefined;
+  if (segs === null) {
+    if (rel !== null && hasNodeModulesSegment(rel)) {
+      pushNmEscapeWarning(state, displayRel);
+      return { kind: "escaped", displayRel };
+    }
+    return { kind: "missing" };
   }
 
+  const inNodeModules = hasNodeModulesSegment(rel ?? "");
   let cur = rootAbs;
   let hops = 0;
   for (let i = 0; i < segs.length; i++) {
@@ -191,45 +269,114 @@ function readNodeModulesWorkspaceFile(
     try {
       st = fs.lstatSync(next);
     } catch {
-      return undefined;
+      return { kind: "missing" };
     }
     if (st.isSymbolicLink()) {
+      if (!inNodeModules) {
+        return { kind: "missing" };
+      }
       hops += 1;
       if (hops > SYMLINK_HOP_LIMIT) {
-        state.warnings.push(
-          `skipped node_modules symlink escaping the workspace: ${displayRel}`,
-        );
-        return undefined;
+        pushNmEscapeWarning(state, displayRel);
+        return { kind: "escaped", displayRel };
       }
       let target: string;
       try {
         target = fs.readlinkSync(next);
       } catch {
-        return undefined;
+        return { kind: "missing" };
       }
-      if (path.isAbsolute(target)) {
-        state.warnings.push(
-          `skipped node_modules symlink escaping the workspace: ${displayRel}`,
-        );
-        return undefined;
+      const jumped = resolveNodeModulesSymlinkTarget(
+        rootAbs,
+        path.dirname(next),
+        target,
+        state,
+        displayRel,
+      );
+      if (jumped.kind !== "ok") {
+        return jumped;
       }
-      const resolved = resolveRelativeLink(path.dirname(next), target);
-      const rel = relPosixFromAbs(rootAbs, resolved);
-      if (rel === null) {
-        state.warnings.push(
-          `skipped node_modules symlink escaping the workspace: ${displayRel}`,
-        );
-        return undefined;
-      }
-      cur = resolved;
+      cur = jumped.absPath;
       continue;
     }
     cur = next;
     if (i < segs.length - 1 && !st.isDirectory()) {
-      return undefined;
+      return { kind: "missing" };
     }
   }
-  return readRegularNoFollow(cur);
+  return { kind: "ok", absPath: cur };
+}
+
+export function confinedDirectoryExists(
+  root: string,
+  absPath: string,
+  state: ConfinedHostState,
+): boolean {
+  try {
+    assertInsideWorkspace(root, absPath);
+  } catch {
+    return false;
+  }
+  const resolved = resolveWorkspaceAbsPath(root, absPath, state);
+  if (resolved.kind !== "ok") {
+    return false;
+  }
+  try {
+    const st = fs.statSync(resolved.absPath);
+    return st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export function confinedGetDirectories(
+  root: string,
+  absDir: string,
+  state: ConfinedHostState,
+): string[] {
+  try {
+    assertInsideWorkspace(root, absDir);
+  } catch {
+    return [];
+  }
+  const resolved = resolveWorkspaceAbsPath(root, absDir, state);
+  if (resolved.kind !== "ok") {
+    return [];
+  }
+  try {
+    const st = fs.statSync(resolved.absPath);
+    if (!st.isDirectory()) {
+      return [];
+    }
+    const names = fs.readdirSync(resolved.absPath);
+    const out: string[] = [];
+    for (const name of names) {
+      const child = path.join(resolved.absPath, name);
+      if (confinedDirectoryExists(root, child, state)) {
+        out.push(name);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function readNodeModulesWorkspaceFile(
+  root: string,
+  absPath: string,
+  state: ConfinedHostState,
+): string | undefined {
+  const rootAbs = workspaceRootAbs(root);
+  const rel = relPosixFromAbs(rootAbs, absPath);
+  if (rel === null || !hasNodeModulesSegment(rel)) {
+    return undefined;
+  }
+  const resolved = resolveWorkspaceAbsPath(root, absPath, state);
+  if (resolved.kind !== "ok") {
+    return undefined;
+  }
+  return readRegularNoFollow(resolved.absPath);
 }
 
 export function confinedFileExists(
@@ -252,16 +399,20 @@ export function readFileConfined(
   const rootAbs = workspaceRootAbs(root);
   const rel = relPosixFromAbs(rootAbs, absPath);
 
-  const strict = readStrictWorkspaceFile(root, absPath);
-  if (strict !== undefined) {
-    return strict;
-  }
-
-  if (rel !== null && hasNodeModulesSegment(rel)) {
+  if (rel !== null && !hasNodeModulesSegment(rel)) {
+    const strict = readStrictWorkspaceFile(root, absPath);
+    if (strict !== undefined) {
+      return strict;
+    }
+  } else if (rel !== null && hasNodeModulesSegment(rel)) {
     const nm = readNodeModulesWorkspaceFile(root, absPath, state);
     if (nm !== undefined) {
       return nm;
     }
+    return undefined;
+  }
+
+  if (rel === null) {
     return undefined;
   }
 
@@ -303,13 +454,17 @@ export function confinedReadDirectory(
   } catch {
     return [];
   }
-  let st: fs.Stats;
-  try {
-    st = fs.lstatSync(rootDir);
-  } catch {
+  const resolved = resolveWorkspaceAbsPath(root, rootDir, state);
+  if (resolved.kind !== "ok") {
     return [];
   }
-  if (st.isSymbolicLink() || !st.isDirectory()) {
+  const dirAbs = resolved.absPath;
+  try {
+    const st = fs.statSync(dirAbs);
+    if (!st.isDirectory()) {
+      return [];
+    }
+  } catch {
     return [];
   }
   if (depth !== undefined && depth <= 0) {
@@ -318,41 +473,33 @@ export function confinedReadDirectory(
 
   let names: string[];
   try {
-    names = fs.readdirSync(rootDir);
+    names = fs.readdirSync(dirAbs);
   } catch {
     return [];
   }
 
-  const files = mergeExtensions(rootDir, names, extensions);
+  const files = mergeExtensions(dirAbs, names, extensions);
   if (depth === undefined || depth > 1) {
     const nextDepth = depth === undefined ? undefined : depth - 1;
     for (const name of names) {
       if (!name || name === "." || name === "..") {
         continue;
       }
-      const child = path.join(rootDir, name);
-      let cst: fs.Stats;
-      try {
-        cst = fs.lstatSync(child);
-      } catch {
+      const child = path.join(dirAbs, name);
+      if (!confinedDirectoryExists(root, child, state)) {
         continue;
       }
-      if (cst.isSymbolicLink()) {
-        continue;
-      }
-      if (cst.isDirectory()) {
-        files.push(
-          ...confinedReadDirectory(
-            root,
-            child,
-            extensions,
-            _excludes,
-            nextDepth,
-            state,
-            options,
-          ),
-        );
-      }
+      files.push(
+        ...confinedReadDirectory(
+          root,
+          child,
+          extensions,
+          _excludes,
+          nextDepth,
+          state,
+          options,
+        ),
+      );
     }
   }
   return files;
@@ -373,31 +520,20 @@ export function makeConfinedParseHost(
     readFile: (absPath) =>
       readFileConfined(root, absPath, options, state),
     readDirectory: (rootDir, extensions, excludes, include, depth) => {
-      try {
-        assertInsideWorkspace(root, rootDir);
-        const st = fs.lstatSync(rootDir);
-        if (st.isSymbolicLink()) {
-          return [];
-        }
-      } catch {
+      if (!confinedDirectoryExists(root, rootDir, state)) {
         return [];
       }
+      const resolved = resolveWorkspaceAbsPath(root, rootDir, state);
+      const dir = resolved.kind === "ok" ? resolved.absPath : rootDir;
       if (!delegateReadDirectory) {
         return [];
       }
       return [
-        ...delegateReadDirectory(rootDir, extensions, excludes, include, depth),
+        ...delegateReadDirectory(dir, extensions, excludes, include, depth),
       ];
     },
-    directoryExists: (absPath) => {
-      try {
-        assertInsideWorkspace(root, absPath);
-        const st = fs.lstatSync(absPath);
-        return !st.isSymbolicLink() && st.isDirectory();
-      } catch {
-        return false;
-      }
-    },
+    directoryExists: (absPath) =>
+      confinedDirectoryExists(root, absPath, state),
     getCurrentDirectory: () => rootAbs,
   };
 }
@@ -416,7 +552,7 @@ export function makeConfinedCompilerHost(
   );
   const base = ts.createCompilerHost(effectiveOptions, true);
 
-  const host: ts.CompilerHost = {
+  const host = {
     ...base,
     getCurrentDirectory: () => rootAbs,
     fileExists: (fileName) =>
@@ -433,36 +569,46 @@ export function makeConfinedCompilerHost(
         state,
         effectiveOptions,
       ),
-    directoryExists: (dir) => {
-      try {
-        assertInsideWorkspace(root, dir);
-        const st = fs.lstatSync(dir);
-        return !st.isSymbolicLink() && st.isDirectory();
-      } catch {
-        return false;
+    directoryExists: (dir) =>
+      confinedDirectoryExists(root, dir, state),
+    getDirectories: (dir) => confinedGetDirectories(root, dir, state),
+  } as ts.CompilerHost & {
+    createSourceFile?: (
+      fileName: string,
+      languageVersion: ts.ScriptTarget,
+      scriptKind: ts.ScriptKind,
+    ) => ts.SourceFile | undefined;
+  };
+
+  host.createSourceFile = (
+    fileName: string,
+    languageVersion: ts.ScriptTarget,
+    scriptKind: ts.ScriptKind,
+  ): ts.SourceFile | undefined => {
+    if (isCachedDeclarationFile(fileName)) {
+      const hit = state.sourceFileCache?.get(fileName);
+      if (hit) {
+        return hit;
       }
-    },
-    getDirectories: (dir) => {
-      try {
-        assertInsideWorkspace(root, dir);
-        const st = fs.lstatSync(dir);
-        if (st.isSymbolicLink() || !st.isDirectory()) {
-          return [];
-        }
-        return fs
-          .readdirSync(dir)
-          .filter((n) => {
-            try {
-              const cst = fs.lstatSync(path.join(dir, n));
-              return cst.isDirectory() && !cst.isSymbolicLink();
-            } catch {
-              return false;
-            }
-          });
-      } catch {
-        return [];
+    }
+    const text = readFileConfined(root, fileName, effectiveOptions, state);
+    if (text === undefined) {
+      return undefined;
+    }
+    const sf = ts.createSourceFile(
+      fileName,
+      text,
+      languageVersion,
+      false,
+      scriptKind,
+    );
+    if (isCachedDeclarationFile(fileName)) {
+      if (!state.sourceFileCache) {
+        state.sourceFileCache = new Map();
       }
-    },
+      state.sourceFileCache.set(fileName, sf);
+    }
+    return sf;
   };
 
   const resolveOptions = withWorkspacePackagePaths(
@@ -482,21 +628,30 @@ export function makeConfinedCompilerHost(
     });
   };
 
-  return host;
+  return host as ts.CompilerHost;
 }
 
 export function readStrictConfigText(root: string, configRel: string): string {
   const abs = joinUnderRoot(root, configRel);
-  const text = readStrictWorkspaceFile(root, abs);
-  if (text === undefined) {
-    throw new Error(`cannot read confined config: ${configRel}`);
+  const strict = readStrictWorkspaceFile(root, abs);
+  if (strict !== undefined) {
+    return strict;
   }
-  return text;
+  const state: ConfinedHostState = { warnings: [] };
+  const nm = readFileConfined(root, abs, { noEmit: true }, state);
+  if (nm !== undefined) {
+    return nm;
+  }
+  throw new Error(`cannot read confined config: ${configRel}`);
 }
 
 export function strictConfigExists(root: string, configRel: string): boolean {
   const abs = joinUnderRoot(root, configRel);
-  return readStrictWorkspaceFile(root, abs) !== undefined;
+  const state: ConfinedHostState = { warnings: [] };
+  return (
+    readStrictWorkspaceFile(root, abs) !== undefined ||
+    readFileConfined(root, abs, { noEmit: true }, state) !== undefined
+  );
 }
 
 export function parseTsconfigJsonObject(

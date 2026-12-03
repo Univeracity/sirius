@@ -257,7 +257,7 @@ export function runCheck(options: RunCheckOptions): CheckResponse {
 
   const invocation_errors: string[] = [];
   const collected: DiagnosticEntry[] = [];
-  const hostState: ConfinedHostState = { warnings: [] };
+  const hostState: ConfinedHostState = { warnings: [], sourceFileCache: new Map() };
 
   for (const target of resolved.selected_targets) {
     const { diagnostics: tsDiags, invocationError } = checkProgramForTarget(

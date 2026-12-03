@@ -232,7 +232,148 @@ test("TypeScript version mismatch warning is forwarded", () => {
   }
 });
 
-test("cli handshake advertises check capability", () => {
+
+
+test("in-workspace absolute node_modules symlink is rejected with warning", () => {
+  const dir = mkWorkspace();
+  try {
+    const pkgDir = joinUnderRoot(dir, "packages/pkg");
+    fs.mkdirSync(pkgDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(pkgDir, "index.ts"),
+      "export const allowed = 1;\n",
+      "utf8",
+    );
+    fs.mkdirSync(joinUnderRoot(dir, "node_modules"), { recursive: true });
+    const nmLink = joinUnderRoot(dir, "node_modules/abs-pkg");
+    fs.symlinkSync(pkgDir, nmLink, "dir");
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: {
+          strict: true,
+          module: "Node16",
+          moduleResolution: "Node16",
+          allowImportingTsExtensions: true,
+        },
+        include: ["src"],
+      }),
+    );
+    write(
+      dir,
+      "src/main.ts",
+      'import { allowed } from "abs-pkg/index";\nexport const v = allowed;\n',
+    );
+    const out = runCheck({ root: dir });
+    assert.ok(
+      out.warnings.some((w) =>
+        w.includes("skipped node_modules symlink escaping the workspace"),
+      ),
+      `warnings: ${JSON.stringify(out.warnings)}`,
+    );
+    assert.ok(out.diagnostics.some((d) => d.code === "TS2307"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});test("pnpm-style node_modules symlink resolves package import", () => {
+  const dir = mkWorkspace();
+  try {
+    const pkgDir = joinUnderRoot(
+      dir,
+      ".pnpm/pkg@1.0.0/node_modules/@scope/pkg",
+    );
+    fs.mkdirSync(pkgDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(pkgDir, "index.ts"),
+      "export function pkgFn(): number { return 1; }\n",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(pkgDir, "package.json"),
+      JSON.stringify({ name: "@scope/pkg", types: "index.ts" }),
+      "utf8",
+    );
+    const nmLink = joinUnderRoot(dir, "node_modules/@scope/pkg");
+    fs.mkdirSync(path.dirname(nmLink), { recursive: true });
+    const relTarget = path
+      .relative(path.dirname(nmLink), pkgDir)
+      .split(path.sep)
+      .join("/");
+    fs.symlinkSync(relTarget, nmLink, "dir");
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: {
+          strict: true,
+          module: "Node16",
+          moduleResolution: "Node16",
+          allowImportingTsExtensions: true,
+        },
+        include: ["src"],
+      }),
+    );
+    write(
+      dir,
+      "src/main.ts",
+      'import { pkgFn } from "@scope/pkg";\nexport const v = pkgFn();\n',
+    );
+    const out = runCheck({ root: dir });
+    assert.equal(
+      out.exit_code,
+      0,
+      out.diagnostics.map((d) => d.message).join("; "),
+    );
+    assert.ok(!out.diagnostics.some((d) => d.code === "TS2307"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("escaping node_modules symlink warns and surfaces TS2307", () => {
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "sirius-evil-out-"));
+  const dir = mkWorkspace();
+  try {
+    fs.writeFileSync(
+      path.join(outside, "escape.ts"),
+      "export const escapedValue = 1;\n",
+      "utf8",
+    );
+    fs.mkdirSync(joinUnderRoot(dir, "node_modules"), { recursive: true });
+    const evil = joinUnderRoot(dir, "node_modules/evil");
+    fs.symlinkSync(outside, evil, "dir");
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: {
+          strict: true,
+          module: "Node16",
+          moduleResolution: "Node16",
+          allowImportingTsExtensions: true,
+        },
+        include: ["src"],
+      }),
+    );
+    write(
+      dir,
+      "src/bad.ts",
+      'import { escapedValue } from "evil/escape";\nexport const v = escapedValue;\n',
+    );
+    const out = runCheck({ root: dir });
+    assert.ok(
+      out.warnings.some((w) =>
+        w.includes("skipped node_modules symlink escaping the workspace"),
+      ),
+      `warnings: ${JSON.stringify(out.warnings)}`,
+    );
+    assert.ok(out.diagnostics.some((d) => d.code === "TS2307"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});test("cli handshake advertises check capability", () => {
   const resp = handle({ op: "handshake" }) as { capabilities?: string[] };
   assert.ok(resp.capabilities?.includes("check"));
   assert.ok(resp.capabilities?.includes("impact"));

@@ -13,11 +13,15 @@ import {
   hasNodeModulesInConfigRel,
   parsePackageJsonObject,
   parseTsconfigJsonObject,
+  readFileConfined,
   readStrictConfigText,
   resolveRelFromDir,
   strictConfigExists,
   workspaceRootAbs,
+  type ConfinedHostState,
 } from "./host.js";
+
+const STUB_COMPILER_OPTIONS: ts.CompilerOptions = { noEmit: true };
 
 export const BUNDLED_TYPESCRIPT_VERSION = ts.version;
 
@@ -124,6 +128,118 @@ function normalizeExtendsTarget(extendsRef: string): string {
   return norm.endsWith(".json") ? norm : `${norm}.json`;
 }
 
+function tsconfigCandidateRels(baseRel: string): string[] {
+  const norm = baseRel.replace(/\\/g, "/");
+  const withJson = normalizeExtendsTarget(norm);
+  const out = [withJson];
+  if (!withJson.endsWith("/tsconfig.json")) {
+    out.push(
+      withJson.endsWith(".json")
+        ? withJson.replace(/\.json$/, "/tsconfig.json")
+        : `${withJson.replace(/\.json$/, "")}/tsconfig.json`,
+    );
+  }
+  return [...new Set(out)];
+}
+
+function confinedTsconfigReadable(root: string, configRel: string): boolean {
+  if (confinedConfigExists(root, configRel)) {
+    return true;
+  }
+  for (const cand of tsconfigCandidateRels(configRel)) {
+    if (cand !== configRel && confinedConfigExists(root, cand)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function firstExistingTsconfigRel(
+  root: string,
+  baseRels: string[],
+): string | undefined {
+  for (const base of baseRels) {
+    for (const cand of tsconfigCandidateRels(base)) {
+      if (confinedConfigExists(root, cand)) {
+        return cand;
+      }
+    }
+  }
+  return undefined;
+}
+
+function exportTargetToRel(
+  exportValue: unknown,
+  pkgRootRel: string,
+): string[] {
+  if (typeof exportValue === "string") {
+    const t = exportValue.trim().replace(/^\.\//, "");
+    if (!t) {
+      return [];
+    }
+    return [`${pkgRootRel}/${t}`.replace(/\/+/g, "/")];
+  }
+  if (
+    exportValue &&
+    typeof exportValue === "object" &&
+    !Array.isArray(exportValue)
+  ) {
+    const obj = exportValue as Record<string, unknown>;
+    const out: string[] = [];
+    for (const key of ["types", "import", "default", "require"]) {
+      const v = obj[key];
+      if (typeof v === "string" && v.trim()) {
+        out.push(...exportTargetToRel(v, pkgRootRel));
+      }
+    }
+    return out;
+  }
+  return [];
+}
+
+function resolveExtendsViaPackageExports(
+  root: string,
+  pkgRootRel: string,
+  subpath: string,
+): string | undefined {
+  const state: ConfinedHostState = { warnings: [] };
+  const pkgJsonRel = `${pkgRootRel}/package.json`;
+  const abs = joinUnderRoot(root, pkgJsonRel);
+  const text = readFileConfined(root, abs, STUB_COMPILER_OPTIONS, state);
+  if (!text) {
+    return undefined;
+  }
+  let data: Record<string, unknown>;
+  try {
+    data = parsePackageJsonObject(text, pkgJsonRel);
+  } catch {
+    return undefined;
+  }
+  const exports = data.exports;
+  const keys = [
+    `./${subpath}`,
+    `./${subpath}.json`,
+    `./${subpath}/tsconfig.json`,
+  ];
+  const candidates: string[] = [];
+  if (exports && typeof exports === "object" && !Array.isArray(exports)) {
+    const map = exports as Record<string, unknown>;
+    for (const key of keys) {
+      const hit = map[key];
+      if (hit !== undefined) {
+        candidates.push(...exportTargetToRel(hit, pkgRootRel));
+      }
+    }
+  }
+  for (const base of candidates) {
+    const found = firstExistingTsconfigRel(root, [base]);
+    if (found) {
+      return found;
+    }
+  }
+  return undefined;
+}
+
 function resolveExtendsRel(
   root: string,
   configRel: string,
@@ -133,23 +249,45 @@ function resolveExtendsRel(
   let extendsRel = normalizeExtendsTarget(
     resolveRelFromDir(configDirRel, extendsField),
   );
-  if (confinedConfigExists(root, extendsRel)) {
-    return extendsRel;
+  if (confinedTsconfigReadable(root, extendsRel)) {
+    return (
+      firstExistingTsconfigRel(root, [extendsRel]) ??
+      extendsRel
+    );
   }
   if (!extendsField.startsWith(".") && !extendsField.startsWith("/")) {
-    const underNm = configDirRel
-      ? `${configDirRel}/node_modules/${extendsField}`
-      : `node_modules/${extendsField}`;
-    extendsRel = normalizeExtendsTarget(underNm);
-    if (confinedConfigExists(root, extendsRel)) {
-      return extendsRel;
+    const slash = extendsField.indexOf("/");
+    const pkgName = slash >= 0 ? extendsField.slice(0, slash) : extendsField;
+    const subpath = slash >= 0 ? extendsField.slice(slash + 1) : "";
+
+    const nmRoots = [
+      configDirRel
+        ? `${configDirRel}/node_modules/${pkgName}`
+        : `node_modules/${pkgName}`,
+      `node_modules/${pkgName}`,
+    ];
+    const directBases = [
+      ...nmRoots.map((pkgRoot) =>
+        subpath ? `${pkgRoot}/${subpath}` : pkgRoot,
+      ),
+      configDirRel
+        ? `${configDirRel}/node_modules/${extendsField}`
+        : `node_modules/${extendsField}`,
+    ];
+    const foundDirect = firstExistingTsconfigRel(root, directBases);
+    if (foundDirect) {
+      return foundDirect;
     }
-    if (!extendsRel.endsWith("/tsconfig.json") && hasNodeModulesInConfigRel(extendsRel)) {
-      const withTs = extendsRel.endsWith(".json")
-        ? extendsRel.replace(/\.json$/, "/tsconfig.json")
-        : `${extendsRel}/tsconfig.json`;
-      if (confinedConfigExists(root, withTs)) {
-        return withTs;
+    for (const pkgRoot of nmRoots) {
+      if (subpath) {
+        const viaExports = resolveExtendsViaPackageExports(
+          root,
+          pkgRoot,
+          subpath,
+        );
+        if (viaExports) {
+          return viaExports;
+        }
       }
     }
   }
