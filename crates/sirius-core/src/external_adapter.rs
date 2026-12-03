@@ -28,6 +28,8 @@ pub struct AdapterHandshake {
     #[serde(default)]
     pub detect_extensions: Vec<String>,
     #[serde(default)]
+    pub trust_files: Vec<String>,
+    #[serde(default)]
     pub capabilities: Vec<String>,
 }
 
@@ -159,6 +161,42 @@ impl ExternalAdapter {
         }
         false
     }
+
+    /// Returns true if a workspace-relative regular file matches this adapter's
+    /// `detect_extensions` or `detect_files` (or if the adapter declared neither).
+    pub fn matches_rel_file(&self, rel: &Path) -> bool {
+        if self.manifest.detect_extensions.is_empty() && self.manifest.detect_files.is_empty() {
+            return true;
+        }
+        if path_has_matching_extension(rel, &self.manifest.detect_extensions) {
+            return true;
+        }
+        let rel_posix = rel.to_string_lossy().replace('\\', "/");
+        let name = rel.file_name().and_then(|n| n.to_str());
+        self.manifest
+            .detect_files
+            .iter()
+            .any(|f| f == &rel_posix || name == Some(f.as_str()))
+    }
+
+    /// Like `matches_rel_file`, but also honors `trust_files` and keeps forwarding
+    /// manifest/config files whose extension does not belong to another adapter's source files.
+    pub fn matches_trust_rel_file(&self, rel: &Path, other_source_exts: &[String]) -> bool {
+        if self.matches_rel_file(rel) {
+            return true;
+        }
+        let rel_posix = rel.to_string_lossy().replace('\\', "/");
+        let name = rel.file_name().and_then(|n| n.to_str());
+        if self
+            .manifest
+            .trust_files
+            .iter()
+            .any(|f| f == &rel_posix || name == Some(f.as_str()))
+        {
+            return true;
+        }
+        !path_has_matching_extension(rel, other_source_exts)
+    }
 }
 
 fn is_excluded_detect_dir(name: &str) -> bool {
@@ -174,7 +212,9 @@ fn path_has_matching_extension(path: &Path, wanted: &[String]) -> bool {
         return false;
     };
     let dotted = format!(".{ext}");
-    wanted.iter().any(|w| w == ext || w == &dotted)
+    wanted
+        .iter()
+        .any(|w| w.eq_ignore_ascii_case(ext) || w.eq_ignore_ascii_case(&dotted))
 }
 
 #[cfg(unix)]
