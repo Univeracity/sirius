@@ -6698,3 +6698,214 @@ fn end_to_end_budget_respects_total_json_tokens_compact_omissions_and_compact_si
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn external_adapter_skipped_for_non_matching_single_file_scopes_but_kept_for_dirs_and_manifests() {
+    let ws = temp_workspace("polyglot_single_file_scope");
+    write_file(
+        &ws,
+        "Cargo.toml",
+        "[package]\nname = \"polyglot_scope\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws,
+        "src/lib.rs",
+        "/// Rust helper.\npub fn rust_fn(x: u32) -> u32 {\n    let _p = unsafe { x + 1 };\n    todo!(\"finish rust_fn\")\n}\n",
+    );
+    write_file(&ws, "mock.config", "{}\n");
+    write_file(&ws, "src/app.mock", "fn mock_fn() {}\n");
+    write_file(
+        &ws,
+        "package.json",
+        "{\n  \"name\": \"demo\",\n  \"scripts\": { \"postinstall\": \"echo hi\" }\n}\n",
+    );
+
+    let adapter_path = ws.join("bin/sirius-adapter-mocklang");
+    write_file(
+        &ws,
+        "bin/sirius-adapter-mocklang",
+        r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    op = req.get("op")
+    if op == "handshake":
+        print(json.dumps({
+            "ok": True,
+            "protocol": "sirius.adapter.v1",
+            "language": "mocklang",
+            "version": "0.1.0",
+            "detect_files": ["mock.config"],
+            "detect_extensions": [".mock"],
+            "capabilities": ["sigs", "lookup", "trust", "holes"],
+        }), flush=True)
+        continue
+    scope = req.get("scope") or req.get("file")
+    if op == "trust" and scope == "package.json":
+        print(json.dumps({
+            "ok": True,
+            "findings": [{
+                "language": "mocklang",
+                "category": "build_config",
+                "file": "package.json",
+                "line": 3,
+                "snippet": "\"postinstall\": \"echo hi\"",
+                "reason": "package.json lifecycle script postinstall",
+                "diff_scope": "existing",
+                "provenance": "advisory",
+            }],
+            "warnings": [],
+        }), flush=True)
+        continue
+    if scope and scope != "src" and not scope.endswith(".mock"):
+        print(json.dumps({
+            "ok": False,
+            "message": f"non-mock single-file scope rejected: {scope}",
+        }), flush=True)
+        continue
+    if op in ("sigs", "lookup"):
+        print(json.dumps({
+            "ok": True,
+            "symbols": [{
+                "id": "src/app.mock::mock_fn",
+                "name": "mock_fn",
+                "qualified_name": "app.mock_fn",
+                "language": "mocklang",
+                "kind": "function",
+                "visibility": "public",
+                "file": "src/app.mock",
+                "line": 1,
+                "signature": "fn mock_fn()",
+                "provenance": "ast_only",
+            }],
+            "warnings": [],
+        }), flush=True)
+    elif op == "trust":
+        print(json.dumps({"ok": True, "findings": [], "warnings": []}), flush=True)
+    elif op == "holes":
+        print(json.dumps({"ok": True, "holes": [], "warnings": []}), flush=True)
+    else:
+        print(json.dumps({"ok": False, "message": f"unsupported op: {op}"}), flush=True)
+"#,
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&adapter_path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    write_file(
+        &ws,
+        ".sirius.toml",
+        "[adapters.mocklang]\ncommand = \"bin/sirius-adapter-mocklang\"\n",
+    );
+
+    let run = |args: &[&str]| {
+        let mut full = vec!["--trust-workspace-adapters"];
+        full.extend_from_slice(args);
+        run_sirius(&ws, &full)
+    };
+
+    // 1. Single-file Rust scopes skip the mocklang adapter instead of failing.
+    let sigs_rs = run(&["sigs", "src/lib.rs"]);
+    assert!(
+        sigs_rs.status.success(),
+        "sigs src/lib.rs failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&sigs_rs.stdout),
+        String::from_utf8_lossy(&sigs_rs.stderr)
+    );
+    let sigs_rs_v: Value = serde_json::from_slice(&sigs_rs.stdout).unwrap();
+    assert!(sigs_rs_v["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["name"] == "rust_fn"));
+
+    let holes_rs = run(&["holes", "src/lib.rs"]);
+    assert!(
+        holes_rs.status.success(),
+        "holes src/lib.rs failed: stderr={}",
+        String::from_utf8_lossy(&holes_rs.stderr)
+    );
+    let holes_rs_v: Value = serde_json::from_slice(&holes_rs.stdout).unwrap();
+    assert_eq!(holes_rs_v["total_holes"], 1);
+
+    let explain_rs = run(&["explain", "src/lib.rs:2", "--with-impact", "--no-daemon"]);
+    assert!(
+        explain_rs.status.success(),
+        "explain src/lib.rs:2 --with-impact failed: stderr={}",
+        String::from_utf8_lossy(&explain_rs.stderr)
+    );
+    let explain_rs_v: Value = serde_json::from_slice(&explain_rs.stdout).unwrap();
+    assert!(explain_rs_v["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["name"] == "rust_fn"));
+
+    let trust_rs = run(&["trust", "src/lib.rs"]);
+    assert!(
+        trust_rs.status.success(),
+        "trust src/lib.rs failed: stderr={}",
+        String::from_utf8_lossy(&trust_rs.stderr)
+    );
+    let trust_rs_v: Value = serde_json::from_slice(&trust_rs.stdout).unwrap();
+    assert!(trust_rs_v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["category"] == "unsafe" && f["file"] == "src/lib.rs"));
+
+    // 2. Directory scope and matching extension scope still invoke mocklang.
+    let sigs_dir = run(&["sigs", "src"]);
+    assert!(sigs_dir.status.success());
+    let sigs_dir_v: Value = serde_json::from_slice(&sigs_dir.stdout).unwrap();
+    let dir_names: Vec<&str> = sigs_dir_v["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert!(
+        dir_names.contains(&"rust_fn") && dir_names.contains(&"mock_fn"),
+        "expected both rust_fn and mock_fn in directory scope, got {dir_names:?}"
+    );
+
+    let sigs_mock = run(&["sigs", "src/app.mock"]);
+    assert!(sigs_mock.status.success());
+    let sigs_mock_v: Value = serde_json::from_slice(&sigs_mock.stdout).unwrap();
+    assert!(sigs_mock_v["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["name"] == "mock_fn"));
+
+    // 3. Manifest-scoped `trust package.json` still reaches the active mocklang adapter.
+    let trust_pkg = run(&["trust", "package.json"]);
+    assert!(
+        trust_pkg.status.success(),
+        "trust package.json failed: stderr={}",
+        String::from_utf8_lossy(&trust_pkg.stderr)
+    );
+    let trust_pkg_v: Value = serde_json::from_slice(&trust_pkg.stdout).unwrap();
+    assert!(
+        trust_pkg_v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["category"] == "build_config" && f["file"] == "package.json"),
+        "expected package.json build_config finding from mocklang, got {trust_pkg_v}"
+    );
+
+    // 4. Explicit `--lang mocklang` still invokes mocklang directly (no silent skip).
+    let explicit_err = run(&["sigs", "--lang", "mocklang", "src/lib.rs"]);
+    assert!(
+        !explicit_err.status.success(),
+        "explicit --lang mocklang should still invoke adapter and surface its error"
+    );
+
+    let _ = fs::remove_dir_all(&ws);
+}

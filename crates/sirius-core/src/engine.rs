@@ -978,6 +978,70 @@ impl SiriusEngine {
             || !matches!(adapter_lang, Language::Rust | Language::Go)
     }
 
+    fn other_source_extensions_for(
+        ext: &ExternalAdapter,
+        all_adapters: &[AdapterRef<'_>],
+    ) -> Vec<String> {
+        let mut exts = vec![".rs".to_string(), ".go".to_string()];
+        for candidate in all_adapters {
+            if let AdapterRef::External(other) = candidate {
+                if other.language_id != ext.language_id {
+                    exts.extend(other.manifest.detect_extensions.iter().cloned());
+                }
+            }
+        }
+        exts
+    }
+
+    fn should_skip_external_for_file(
+        ws: &WorkspaceRoot,
+        adapter: &AdapterRef<'_>,
+        explicit_lang: bool,
+        rel_path: &str,
+        trust_mode: bool,
+        all_adapters: &[AdapterRef<'_>],
+    ) -> bool {
+        if explicit_lang {
+            return false;
+        }
+        let AdapterRef::External(ext) = adapter else {
+            return false;
+        };
+        let path = Path::new(rel_path);
+        if !ws.has_rel_regular_file(path).unwrap_or(false) {
+            return false;
+        }
+        if trust_mode {
+            let other_exts = Self::other_source_extensions_for(ext, all_adapters);
+            !ext.matches_trust_rel_file(path, &other_exts)
+        } else {
+            !ext.matches_rel_file(path)
+        }
+    }
+
+    fn should_skip_external_for_scopes(
+        ws: &WorkspaceRoot,
+        adapter: &AdapterRef<'_>,
+        explicit_lang: bool,
+        scopes: &[String],
+        trust_mode: bool,
+        all_adapters: &[AdapterRef<'_>],
+    ) -> bool {
+        if explicit_lang || scopes.is_empty() {
+            return false;
+        }
+        scopes.iter().all(|scope| {
+            Self::should_skip_external_for_file(
+                ws,
+                adapter,
+                explicit_lang,
+                scope,
+                trust_mode,
+                all_adapters,
+            )
+        })
+    }
+
     fn collect_all_symbols(
         &self,
         ws: &WorkspaceRoot,
@@ -986,9 +1050,61 @@ impl SiriusEngine {
         lang: Option<&Language>,
         collection: SymbolCollection<'_>,
     ) -> Result<CollectedItems<SymbolEntry>, EngineError> {
+        self.collect_all_symbols_for_scopes(ws, config, opts, &[], lang, collection)
+    }
+
+    fn collect_all_symbols_for_scopes(
+        &self,
+        ws: &WorkspaceRoot,
+        config: &SiriusConfig,
+        opts: &SigsOptions,
+        scopes: &[String],
+        lang: Option<&Language>,
+        collection: SymbolCollection<'_>,
+    ) -> Result<CollectedItems<SymbolEntry>, EngineError> {
         let mut all = Vec::new();
         let mut warnings = Vec::new();
-        for adapter in self.select_adapters(ws, config, lang)? {
+        let adapters = self.select_adapters(ws, config, lang)?;
+        let explicit_lang = lang.is_some();
+        for adapter in &adapters {
+            let skip = match collection {
+                SymbolCollection::Lookup { file: Some(file) } => {
+                    Self::should_skip_external_for_file(
+                        ws,
+                        adapter,
+                        explicit_lang,
+                        file,
+                        false,
+                        &adapters,
+                    )
+                }
+                _ => {
+                    if !scopes.is_empty() {
+                        Self::should_skip_external_for_scopes(
+                            ws,
+                            adapter,
+                            explicit_lang,
+                            scopes,
+                            false,
+                            &adapters,
+                        )
+                    } else if let Some(scope) = opts.scope.as_deref() {
+                        Self::should_skip_external_for_file(
+                            ws,
+                            adapter,
+                            explicit_lang,
+                            scope,
+                            false,
+                            &adapters,
+                        )
+                    } else {
+                        false
+                    }
+                }
+            };
+            if skip {
+                continue;
+            }
             Self::verify_workspace_integrity(ws)?;
             let adapter = adapter.as_adapter();
             let collected = match collection {
@@ -1249,10 +1365,11 @@ impl SiriusEngine {
             scope: single_scope,
             include_tests: req.include_tests,
         };
-        let collected = self.collect_all_symbols(
+        let collected = self.collect_all_symbols_for_scopes(
             &ws,
             &config,
             &opts,
+            &scopes,
             req.lang.as_ref(),
             SymbolCollection::Skeleton,
         )?;
@@ -1915,9 +2032,28 @@ impl SiriusEngine {
         let mut excluded_dirs_with_sources = 0usize;
         let mut changed_unscanned_set = BTreeSet::new();
         let mut checked_languages = Vec::new();
-        for adapter in adapters {
+        for adapter in &adapters {
             let adapter_lang = adapter.as_adapter().language();
             if !Self::should_run_adapter(&ws, &adapter_lang, req.lang.is_some()) {
+                continue;
+            }
+            if Self::should_skip_external_for_scopes(
+                &ws,
+                adapter,
+                req.lang.is_some(),
+                &scopes,
+                true,
+                &adapters,
+            ) && (opts.extra_files.is_empty()
+                || Self::should_skip_external_for_scopes(
+                    &ws,
+                    adapter,
+                    req.lang.is_some(),
+                    &opts.extra_files,
+                    true,
+                    &adapters,
+                ))
+            {
                 continue;
             }
             checked_languages.push(adapter_lang);
@@ -2252,9 +2388,19 @@ impl SiriusEngine {
         let adapters = self.select_adapters(&ws, &config, req.lang.as_ref())?;
         let mut holes = Vec::new();
         let mut warnings = Vec::new();
-        for adapter in adapters {
+        for adapter in &adapters {
             let adapter_lang = adapter.as_adapter().language();
             if !Self::should_run_adapter(&ws, &adapter_lang, req.lang.is_some()) {
+                continue;
+            }
+            if Self::should_skip_external_for_scopes(
+                &ws,
+                adapter,
+                req.lang.is_some(),
+                &scopes,
+                false,
+                &adapters,
+            ) {
                 continue;
             }
             Self::verify_workspace_integrity(&ws)?;

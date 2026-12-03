@@ -62,7 +62,7 @@ sirius review --base origin/main --format markdown
 
 - **CLI session delta cache:** Set `SIRIUS_SESSION=<id>` (or pass `--session <ID>`) to elide unchanged outputs (`unchanged: true`) and auto-chain `check`/`test` `--since` snapshots. Pass `--fresh` whenever you need the full un-elided payload.
 - **Swarm lane isolation:** Pass repeatable workspace-relative `--scope <PATH>` (or `SIRIUS_SCOPE=crates/a,crates/b`) on `sigs`, `check`, `test`, `trust`, `holes`, `profile`, and `review` so findings and targets stay restricted to your lane (`check --package-only` and `test --scope` execute package-scoped Cargo/Go runs; `profile check --scope` filters reported findings).
-- **Fail-closed statuses & partial AST scans:** If `check` or `test` returns `status: "invocation_failed"`, `status: "incomplete"`, or `status: "no_targets"`, or if `sigs`/`trust`/`holes`/`review` returns `incomplete: true`, do **not** treat it as a complete clean pass—inspect `invocation_errors` / `warnings`.
+- **Partial AST scans:** If `sigs`/`trust`/`holes`/`review` returns `incomplete: true`, some files could not be read or parsed—do **not** treat it as a complete clean pass; inspect `warnings`. For `check`/`test` statuses, see **Fail-closed statuses** below.
 - **Concurrent edits:** `explain` and `impact` emit `file_sha256` anchors—if a shared file changes mid-flight, re-read before patching.
 - **MCP sessions:** Legacy sessions can elide unchanged results per connection. Modern MCP returns full results and supports explicit `since` for `check` and `test`.
 - **Broker daemon:** Rust `impact` auto-starts a shared `rust-analyzer` broker when it can reach the socket. Check it with `sirius daemon status --text` from an environment using the same `SIRIUS_DAEMON_SOCK` as the server. An unreachable socket can indicate a shell sandbox restriction.
@@ -78,7 +78,11 @@ Every Sirius result carries an explicit provenance tier—treat each accurately:
 | `ast_only` | Lexical/AST fallback | Approximate—re-run with `--strict-provenance` or verify manually if completeness is required |
 | `advisory` | Pattern-based authority/hazard ledger (`trust`, `review`) | Review signal (`unsafe`, `exec`, `fs`, `net`, `unwrap`), **not** a formal soundness proof |
 
-- **Fail-closed statuses:** If `check` or `test` returns `status: "invocation_failed"`, `status: "incomplete"`, or `status: "no_targets"`, do **not** treat it as a clean pass—inspect `invocation_errors` / `warnings`.
+- **Fail-closed statuses:** For `check` and `test`, `ok` and the exit code are the verdict; `status` says why.
+  - `check` `status: "invocation_failed"` (the compiler or linter could not run) or `"no_targets"` (nothing matched): `ok: false`, non-zero exit. Not a clean pass—inspect `invocation_errors` / `warnings`.
+  - `test` `status: "no_targets"` with an explicit `--scope`: `ok: false`, non-zero exit—the scope matched no tests.
+  - `test` `status: "no_targets"` without `--scope` (e.g. `--affected` when no source files changed): `ok: true`—there was nothing to run.
+  - `test` `status: "incomplete"`: `ok: true`—the affected/scoped selection could not be narrowed (dependency graph unavailable), so a broader suite ran and passed. Check `warnings` for the cause.
 - **Untrusted repositories:** External adapters in workspace `.sirius.toml` are inert by default. Never pass `--trust-workspace-adapters` on untrusted codebases.
 
 ## Troubleshooting & Overrides

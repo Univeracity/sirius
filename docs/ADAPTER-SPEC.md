@@ -22,6 +22,8 @@ Sirius separates **operator-trusted** adapter registration from **repository-sup
 
 Workspace matching (`detect_files` / `detect_extensions`) is descriptor-confined on Unix and skips symlinks (symlinked marker files or source directories do not trigger auto-matching).
 
+When an invocation is scoped to one or more regular files without an explicit `--lang` (e.g. `sirius sigs src/lib.rs`, `sirius holes src/lib.rs`, anchored `file:line` lookups, or `sirius trust src/lib.rs`), Sirius skips external adapters whose `detect_extensions` and `detect_files` do not match any targeted file. For `trust`, manifest/config files whose extension is not claimed by another adapter (or listed in the optional `trust_files` handshake field, e.g. `["package.json"]`) are still forwarded to active workspace adapters. Directory scopes, unscoped runs, and `trust --diff` / `review` are unchanged. Adapters should still return an empty result (`[]`) rather than an error when asked to scan a valid non-matching regular file.
+
 ---
 
 ## 2. Wire Protocol (`sirius.adapter.v1`)
@@ -74,6 +76,7 @@ Response:
   - Adapters should report `skipped_symlinks`, `excluded_dirs_with_sources`, and `changed_unscanned_files`, and may emit `category: "unscanned_source"` (e.g. symlinked source files) or `"build_config"` in addition to `"unsafe"`, `"ffi"`, `"process_exec"`, `"network"`, `"filesystem"`, `"panic_unwrap"`, and `"ignored_error"`.
   - Attribute hazards to call-site lines (resolving import aliases) as well as imports so new calls using pre-existing baseline imports are caught under `trust --diff`.
 - **`impact` & compact grouping (`--compact`):** Each `ImpactRef` accepts `file`, `line`, `column` (1-based or 0-based; defaults to `0`), `enclosing_symbol`, optional `declaration: {"line": 12, "signature": "..."}`, `snippet`, `is_test`, and `provenance`. Providing `enclosing_symbol` and `declaration` lets `sirius impact --compact` group multiple references in the same function into compact `[line, column]` position lists.
+- **`test` selection fallback (`incomplete_selection`):** Set `incomplete_selection: true` only when the adapter could not narrow `affected_only` / `scopes` to the exact affected targets and ran a **broader** set instead (for example, the full suite because the dependency graph was unavailable), and explain why in `warnings`. Sirius reports this as `status: "incomplete"` with `ok: true`, so it must never mean that fewer tests ran than were requested; report that as a failure (`ok: false`) instead.
 - **`check` targeted execution & invocation errors:** When `package_only` is `true` or `packages` is non-empty, populate `selected_targets` with the resolved targets; if the underlying linter/compiler fails to run (not normal diagnostic failures), populate `invocation_errors` (and optional fileless diagnostics with code ending in `_invocation_error`) so Sirius classifies `status: "invocation_failed"` instead of false-clean `"passed"`.
 
 ### Relative-Root Capability Contract
