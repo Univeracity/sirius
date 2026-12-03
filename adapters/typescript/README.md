@@ -74,7 +74,7 @@ sirius explain EffectStage --with-impact --strict-provenance --lang typescript -
 
 `workspace_unresolved` means the adapter could not place the symbol in any resolved program (missing `tsconfig`, broken graph, or path outside selected targets). Fix config coverage or pass `--scope` to the package that owns the file.
 
-## Latency (measured on tower, PATH symlink adapter, no workspace adapter trust)
+## Latency (measured on Apple Silicon macOS, PATH symlink adapter, no workspace adapter trust)
 
 Three consecutive runs against a **477-file TypeScript/TSX monorepo** (fresh clone, no `npm install`; compiler missing modules are expected and do not block `impact` reference resolution).
 
