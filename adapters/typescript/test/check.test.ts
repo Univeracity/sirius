@@ -489,6 +489,99 @@ test("readFileConfined serves bundled lib and rejects outside workspace", () => 
   }
 });
 
+test("runCheck infers TSX script kind for JSX files", () => {
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { strict: true, jsx: "react", noEmit: true },
+        include: ["src"],
+      }),
+    );
+    write(
+      dir,
+      "src/jsx-globals.d.ts",
+      `declare global {
+  namespace JSX {
+    interface IntrinsicElements {
+      div: {};
+    }
+  }
+}
+export {};
+`,
+    );
+    write(
+      dir,
+      "src/El.tsx",
+      `const React = { createElement: () => null };
+export const el = <div>hi</div>;
+`,
+    );
+    const out = runCheck({ root: dir });
+    assert.equal(out.exit_code, 0);
+    if (!out.ok) return;
+    const codes = out.diagnostics.map((d) => d.code);
+    assert.ok(!codes.includes("TS1161"), "expected no TS1161 JSX parse errors");
+    assert.ok(!codes.includes("TS2304"), "expected no TS2304 missing JSX intrinsics");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("two-hop node_modules symlink cannot pull outside via triple-slash", () => {
+  const dir = mkWorkspace();
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "sirius-out-"));
+  try {
+    const outsideDts = path.join(outside, "pkg", "global.d.ts");
+    fs.mkdirSync(path.dirname(outsideDts), { recursive: true });
+    fs.writeFileSync(
+      outsideDts,
+      "declare const LEAKED_OUTSIDE: unique symbol;\n",
+      "utf8",
+    );
+    const nmA = joinUnderRoot(dir, "node_modules/a");
+    const nmB = joinUnderRoot(dir, "node_modules/b");
+    fs.mkdirSync(path.dirname(nmA), { recursive: true });
+    fs.mkdirSync(path.dirname(nmB), { recursive: true });
+    fs.symlinkSync(path.dirname(outsideDts), nmB, "dir");
+    fs.symlinkSync(nmB, nmA, "dir");
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { strict: true, noEmit: true },
+        include: ["src"],
+      }),
+    );
+    write(
+      dir,
+      "src/a.ts",
+      `/// <reference path="../node_modules/a/pkg/global.d.ts" />\nexport const ok = 1;\n`,
+    );
+    const out = runCheck({ root: dir });
+    assert.ok(
+      out.warnings.some((w) => w.includes("escaping the workspace")),
+      "expected escape warning for two-hop symlink",
+    );
+    assert.ok(
+      !out.diagnostics.some((d) => String(d.message).includes("LEAKED")),
+      "outside types must not be applied",
+    );
+    const st: ConfinedHostState = { warnings: [] };
+    assert.equal(
+      readFileConfined(dir, outsideDts, { noEmit: true }, st),
+      undefined,
+      "outside declaration must not be read",
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
 test("cli handshake advertises check capability", () => {
   const resp = handle({ op: "handshake" }) as { capabilities?: string[] };
   assert.ok(resp.capabilities?.includes("check"));

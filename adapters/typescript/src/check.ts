@@ -6,6 +6,7 @@ import {
   makeConfinedCompilerHost,
   makeConfinedParseHost,
   readFileConfined,
+  typescriptPathFromRel,
   workspaceRootAbs,
   type ConfinedHostState,
 } from "./host.js";
@@ -185,11 +186,11 @@ function checkProgramForTarget(
   targetRel: string,
   state: ConfinedHostState,
 ): { diagnostics: ts.Diagnostic[]; invocationError?: string } {
-  const configAbs = joinUnderRoot(root, targetRel);
+  const configTsAbs = typescriptPathFromRel(root, targetRel);
   const compilerOptions: ts.CompilerOptions = { noEmit: true };
   const host = makeConfinedParseHost(root, state, compilerOptions);
 
-  const readResult = ts.readConfigFile(configAbs, (p) =>
+  const readResult = ts.readConfigFile(configTsAbs, (p) =>
     readFileConfined(root, p, compilerOptions, state),
   );
   if (readResult.error) {
@@ -205,7 +206,7 @@ function checkProgramForTarget(
   const parsed = ts.parseJsonConfigFileContent(
     readResult.config,
     host,
-    path.dirname(configAbs),
+    path.dirname(configTsAbs),
   );
 
   const programOptions: ts.CompilerOptions = {

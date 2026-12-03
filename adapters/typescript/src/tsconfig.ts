@@ -3,7 +3,6 @@ import path from "node:path";
 import ts from "typescript";
 import {
   joinUnderRoot,
-  normalizeWorkspaceRoot,
   parseRelSegments,
   posixRel,
   readRegularFileUtf8,
@@ -105,20 +104,23 @@ function readConfinedConfigText(root: string, configRel: string): string {
 }
 
 function readPackageJsonText(root: string, pkgRel: string): string {
-  const abs = joinUnderRoot(root, pkgRel);
-  const st = fs.lstatSync(abs);
-  if (st.isSymbolicLink()) {
-    const target = fs.readlinkSync(abs);
-    if (path.isAbsolute(target)) {
-      throw new Error(`package.json symlink target escapes workspace: ${pkgRel}`);
+  const segs = pkgRel.split("/").filter(Boolean);
+  let cur = joinUnderRoot(root, ".");
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i]!;
+    cur = path.join(cur, seg);
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(cur);
+    } catch {
+      throw new Error(`cannot read package.json: ${pkgRel}`);
     }
-    const resolved = path.resolve(path.dirname(abs), target);
-    const rootAbs = workspaceRootAbs(root);
-    const rel = path.relative(rootAbs, resolved).replace(/\\/g, "/");
-    if (rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) {
-      throw new Error(`package.json symlink target escapes workspace: ${pkgRel}`);
+    if (st.isSymbolicLink()) {
+      throw new Error(`symlinked package.json rejected: ${pkgRel}`);
     }
-    return readRegularFileUtf8(resolved);
+    if (i < segs.length - 1 && !st.isDirectory()) {
+      throw new Error(`cannot read package.json: ${pkgRel}`);
+    }
   }
   return readStrictConfigText(root, pkgRel);
 }
@@ -256,9 +258,24 @@ function resolveExtendsRel(
     );
   }
   if (!extendsField.startsWith(".") && !extendsField.startsWith("/")) {
-    const slash = extendsField.indexOf("/");
-    const pkgName = slash >= 0 ? extendsField.slice(0, slash) : extendsField;
-    const subpath = slash >= 0 ? extendsField.slice(slash + 1) : "";
+    let pkgName = extendsField;
+    let subpath = "";
+    if (extendsField.startsWith("@")) {
+      const firstSlash = extendsField.indexOf("/");
+      if (firstSlash >= 0) {
+        const secondSlash = extendsField.indexOf("/", firstSlash + 1);
+        if (secondSlash >= 0) {
+          pkgName = extendsField.slice(0, secondSlash);
+          subpath = extendsField.slice(secondSlash + 1);
+        } else {
+          pkgName = extendsField;
+        }
+      }
+    } else {
+      const slash = extendsField.indexOf("/");
+      pkgName = slash >= 0 ? extendsField.slice(0, slash) : extendsField;
+      subpath = slash >= 0 ? extendsField.slice(slash + 1) : "";
+    }
 
     const nmRoots = [
       configDirRel
@@ -333,7 +350,12 @@ function validateExtendsResolvable(
       const extendsRel = resolveExtendsRel(root, configRel, ext);
       errors.push(...validateExtendsResolvable(root, extendsRel, seen));
     } catch (exc) {
-      errors.push(`unresolvable extends in ${configRel}: ${exc}`);
+      const msg = String(exc);
+      errors.push(
+        msg.includes("unresolvable extends")
+          ? msg
+          : `unresolvable extends in ${configRel}: ${msg}`,
+      );
     }
   }
   return errors;
@@ -729,7 +751,7 @@ function filterTargets(
 export function resolveTsconfigTargets(
   options: ResolveTsconfigOptions,
 ): ResolveTsconfigResult {
-  const root = normalizeWorkspaceRoot(options.root);
+  const root = options.root.trim() === "" ? "." : options.root;
   const warnings: string[] = [];
   const versionWarn = compileTypeScriptVersionWarning(root);
   if (versionWarn) {
@@ -879,12 +901,30 @@ function packageEntrySource(root: string, dirRel: string): string | undefined {
     }
     for (const c of candidates) {
       const norm = c.replace(/^\.\//, "");
-      const rel = dirRel ? `${dirRel}/${norm}` : norm;
+      let rel: string;
+      try {
+        rel = resolveRelFromDir(dirRel, norm);
+      } catch {
+        continue;
+      }
       try {
         const abs = joinUnderRoot(root, rel);
+        const segs = rel.split("/").filter(Boolean);
+        let cur = joinUnderRoot(root, ".");
+        for (let i = 0; i < segs.length; i++) {
+          const seg = segs[i]!;
+          cur = path.join(cur, seg);
+          const st = fs.lstatSync(cur);
+          if (st.isSymbolicLink()) {
+            throw new Error("symlink");
+          }
+          if (i < segs.length - 1 && !st.isDirectory()) {
+            throw new Error("missing");
+          }
+        }
         const st = fs.lstatSync(abs);
         if (st.isFile() && !st.isSymbolicLink()) {
-          return abs;
+          return rel;
         }
       } catch {
         /* try next */

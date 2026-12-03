@@ -13,6 +13,8 @@ import {
   readFileConfined,
   workspaceRootAbs,
   withWorkspacePackagePaths,
+  typescriptPathFromRel,
+  workspaceFsBase,
   type ConfinedHostState,
 } from "./host.js";
 import {
@@ -123,9 +125,9 @@ function parseConfigTarget(
   targetRel: string,
   state: ConfinedHostState,
 ): { parsed: ts.ParsedCommandLine } | { error: string } {
-  const configAbs = joinUnderRoot(root, targetRel);
+  const configTsAbs = typescriptPathFromRel(root, targetRel);
   const stubOpts: ts.CompilerOptions = { noEmit: true };
-  const readResult = ts.readConfigFile(configAbs, (p) =>
+  const readResult = ts.readConfigFile(configTsAbs, (p) =>
     readFileConfined(root, p, stubOpts, state),
   );
   if (readResult.error) {
@@ -137,7 +139,7 @@ function parseConfigTarget(
   const parsed = ts.parseJsonConfigFileContent(
     readResult.config,
     host,
-    path.dirname(configAbs),
+    path.dirname(configTsAbs),
   );
   return { parsed };
 }
@@ -270,10 +272,21 @@ function parsedIncludesTargetFile(
   return parsed.fileNames.some((fn) => relPathFromAbs(root, fn) === want);
 }
 
+function owningPackageNameForTarget(
+  root: string,
+  targetFileRel: string,
+): string | undefined {
+  const nearest = findNearestTsconfig(root, targetFileRel);
+  if (!nearest.ok) {
+    return undefined;
+  }
+  return packageNameForTsconfig(root, nearest.tsconfigRel);
+}
+
 function searchNeedles(
   root: string,
   target: ImpactTarget,
-  tsconfigRel: string,
+  owningPkgName: string | undefined,
   workspaceResolutions?: Map<string, string>,
 ): string[] {
   const needles = new Set<string>([target.name]);
@@ -284,9 +297,8 @@ function searchNeedles(
   if (stem) {
     needles.add(stem);
   }
-  const pkg = packageNameForTsconfig(root, tsconfigRel);
-  if (pkg) {
-    needles.add(pkg);
+  if (owningPkgName) {
+    needles.add(owningPkgName);
   }
   const targetWant = target.file.replace(/\\/g, "/");
   if (workspaceResolutions) {
@@ -304,7 +316,7 @@ function programMightReferenceTarget(
   root: string,
   parsed: ts.ParsedCommandLine,
   target: ImpactTarget,
-  tsconfigRel: string,
+  owningPkgName: string | undefined,
   workspaceResolutions?: Map<string, string>,
 ): boolean {
   if (parsedIncludesTargetFile(root, parsed, target.file)) {
@@ -313,7 +325,7 @@ function programMightReferenceTarget(
   const needles = searchNeedles(
     root,
     target,
-    tsconfigRel,
+    owningPkgName,
     workspaceResolutions,
   );
   const stub: ConfinedHostState = { warnings: [] };
@@ -525,6 +537,96 @@ function declarationMatchKeys(
   return keys;
 }
 
+function isDeclarationNameIdentifier(
+  node: ts.Identifier,
+  targetCanon: ts.Symbol,
+): boolean {
+  for (const decl of targetCanon.declarations ?? []) {
+    if (ts.isExportSpecifier(decl) && decl.propertyName === node) {
+      return true;
+    }
+    const nameNode = (decl as { name?: ts.Identifier }).name;
+    if (nameNode && nameNode === node) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isReExportSpecifierIdentifier(
+  node: ts.Identifier,
+  targetCanon: ts.Symbol,
+  checker: ts.TypeChecker,
+): boolean {
+  const parent = node.parent;
+  if (!ts.isExportSpecifier(parent)) {
+    return false;
+  }
+  const named = parent.parent;
+  if (!named || !ts.isNamedExports(named)) {
+    return false;
+  }
+  const exportDecl = named.parent;
+  if (
+    !exportDecl ||
+    !ts.isExportDeclaration(exportDecl) ||
+    !exportDecl.moduleSpecifier
+  ) {
+    return false;
+  }
+  if (parent.propertyName !== node && parent.name !== node) {
+    return false;
+  }
+  const bound = parent.propertyName ?? parent.name;
+  const sym = checker.getSymbolAtLocation(bound);
+  if (!sym) {
+    return false;
+  }
+  let resolved = sym;
+  if (sym.flags & ts.SymbolFlags.Alias) {
+    try {
+      resolved = checker.getAliasedSymbol(sym);
+    } catch {
+      return false;
+    }
+  }
+  const targetDecl = targetCanon.declarations?.[0];
+  const resolvedDecl = resolved.declarations?.[0];
+  if (!targetDecl || !resolvedDecl) {
+    return false;
+  }
+  return (
+    targetDecl.getSourceFile() === resolvedDecl.getSourceFile() &&
+    targetDecl.getStart() === resolvedDecl.getStart()
+  );
+}
+
+function shouldEmitUsageReference(
+  program: ts.Program,
+  ref: ts.ReferenceEntry,
+  targetCanon: ts.Symbol | undefined,
+): boolean {
+  if (!targetCanon) {
+    return true;
+  }
+  const sf = program.getSourceFile(ref.fileName);
+  if (!sf) {
+    return true;
+  }
+  const token = tokenAtPosition(sf, ref.textSpan.start);
+  if (!ts.isIdentifier(token)) {
+    return true;
+  }
+  const checker = program.getTypeChecker();
+  if (isDeclarationNameIdentifier(token, targetCanon)) {
+    return false;
+  }
+  if (isReExportSpecifierIdentifier(token, targetCanon, checker)) {
+    return false;
+  }
+  return true;
+}
+
 function collectUsageRefsForTargetSymbol(
   program: ts.Program,
   targetCanon: ts.Symbol,
@@ -564,7 +666,12 @@ function collectUsageRefsForTargetSymbol(
           : null;
         const declRelKey =
           decl && declRel ? `${declRel}:${decl.getStart()}` : "";
-        if (decl && (defKeys.has(declKey) || defKeys.has(declRelKey))) {
+        if (
+          decl &&
+          (defKeys.has(declKey) || defKeys.has(declRelKey)) &&
+          !isDeclarationNameIdentifier(node, targetCanon) &&
+          !isReExportSpecifierIdentifier(node, targetCanon, checker)
+        ) {
           out.push({
             fileName: sf.fileName,
             textSpan: { start: node.getStart(), length: node.getWidth() },
@@ -804,11 +911,26 @@ function validateTargetFile(root: string, fileRel: string): string | null {
   }
   const rel = posixRel(segs);
   const abs = joinUnderRoot(root, rel);
-  try {
-    const st = fs.lstatSync(abs);
+  const segsUnder = rel.split("/").filter(Boolean);
+  let cur = workspaceFsBase(root);
+  for (let i = 0; i < segsUnder.length; i++) {
+    const seg = segsUnder[i]!;
+    cur = path.join(cur, seg);
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(cur);
+    } catch {
+      return `target file not found: ${rel}`;
+    }
     if (st.isSymbolicLink()) {
       return `target file is symlinked: ${rel}`;
     }
+    if (i < segsUnder.length - 1 && !st.isDirectory()) {
+      return `target file not found: ${rel}`;
+    }
+  }
+  try {
+    const st = fs.lstatSync(abs);
     if (!st.isFile()) {
       return `target file is not a regular file: ${rel}`;
     }
@@ -848,6 +970,30 @@ export function runImpact(options: RunImpactOptions): ImpactResult {
 
   const nearest = findNearestTsconfig(options.root, options.target.file);
   const owningTsconfig = nearest.ok ? nearest.tsconfigRel : undefined;
+  const owningPkgName = owningPackageNameForTarget(
+    options.root,
+    options.target.file,
+  );
+
+  if (owningTsconfig) {
+    const owningParsed = parseConfigTarget(
+      options.root,
+      owningTsconfig,
+      hostState,
+    );
+    if (
+      !("error" in owningParsed) &&
+      !parsedIncludesTargetFile(
+        options.root,
+        owningParsed.parsed,
+        options.target.file,
+      )
+    ) {
+      return unresolved(
+        `target file is not part of any resolved TypeScript program: ${options.target.file}`,
+      );
+    }
+  }
 
   const parsedByTarget = new Map<string, ts.ParsedCommandLine>();
   const targetsToBuild: string[] = [];
@@ -868,7 +1014,7 @@ export function runImpact(options: RunImpactOptions): ImpactResult {
         options.root,
         parsedOrErr.parsed,
         options.target,
-        targetRel,
+        owningPkgName,
         hostState.workspaceResolutions,
       )
     ) {
@@ -984,6 +1130,7 @@ export function runImpact(options: RunImpactOptions): ImpactResult {
         options.target.name,
       );
       if (ident) {
+        searchedAny = true;
         const nonDef = collectNonDefRefs(
           built.program,
           built.compilerHost,
@@ -995,7 +1142,15 @@ export function runImpact(options: RunImpactOptions): ImpactResult {
             `findReferences returned no result for ${options.target.name}`,
           );
         }
-        mergedRefs.push(...nonDef);
+        mergedRefs.push(
+          ...nonDef.filter((ref) =>
+            shouldEmitUsageReference(
+              built.program,
+              ref,
+              sharedTargetCanon,
+            ),
+          ),
+        );
         const targetCanon = targetExportSymbol(built.program, sf, ident);
         if (targetCanon) {
           mergedRefs.push(
@@ -1020,7 +1175,6 @@ export function runImpact(options: RunImpactOptions): ImpactResult {
     if (mergedRefs.length === 0) {
       continue;
     }
-    searchedAny = true;
     for (const ref of refsToImpact(options.root, built.program, mergedRefs)) {
       mergeDedupe.set(`${ref.file}:${ref.line}:${ref.column}`, ref);
     }

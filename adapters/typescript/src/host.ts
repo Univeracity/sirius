@@ -15,8 +15,43 @@ export interface ConfinedHostState {
   sourceFileCache?: Map<string, ts.SourceFile>;
 }
 
+export const SIRIUS_TYPESCRIPT_WS_ROOT = "/__sirius_ws__";
+
+export function typescriptRootAbs(root: string): string {
+  const t = root.trim();
+  if (path.isAbsolute(t)) {
+    return path.normalize(t);
+  }
+  return SIRIUS_TYPESCRIPT_WS_ROOT;
+}
+
+/** TypeScript host naming root (not used for fs.* syscalls). */
 export function workspaceRootAbs(root: string): string {
+  return typescriptRootAbs(root);
+}
+
+export function workspaceFsBase(root: string): string {
   return joinUnderRoot(root, ".");
+}
+
+function workspaceRelFromFsAbs(root: string, fsAbs: string): string | null {
+  const rel = path.relative(workspaceFsBase(root), fsAbs).replace(/\\/g, "/");
+  if (relEscapesWorkspace(rel)) {
+    return null;
+  }
+  return rel;
+}
+
+export function typescriptPathFromRel(root: string, relPosix: string): string {
+  return joinUnderRootAbs(typescriptRootAbs(root), relPosix);
+}
+
+function typescriptPathFromFsAbs(root: string, fsAbs: string): string | null {
+  const rel = workspaceRelFromFsAbs(root, fsAbs);
+  if (rel === null) {
+    return null;
+  }
+  return typescriptPathFromRel(root, rel);
 }
 
 
@@ -32,8 +67,14 @@ export function withWorkspacePackagePaths(
   const paths: Record<string, string[]> = {
     ...((options.paths ?? {}) as Record<string, string[]>),
   };
-  for (const [pkg, abs] of resolutions) {
-    const rel = path.relative(rootAbs, abs).split(path.sep).join("/");
+  for (const [pkg, target] of resolutions) {
+    let rel: string;
+    if (path.isAbsolute(target)) {
+      const fromFs = workspaceRelFromFsAbs(root, target);
+      rel = fromFs ?? target.replace(/\\/g, "/");
+    } else {
+      rel = target.replace(/\\/g, "/");
+    }
     paths[pkg] = [rel];
   }
   const next: ts.CompilerOptions = {
@@ -55,9 +96,8 @@ export function relEscapesWorkspace(rel: string): boolean {
 }
 
 export function assertInsideWorkspace(root: string, absPath: string): void {
-  const rootAbs = workspaceRootAbs(root);
-  const rel = path.relative(rootAbs, absPath).replace(/\\/g, "/");
-  if (relEscapesWorkspace(rel)) {
+  const rel = relUnderWorkspaceRoot(workspaceRootAbs(root), absPath);
+  if (rel === null) {
     throw new Error(`path escapes workspace: ${absPath}`);
   }
 }
@@ -145,12 +185,12 @@ function resolveConfinedPath(
   }
   const resolved = resolveWorkspaceAbsPath(root, absPath, state);
   if (resolved.kind === "ok") {
-    const relResolved = relUnderWorkspaceRoot(rootAbs, resolved.absPath);
-    if (relResolved !== null) {
-      return joinUnderRootAbs(rootAbs, relResolved);
+    const tsPath = typescriptPathFromFsAbs(root, resolved.absPath);
+    if (tsPath !== null) {
+      return tsPath;
     }
   }
-  return joinUnderRootAbs(rootAbs, rel);
+  return typescriptPathFromRel(root, rel);
 }
 
 function hasNodeModulesSegment(relPosix: string): boolean {
@@ -195,16 +235,35 @@ export function segmentsUnderRoot(rootAbs: string, absPath: string): string[] | 
   return rel ? rel.split("/").filter(Boolean) : [];
 }
 
+function workspaceRelSegmentsFromPath(
+  root: string,
+  pathArg: string,
+): string[] | null {
+  const tsRoot = typescriptRootAbs(root);
+  const rel = relUnderWorkspaceRoot(tsRoot, pathArg);
+  if (rel !== null) {
+    return rel.split("/").filter(Boolean);
+  }
+  const norm = pathArg.replace(/\\/g, "/");
+  if (!path.isAbsolute(norm) && !relEscapesWorkspace(norm)) {
+    return norm.split("/").filter(Boolean);
+  }
+  const fsRel = workspaceRelFromFsAbs(
+    root,
+    path.isAbsolute(pathArg) ? pathArg : joinUnderRoot(root, pathArg),
+  );
+  return fsRel ? fsRel.split("/").filter(Boolean) : null;
+}
+
 function readStrictWorkspaceFile(
   root: string,
-  absPath: string,
+  pathArg: string,
 ): string | undefined {
-  const rootAbs = workspaceRootAbs(root);
-  const segs = segmentsUnderRoot(rootAbs, absPath);
+  const segs = workspaceRelSegmentsFromPath(root, pathArg);
   if (segs === null) {
     return undefined;
   }
-  let cur = rootAbs;
+  let cur = workspaceFsBase(root);
   for (let i = 0; i < segs.length; i++) {
     const seg = segs[i]!;
     cur = path.join(cur, seg);
@@ -229,8 +288,8 @@ function resolveRelativeLink(fromDir: string, linkTarget: string): string {
 }
 
 function resolveNodeModulesSymlinkTarget(
-  rootAbs: string,
-  linkParentAbs: string,
+  root: string,
+  linkParentFsAbs: string,
   linkTarget: string,
   state: ConfinedHostState,
   displayRel: string,
@@ -244,8 +303,11 @@ function resolveNodeModulesSymlinkTarget(
     pushNmEscapeWarning(state, displayRel);
     return { kind: "escaped", displayRel };
   }
-  const parentRel = relPosixFromAbs(rootAbs, linkParentAbs);
-  if (parentRel === null) {
+  const wsBase = workspaceFsBase(root);
+  const parentRel = path
+    .relative(wsBase, linkParentFsAbs)
+    .replace(/\\/g, "/");
+  if (relEscapesWorkspace(parentRel)) {
     pushNmEscapeWarning(state, displayRel);
     return { kind: "escaped", displayRel };
   }
@@ -264,14 +326,14 @@ function resolveNodeModulesSymlinkTarget(
     }
     stack.push(part);
   }
-  const abs =
-    stack.length === 0 ? rootAbs : path.join(rootAbs, ...stack);
-  const inner = relPosixFromAbs(rootAbs, abs);
+  const relPosix = stack.join("/");
+  const absFs = joinUnderRoot(root, relPosix);
+  const inner = workspaceRelFromFsAbs(root, absFs);
   if (inner === null) {
     pushNmEscapeWarning(state, displayRel);
     return { kind: "escaped", displayRel };
   }
-  return { kind: "ok", absPath: abs };
+  return { kind: "ok", absPath: absFs };
 }
 
 function isCachedDeclarationFile(fileName: string): boolean {
@@ -318,10 +380,11 @@ function resolveWorkspaceAbsPath(
   }
 
   const inNodeModules = hasNodeModulesSegment(rel ?? "");
-  let cur = rootAbs;
+  let queue = [...segs];
+  let cur = workspaceFsBase(root);
   let hops = 0;
-  for (let i = 0; i < segs.length; i++) {
-    const seg = segs[i]!;
+  while (queue.length > 0) {
+    const seg = queue.shift()!;
     const next = path.join(cur, seg);
     let st: fs.Stats;
     try {
@@ -345,7 +408,7 @@ function resolveWorkspaceAbsPath(
         return { kind: "missing" };
       }
       const jumped = resolveNodeModulesSymlinkTarget(
-        rootAbs,
+        root,
         path.dirname(next),
         target,
         state,
@@ -354,11 +417,18 @@ function resolveWorkspaceAbsPath(
       if (jumped.kind !== "ok") {
         return jumped;
       }
-      cur = jumped.absPath;
+      const injectRel = workspaceRelFromFsAbs(root, jumped.absPath);
+      if (injectRel === null) {
+        pushNmEscapeWarning(state, displayRel);
+        return { kind: "escaped", displayRel };
+      }
+      const inject = injectRel.split("/").filter(Boolean);
+      cur = workspaceFsBase(root);
+      queue = [...inject, ...queue];
       continue;
     }
     cur = next;
-    if (i < segs.length - 1 && !st.isDirectory()) {
+    if (queue.length > 0 && !st.isDirectory()) {
       return { kind: "missing" };
     }
   }
@@ -380,7 +450,7 @@ export function confinedDirectoryExists(
     return false;
   }
   try {
-    const st = fs.statSync(resolved.absPath);
+    const st = fs.lstatSync(resolved.absPath);
     return st.isDirectory();
   } catch {
     return false;
@@ -402,7 +472,7 @@ export function confinedGetDirectories(
     return [];
   }
   try {
-    const st = fs.statSync(resolved.absPath);
+    const st = fs.lstatSync(resolved.absPath);
     if (!st.isDirectory()) {
       return [];
     }
@@ -471,6 +541,33 @@ export function readFileConfined(
   return readNodeModulesWorkspaceFile(root, absPath, state);
 }
 
+function matchesExcludePattern(relFromWalkRoot: string, pattern: string): boolean {
+  const p = pattern.replace(/\\/g, "/").trim();
+  if (!p) {
+    return false;
+  }
+  const rel = relFromWalkRoot.replace(/\\/g, "/");
+  if (!p.includes("*")) {
+    return rel === p || rel.startsWith(`${p}/`);
+  }
+  const escaped = p
+    .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*\*/g, "§§")
+    .replace(/\*/g, "[^/]*")
+    .replace(/§§/g, ".*");
+  return new RegExp(`^${escaped}$`).test(rel);
+}
+
+function isExcludedRelative(
+  relFromDir: string,
+  excludes: readonly string[] | undefined,
+): boolean {
+  if (!excludes?.length) {
+    return false;
+  }
+  return excludes.some((pat) => matchesExcludePattern(relFromDir, pat));
+}
+
 function mergeExtensions(
   dir: string,
   names: string[],
@@ -488,11 +585,88 @@ function mergeExtensions(
   return out;
 }
 
+type TypeScriptMatchFilesFn = (
+  path: string,
+  extensions: readonly string[] | undefined,
+  excludes: readonly string[] | undefined,
+  includes: readonly string[] | undefined,
+  useCaseSensitiveFileNames: boolean,
+  currentDirectory: string,
+  depth: number | undefined,
+  getFileSystemEntries: (
+    path: string,
+  ) => { files: string[]; directories: string[] },
+  realpath: (path: string) => string,
+) => string[];
+
+function typescriptMatchFiles(
+  ...args: Parameters<TypeScriptMatchFilesFn>
+): string[] {
+  return (ts as unknown as { matchFiles: TypeScriptMatchFilesFn }).matchFiles(
+    ...args,
+  );
+}
+
+function confinedGetAccessibleFileSystemEntries(
+  root: string,
+  state: ConfinedHostState,
+): (tsPath: string) => { files: string[]; directories: string[] } {
+  return (tsPath: string) => {
+    const resolved = resolveWorkspaceAbsPath(root, tsPath, state);
+    if (resolved.kind !== "ok") {
+      return { files: [], directories: [] };
+    }
+    const dirAbs = resolved.absPath;
+    try {
+      const st = fs.lstatSync(dirAbs);
+      if (!st.isDirectory() || st.isSymbolicLink()) {
+        return { files: [], directories: [] };
+      }
+    } catch {
+      return { files: [], directories: [] };
+    }
+
+    let names: string[];
+    try {
+      names = fs.readdirSync(dirAbs);
+    } catch {
+      return { files: [], directories: [] };
+    }
+
+    const files: string[] = [];
+    const directories: string[] = [];
+    for (const name of names) {
+      if (!name || name === "." || name === "..") {
+        continue;
+      }
+      const childFs = path.join(dirAbs, name);
+      let childSt: fs.Stats;
+      try {
+        childSt = fs.lstatSync(childFs);
+      } catch {
+        continue;
+      }
+      if (childSt.isSymbolicLink()) {
+        continue;
+      }
+      if (childSt.isFile()) {
+        files.push(name);
+      } else if (childSt.isDirectory()) {
+        directories.push(name);
+      }
+    }
+    files.sort();
+    directories.sort();
+    return { files, directories };
+  };
+}
+
 export function confinedReadDirectory(
   root: string,
   rootDir: string,
   extensions: readonly string[] | undefined,
-  _excludes: readonly string[] | undefined,
+  excludes: readonly string[] | undefined,
+  includes: readonly string[] | undefined,
   depth: number | undefined,
   state: ConfinedHostState,
   options: ts.CompilerOptions,
@@ -506,51 +680,20 @@ export function confinedReadDirectory(
   if (resolved.kind !== "ok") {
     return [];
   }
-  const dirAbs = resolved.absPath;
-  try {
-    const st = fs.statSync(dirAbs);
-    if (!st.isDirectory()) {
-      return [];
-    }
-  } catch {
-    return [];
-  }
-  if (depth !== undefined && depth <= 0) {
-    return [];
-  }
 
-  let names: string[];
-  try {
-    names = fs.readdirSync(dirAbs);
-  } catch {
-    return [];
-  }
-
-  const files = mergeExtensions(dirAbs, names, extensions);
-  if (depth === undefined || depth > 1) {
-    const nextDepth = depth === undefined ? undefined : depth - 1;
-    for (const name of names) {
-      if (!name || name === "." || name === "..") {
-        continue;
-      }
-      const child = path.join(dirAbs, name);
-      if (!confinedDirectoryExists(root, child, state)) {
-        continue;
-      }
-      files.push(
-        ...confinedReadDirectory(
-          root,
-          child,
-          extensions,
-          _excludes,
-          nextDepth,
-          state,
-          options,
-        ),
-      );
-    }
-  }
-  return files;
+  const rootAbs = workspaceRootAbs(root);
+  const getEntries = confinedGetAccessibleFileSystemEntries(root, state);
+  return typescriptMatchFiles(
+    rootDir.replace(/\\/g, "/"),
+    extensions,
+    excludes,
+    includes,
+    true,
+    rootAbs,
+    depth,
+    getEntries,
+    (p: string) => resolveConfinedPath(root, p, options, state),
+  );
 }
 
 export function makeConfinedParseHost(
@@ -559,27 +702,23 @@ export function makeConfinedParseHost(
   options: ts.CompilerOptions = { noEmit: true },
 ): ts.ParseConfigHost {
   const rootAbs = workspaceRootAbs(root);
-  const delegateHost = ts.createCompilerHost({ noEmit: true }, true);
-  const delegateReadDirectory = delegateHost.readDirectory;
   return {
     useCaseSensitiveFileNames: true,
     fileExists: (absPath) =>
       confinedFileExists(root, absPath, options, state),
     readFile: (absPath) =>
       readFileConfined(root, absPath, options, state),
-    readDirectory: (rootDir, extensions, excludes, include, depth) => {
-      if (!confinedDirectoryExists(root, rootDir, state)) {
-        return [];
-      }
-      const resolved = resolveWorkspaceAbsPath(root, rootDir, state);
-      const dir = resolved.kind === "ok" ? resolved.absPath : rootDir;
-      if (!delegateReadDirectory) {
-        return [];
-      }
-      return [
-        ...delegateReadDirectory(dir, extensions, excludes, include, depth),
-      ];
-    },
+    readDirectory: (rootDir, extensions, excludes, include, depth) =>
+      confinedReadDirectory(
+        root,
+        rootDir,
+        extensions,
+        excludes,
+        include,
+        depth,
+        state,
+        options,
+      ),
     directoryExists: (absPath) =>
       confinedDirectoryExists(root, absPath, state),
     getCurrentDirectory: () => rootAbs,
@@ -591,7 +730,6 @@ export function makeConfinedCompilerHost(
   options: ts.CompilerOptions,
   state: ConfinedHostState,
 ): ts.CompilerHost {
-  const rootAbs = workspaceRootAbs(root);
   const resolutions = state.workspaceResolutions ?? new Map<string, string>();
   const effectiveOptions = withWorkspacePackagePaths(
     root,
@@ -599,6 +737,7 @@ export function makeConfinedCompilerHost(
     resolutions.size > 0 ? resolutions : undefined,
   );
   const base = ts.createCompilerHost(effectiveOptions, true);
+  const rootAbs = workspaceRootAbs(root);
 
   const sourceFileFromConfinedRead = (
     fileName: string,
@@ -619,14 +758,16 @@ export function makeConfinedCompilerHost(
       typeof languageVersionOrOptions === "number"
         ? languageVersionOrOptions
         : languageVersionOrOptions.languageVersion;
-    const resolvedScriptKind = scriptKind ?? ts.ScriptKind.TS;
-    const sf = ts.createSourceFile(
-      fileName,
-      text,
-      languageVersion,
-      false,
-      resolvedScriptKind,
-    );
+    const sf =
+      scriptKind === undefined
+        ? ts.createSourceFile(fileName, text, languageVersion, false)
+        : ts.createSourceFile(
+            fileName,
+            text,
+            languageVersion,
+            false,
+            scriptKind,
+          );
     if (isCachedDeclarationFile(fileName)) {
       if (!state.sourceFileCache) {
         state.sourceFileCache = new Map();
@@ -649,6 +790,7 @@ export function makeConfinedCompilerHost(
         rootDir,
         extensions,
         excludes,
+        include,
         depth,
         state,
         effectiveOptions,
@@ -702,13 +844,13 @@ export function makeConfinedCompilerHost(
 }
 
 export function readStrictConfigText(root: string, configRel: string): string {
-  const abs = joinUnderRoot(root, configRel);
-  const strict = readStrictWorkspaceFile(root, abs);
+  const strict = readStrictWorkspaceFile(root, configRel);
   if (strict !== undefined) {
     return strict;
   }
   const state: ConfinedHostState = { warnings: [] };
-  const nm = readFileConfined(root, abs, { noEmit: true }, state);
+  const tsAbs = typescriptPathFromRel(root, configRel);
+  const nm = readFileConfined(root, tsAbs, { noEmit: true }, state);
   if (nm !== undefined) {
     return nm;
   }
@@ -716,11 +858,11 @@ export function readStrictConfigText(root: string, configRel: string): string {
 }
 
 export function strictConfigExists(root: string, configRel: string): boolean {
-  const abs = joinUnderRoot(root, configRel);
+  const tsAbs = typescriptPathFromRel(root, configRel);
   const state: ConfinedHostState = { warnings: [] };
   return (
-    readStrictWorkspaceFile(root, abs) !== undefined ||
-    readFileConfined(root, abs, { noEmit: true }, state) !== undefined
+    readStrictWorkspaceFile(root, configRel) !== undefined ||
+    readFileConfined(root, tsAbs, { noEmit: true }, state) !== undefined
   );
 }
 

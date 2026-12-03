@@ -302,6 +302,170 @@ export function Page(): JSX.Element { return <Widget />; }
   }
 });
 
+test("impact omits declaration line from references", () => {
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({ compilerOptions: { strict: true }, include: ["src"] }),
+    );
+    write(dir, "src/util.ts", "export function run(): void {}\n");
+    write(
+      dir,
+      "src/main.ts",
+      `import { run } from "./util.js";
+export function caller(): void { run(); }
+`,
+    );
+    const out = runImpact({
+      root: dir,
+      target: { name: "run", file: "src/util.ts", line: 1 },
+    });
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    assert.ok(
+      !out.references.some((r) => r.file === "src/util.ts" && r.line === 1),
+      "declaration line must not appear as a caller reference",
+    );
+    assert.ok(out.references.some((r) => r.file === "src/main.ts"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("unused exported symbol returns ok with empty references", () => {
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({ compilerOptions: { strict: true }, include: ["src"] }),
+    );
+    write(dir, "src/unused.ts", "export function neverCalled(): void {}\n");
+    const out = runImpact({
+      root: dir,
+      target: { name: "neverCalled", file: "src/unused.ts", line: 1 },
+    });
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    assert.deepEqual(out.references, []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("renamed re-export does not duplicate references on the same line", () => {
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({ compilerOptions: { strict: true }, include: ["src"] }),
+    );
+    write(dir, "src/shared.ts", "export function sharedPing(): void {}\n");
+    write(
+      dir,
+      "src/index.ts",
+      'export { sharedPing as ping } from "./shared.js";\n',
+    );
+    write(
+      dir,
+      "src/consumer.ts",
+      `import { ping } from "./index.js";
+export function usePing(): void { ping(); }
+`,
+    );
+    const out = runImpact({
+      root: dir,
+      target: { name: "sharedPing", file: "src/shared.ts", line: 1 },
+    });
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    const onExportLine = out.references.filter(
+      (r) => r.file === "src/index.ts",
+    );
+    assert.ok(onExportLine.length <= 1, "no duplicate entries on re-export line");
+    assert.ok(out.references.some((r) => r.file === "src/consumer.ts"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cross-package impact resolves package-name import callers", () => {
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "package.json",
+      JSON.stringify({
+        name: "mono",
+        private: true,
+        workspaces: ["packages/*", "apps/*"],
+      }),
+    );
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({
+        files: [],
+        references: [{ path: "./packages/lib" }, { path: "./apps/demo" }],
+      }),
+    );
+    write(
+      dir,
+      "packages/lib/package.json",
+      JSON.stringify({ name: "@fx/lib", version: "0.0.0" }),
+    );
+    write(
+      dir,
+      "packages/lib/tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { composite: true, strict: true, declaration: true },
+        include: ["src"],
+      }),
+    );
+    write(dir, "packages/lib/src/shared.ts", "export function sharedPing(): string { return \"pong\"; }\n");
+    write(
+      dir,
+      "packages/lib/src/index.ts",
+      'export { sharedPing as ping } from "./shared.js";\n',
+    );
+    write(
+      dir,
+      "apps/demo/package.json",
+      JSON.stringify({ name: "@fx/demo", version: "0.0.0", dependencies: { "@fx/lib": "*" } }),
+    );
+    write(
+      dir,
+      "apps/demo/tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { composite: true, strict: true },
+        include: ["src"],
+        references: [{ path: "../../packages/lib" }],
+      }),
+    );
+    write(
+      dir,
+      "apps/demo/src/a.ts",
+      `import { ping } from "@fx/lib";
+export function app(): string { return ping(); }
+`,
+    );
+    const out = runImpact({
+      root: dir,
+      target: { name: "sharedPing", file: "packages/lib/src/shared.ts", line: 1 },
+    });
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    const demoRef = out.references.find((r) => r.file === "apps/demo/src/a.ts");
+    assert.ok(demoRef, "expected apps/demo/src/a.ts as compiler_verified caller");
+    assert.equal(demoRef!.provenance, "compiler_verified");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("cli handshake advertises impact capability", () => {
   const resp = handle({ op: "handshake" }) as { capabilities?: string[] };
   assert.ok(resp.capabilities?.includes("impact"));
