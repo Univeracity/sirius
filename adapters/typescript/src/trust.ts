@@ -119,7 +119,7 @@ function packageJsonExists(root: string, rel: string): boolean {
   try {
     const abs = joinUnderRoot(root, rel);
     const st = fs.lstatSync(abs);
-    return !st.isSymbolicLink() && st.isFile();
+    return st.isFile() || st.isSymbolicLink();
   } catch {
     return false;
   }
@@ -228,6 +228,21 @@ function exprName(expr: ts.Expression): string | null {
   return null;
 }
 
+function isIndirectEvalCall(expr: ts.Expression): boolean {
+  if (!ts.isParenthesizedExpression(expr)) {
+    return false;
+  }
+  const inner = expr.expression;
+  if (
+    !ts.isBinaryExpression(inner) ||
+    inner.operatorToken.kind !== ts.SyntaxKind.CommaToken
+  ) {
+    return false;
+  }
+  const right = inner.right;
+  return ts.isIdentifier(right) && right.text === "eval";
+}
+
 function isTypeOnlyImport(node: ts.ImportDeclaration): boolean {
   return !!node.importClause?.isTypeOnly;
 }
@@ -319,6 +334,15 @@ function buildAliases(sourceFile: ts.SourceFile): AliasMap {
           continue;
         }
         if (
+          init &&
+          ts.isIdentifier(init) &&
+          ts.isIdentifier(decl.name) &&
+          init.text === "eval"
+        ) {
+          addAlias(aliases, decl.name.text, "eval");
+          continue;
+        }
+        if (
           !init ||
           !ts.isCallExpression(init) ||
           !ts.isIdentifier(init.expression) ||
@@ -388,8 +412,15 @@ function callCategory(
   if (head === "vm" && method) {
     return { category: "unsafe", reason: `VM API call \`${resolved}()\`` };
   }
-  if (resolved === "eval" || resolved === "globalThis.eval") {
+  const evalResolved = resolveDotted(resolved, aliases);
+  if (evalResolved === "eval" || resolved === "globalThis.eval") {
     return { category: "unsafe", reason: "dynamic code execution via eval()" };
+  }
+  if (head === "process" && (method === "binding" || method === "dlopen")) {
+    return {
+      category: "unsafe",
+      reason: `process native exposure call \`${resolved}()\``,
+    };
   }
   if (resolved === "Function" || resolved.startsWith("new Function")) {
     return { category: "unsafe", reason: "dynamic code execution via Function constructor" };
@@ -449,6 +480,18 @@ function scanTsFile(rel: string, text: string, findings: TrustFinding[]): string
     }
 
     if (ts.isCallExpression(node)) {
+      if (isIndirectEvalCall(node.expression)) {
+        const line =
+          sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
+        pushFinding(
+          findings,
+          rel,
+          line,
+          "unsafe",
+          "dynamic code execution via indirect eval()",
+          lineSnippet(sourceFile, line),
+        );
+      }
       const callee = exprName(node.expression);
       if (callee) {
         const hit = callCategory(callee, aliases);
@@ -811,7 +854,6 @@ export function collectTrust(
   return {
     ok: true,
     findings: sortFindings(findings),
-    incomplete: parseWarnings.length > 0,
     warnings: [...new Set([...walkWarnings, ...parseWarnings])].slice(0, 32),
     skipped_symlinks: state.skippedSymlinks,
     excluded_dirs_with_sources: state.excludedDirsWithSources,

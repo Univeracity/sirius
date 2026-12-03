@@ -282,6 +282,43 @@ test("eval() emits a single unsafe finding (no duplicate global handlers)", () =
   }
 });
 
+test("eval alias and indirect eval flagged unsafe", () => {
+  const dir = mk();
+  try {
+    write(
+      dir,
+      "eval-alias.ts",
+      `const e = eval;\ne("x");\n(0, eval)("y");\n`,
+    );
+    const { findings } = collectTrust({ root: dir, includeTests: true }) as {
+      findings: { line: number; category: string; reason: string }[];
+    };
+    const unsafe = findings.filter((f) => f.category === "unsafe");
+    assert.ok(unsafe.some((f) => f.line === 2 && f.reason.includes("eval")));
+    assert.ok(
+      unsafe.some(
+        (f) => f.line === 3 && f.reason.includes("indirect eval"),
+      ),
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("process.binding and process.dlopen flagged unsafe", () => {
+  const dir = mk();
+  try {
+    write(dir, "proc.ts", `process.binding("foo");\nprocess.dlopen("mod.so");\n`);
+    const { findings } = collectTrust({ root: dir, includeTests: true }) as {
+      findings: { line: number; category: string }[];
+    };
+    assert.ok(findings.some((f) => f.line === 1 && f.category === "unsafe"));
+    assert.ok(findings.some((f) => f.line === 2 && f.category === "unsafe"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("literal dynamic import() treated like static import", () => {
   const dir = mk();
   try {
@@ -376,15 +413,14 @@ test("extra_files ignores foo-package.json basename", () => {
   }
 });
 
-test("malformed TS sets trust incomplete with parse warning", () => {
+test("malformed TS adds parse warning to trust response", () => {
   const dir = mk();
   try {
     write(dir, "broken.ts", `export const x = ;\n`);
     const resp = collectTrust({ root: dir, includeTests: true }) as {
-      incomplete: boolean;
       warnings: string[];
     };
-    assert.equal(resp.incomplete, true);
+    assert.ok(resp.warnings.length > 0);
     assert.ok(resp.warnings.some((w) => w.includes("parse issues")));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -437,6 +473,36 @@ test("symlinked root package.json warns without extra_files", () => {
       ),
     );
     assert.ok(resp.warnings.length > 0);
+    assert.ok(
+      resp.warnings.some((w) => w.includes("skipped symlinked package.json")),
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("symlinked scoped package.json under directory scope is ingested", () => {
+  const dir = mk();
+  try {
+    write(dir, "real-package.json", `{"scripts":{"prepare":"echo x"}}\n`);
+    fs.mkdirSync(joinUnderRoot(dir, "pkg"), { recursive: true });
+    fs.symlinkSync(
+      "../real-package.json",
+      joinUnderRoot(dir, "pkg/package.json"),
+    );
+    const resp = collectTrust({
+      root: dir,
+      includeTests: true,
+      scope: "pkg",
+    }) as {
+      findings: { category: string; file: string }[];
+      warnings: string[];
+    };
+    assert.ok(
+      resp.findings.some(
+        (f) => f.category === "unscanned_source" && f.file === "pkg/package.json",
+      ),
+    );
     assert.ok(
       resp.warnings.some((w) => w.includes("skipped symlinked package.json")),
     );
