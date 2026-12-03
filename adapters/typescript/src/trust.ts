@@ -85,7 +85,66 @@ const FS_MUTATION_PREFIXES = [
 ];
 
 const VM_IMPORT = new Set(["vm"]);
-const UNSAFE_GLOBALS = new Set(["eval", "Function"]);
+
+function isPackageJsonPath(norm: string): boolean {
+  return norm === "package.json" || norm.endsWith("/package.json");
+}
+
+function normalizedTrustScope(scope: string | null | undefined): string | null | false {
+  if (scope === null || scope === undefined) {
+    return null;
+  }
+  const trimmed = scope.trim();
+  if (!trimmed || trimmed === ".") {
+    return null;
+  }
+  try {
+    return posixRel(parseRelSegments(trimmed, "scope"));
+  } catch {
+    return false;
+  }
+}
+
+function shouldScanRootPackageJson(scopeNorm: string | null | false): boolean {
+  if (scopeNorm === false) {
+    return false;
+  }
+  if (scopeNorm === null) {
+    return true;
+  }
+  return scopeNorm === "package.json";
+}
+
+function packageJsonExists(root: string, rel: string): boolean {
+  try {
+    const abs = joinUnderRoot(root, rel);
+    const st = fs.lstatSync(abs);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+function packageJsonTargetsForScope(
+  root: string,
+  scope: string | null | undefined,
+): string[] {
+  const norm = normalizedTrustScope(scope);
+  if (norm === false) {
+    return [];
+  }
+  if (shouldScanRootPackageJson(norm)) {
+    return ["package.json"];
+  }
+  if (isPackageJsonPath(norm!)) {
+    return [norm!];
+  }
+  const dirPkg = `${norm}/package.json`;
+  if (packageJsonExists(root, dirPkg)) {
+    return [dirPkg];
+  }
+  return [];
+}
 
 function scriptKindForFile(rel: string): ts.ScriptKind {
   return rel.toLowerCase().endsWith(".tsx")
@@ -139,6 +198,21 @@ function resolveDotted(name: string, aliases: AliasMap): string {
   return [resolvedHead, ...parts.slice(1)].join(".");
 }
 
+function normalizeFsPromiseCallee(dotted: string, aliases: AliasMap): string {
+  let resolved = resolveDotted(dotted, aliases);
+  if (resolved.startsWith("fs.promises.")) {
+    return resolved.replace(/^fs\.promises\./, "fs/promises.");
+  }
+  const parts = resolved.split(".");
+  if (parts.length >= 3 && parts[1] === "promises") {
+    const head = aliases.get(parts[0]!) ?? parts[0]!;
+    if (head === "fs") {
+      return `fs/promises.${parts.slice(2).join(".")}`;
+    }
+  }
+  return resolved;
+}
+
 function exprName(expr: ts.Expression): string | null {
   if (ts.isIdentifier(expr)) {
     return expr.text;
@@ -165,6 +239,57 @@ function importModuleSpec(node: ts.ImportDeclaration): string | null {
   return stripNodePrefix(node.moduleSpecifier.text);
 }
 
+function bindImportSpecifiers(
+  aliases: AliasMap,
+  mod: string,
+  clause: ts.ImportClause | undefined,
+): void {
+  if (clause?.name) {
+    addAlias(aliases, clause.name.text, mod);
+  }
+  if (clause?.namedBindings) {
+    if (ts.isNamespaceImport(clause.namedBindings)) {
+      addAlias(aliases, clause.namedBindings.name.text, mod);
+    } else if (ts.isNamedImports(clause.namedBindings)) {
+      for (const el of clause.namedBindings.elements) {
+        const local = el.name.text;
+        const imported = el.propertyName?.text ?? el.name.text;
+        if (mod === "fs" && imported === "promises") {
+          addAlias(aliases, local, "fs/promises");
+        } else {
+          addAlias(aliases, local, `${mod}.${imported}`);
+        }
+      }
+    }
+  }
+}
+
+function bindFromDynamicImport(
+  aliases: AliasMap,
+  mod: string,
+  name: ts.BindingName,
+): void {
+  if (ts.isIdentifier(name)) {
+    addAlias(aliases, name.text, mod);
+    return;
+  }
+  if (ts.isObjectBindingPattern(name)) {
+    for (const el of name.elements) {
+      if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name)) {
+        continue;
+      }
+      const prop = el.propertyName && ts.isIdentifier(el.propertyName)
+        ? el.propertyName.text
+        : el.name.text;
+      if (mod === "fs" && prop === "promises") {
+        addAlias(aliases, el.name.text, "fs/promises");
+      } else {
+        addAlias(aliases, el.name.text, `${mod}.${prop}`);
+      }
+    }
+  }
+}
+
 function buildAliases(sourceFile: ts.SourceFile): AliasMap {
   const aliases: AliasMap = new Map();
   const visit = (node: ts.Node): void => {
@@ -174,52 +299,39 @@ function buildAliases(sourceFile: ts.SourceFile): AliasMap {
         ts.forEachChild(node, visit);
         return;
       }
-      const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
-      const clause = node.importClause;
-      if (clause?.name) {
-        addAlias(aliases, clause.name.text, mod);
-        void line;
-      }
-      if (clause?.namedBindings) {
-        if (ts.isNamespaceImport(clause.namedBindings)) {
-          addAlias(aliases, clause.namedBindings.name.text, mod);
-        } else if (ts.isNamedImports(clause.namedBindings)) {
-          for (const el of clause.namedBindings.elements) {
-            const local = el.name.text;
-            const imported = el.propertyName?.text ?? el.name.text;
-            addAlias(aliases, local, `${mod}.${imported}`);
-          }
-        }
-      }
+      bindImportSpecifiers(aliases, mod, node.importClause);
     }
     if (ts.isVariableStatement(node)) {
       for (const decl of node.declarationList.declarations) {
+        let init = decl.initializer;
+        if (init && ts.isAwaitExpression(init)) {
+          init = init.expression;
+        }
         if (
-          !decl.initializer ||
-          !ts.isCallExpression(decl.initializer) ||
-          !ts.isIdentifier(decl.initializer.expression) ||
-          decl.initializer.expression.text !== "require"
+          init &&
+          ts.isCallExpression(init) &&
+          init.expression.kind === ts.SyntaxKind.ImportKeyword &&
+          init.arguments[0] &&
+          ts.isStringLiteral(init.arguments[0])
+        ) {
+          const mod = stripNodePrefix(init.arguments[0].text);
+          bindFromDynamicImport(aliases, mod, decl.name);
+          continue;
+        }
+        if (
+          !init ||
+          !ts.isCallExpression(init) ||
+          !ts.isIdentifier(init.expression) ||
+          init.expression.text !== "require"
         ) {
           continue;
         }
-        const arg = decl.initializer.arguments[0];
+        const arg = init.arguments[0];
         if (!arg || !ts.isStringLiteral(arg)) {
           continue;
         }
         const mod = stripNodePrefix(arg.text);
-        if (ts.isIdentifier(decl.name)) {
-          addAlias(aliases, decl.name.text, mod);
-        } else if (ts.isObjectBindingPattern(decl.name)) {
-          for (const el of decl.name.elements) {
-            if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name)) {
-              continue;
-            }
-            const prop = el.propertyName && ts.isIdentifier(el.propertyName)
-              ? el.propertyName.text
-              : el.name.text;
-            addAlias(aliases, el.name.text, `${mod}.${prop}`);
-          }
-        }
+        bindFromDynamicImport(aliases, mod, decl.name);
       }
     }
     ts.forEachChild(node, visit);
@@ -255,7 +367,7 @@ function callCategory(
   dotted: string,
   aliases: AliasMap,
 ): { category: TrustCategory; reason: string } | null {
-  const resolved = resolveDotted(dotted, aliases);
+  const resolved = normalizeFsPromiseCallee(dotted, aliases);
   const [head, ...rest] = resolved.split(".");
   const method = rest.join(".");
 
@@ -301,6 +413,21 @@ function scanTsFile(rel: string, text: string, findings: TrustFinding[]): string
     scriptKindForFile(rel),
   );
   const aliases = buildAliases(sourceFile);
+  const parseDiagnostics =
+    (
+      sourceFile as ts.SourceFile & {
+        parseDiagnostics?: readonly ts.Diagnostic[];
+      }
+    ).parseDiagnostics ?? [];
+  if (parseDiagnostics.length > 0) {
+    const msg = parseDiagnostics
+      .slice(0, 3)
+      .map((d: ts.Diagnostic) =>
+        ts.flattenDiagnosticMessageText(d.messageText, " "),
+      )
+      .join("; ");
+    parseWarnings.push(`parse issues in ${rel}: ${msg}`);
+  }
 
   const visit = (node: ts.Node): void => {
     if (ts.isImportDeclaration(node) && !isTypeOnlyImport(node)) {
@@ -340,7 +467,22 @@ function scanTsFile(rel: string, text: string, findings: TrustFinding[]): string
       }
       if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
         const arg = node.arguments[0];
-        if (arg && !ts.isStringLiteral(arg)) {
+        if (arg && ts.isStringLiteral(arg)) {
+          const line =
+            sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
+          const mod = stripNodePrefix(arg.text);
+          const hit = importCategory(mod);
+          if (hit) {
+            pushFinding(
+              findings,
+              rel,
+              line,
+              hit.category,
+              hit.reason.replace("imports", "dynamic import() loads"),
+              lineSnippet(sourceFile, line),
+            );
+          }
+        } else if (arg && !ts.isStringLiteral(arg)) {
           const line =
             sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
           pushFinding(
@@ -381,18 +523,6 @@ function scanTsFile(rel: string, text: string, findings: TrustFinding[]): string
           }
         }
       }
-      if (ts.isIdentifier(node.expression) && UNSAFE_GLOBALS.has(node.expression.text)) {
-        const line =
-          sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
-        pushFinding(
-          findings,
-          rel,
-          line,
-          "unsafe",
-          `dynamic code execution via ${node.expression.text}()`,
-          lineSnippet(sourceFile, line),
-        );
-      }
     }
 
     if (ts.isNewExpression(node)) {
@@ -423,30 +553,19 @@ function scanTsFile(rel: string, text: string, findings: TrustFinding[]): string
       }
     }
 
-    if (
-      ts.isPropertyAccessExpression(node) &&
-      ts.isIdentifier(node.expression) &&
-      node.expression.text === "globalThis" &&
-      (node.name.text === "fetch" || node.name.text === "eval")
-    ) {
-      const parent = node.parent;
-      if (parent && ts.isCallExpression(parent) && parent.expression === node) {
-        const line =
-          sourceFile.getLineAndCharacterOfPosition(parent.getStart(sourceFile)).line + 1;
-        const cat = node.name.text === "eval" ? "unsafe" : "network";
-        const reason =
-          node.name.text === "eval"
-            ? "dynamic code execution via globalThis.eval()"
-            : "network call via globalThis.fetch()";
-        pushFinding(findings, rel, line, cat, reason, lineSnippet(sourceFile, line));
-      }
-    }
-
     ts.forEachChild(node, visit);
   };
 
   visit(sourceFile);
   return parseWarnings;
+}
+
+function recordPackageJsonUnscanned(
+  findings: TrustFinding[],
+  rel: string,
+  reason: string,
+): void {
+  pushFinding(findings, rel, 1, "unscanned_source", reason, "(package.json)", "ast_only");
 }
 
 function readRelFileText(
@@ -562,13 +681,16 @@ function changedUnscannedFromExtras(
 ): string[] {
   const out = new Set<string>();
   for (const raw of extraFiles) {
-    if (typeof raw !== "string" || !isTsFileName(raw)) {
+    if (typeof raw !== "string") {
       continue;
     }
     let norm: string;
     try {
       norm = posixRel(parseRelSegments(raw, "extra_files"));
     } catch {
+      continue;
+    }
+    if (!isTsFileName(raw) && !isPackageJsonPath(norm)) {
       continue;
     }
     if (state.seenSymlinks.has(norm) || state.symlinkedTsFiles.includes(norm)) {
@@ -596,11 +718,10 @@ export function collectTrust(
   });
 
   const findings: TrustFinding[] = [];
+  const parseWarnings: string[] = [];
   for (const { rel, text } of sources) {
-    scanTsFile(rel, text, findings);
+    parseWarnings.push(...scanTsFile(rel, text, findings));
   }
-
-  const walkWarnings = [...state.warnings];
 
   const symlinked = new Set(state.symlinkedTsFiles);
   for (const symRel of [...new Set(state.symlinkedTsFiles)].sort()) {
@@ -630,13 +751,44 @@ export function collectTrust(
     );
   }
 
-  const pkgText = readRelFileText(options.root, "package.json", state);
-  if (pkgText) {
-    scanPackageJson("package.json", pkgText, findings);
+  const scannedPackageJson = new Set<string>();
+  const ingestPackageJson = (rel: string, fromExtra: boolean): void => {
+    if (!isPackageJsonPath(rel) || scannedPackageJson.has(rel)) {
+      return;
+    }
+    scannedPackageJson.add(rel);
+    let exists = false;
+    try {
+      const abs = joinUnderRoot(options.root, rel);
+      fs.lstatSync(abs);
+      exists = true;
+    } catch {
+      exists = false;
+    }
+    if (!exists) {
+      return;
+    }
+    const text = readRelFileText(options.root, rel, state);
+    if (text) {
+      scanPackageJson(rel, text, findings);
+      return;
+    }
+    const isSym = state.seenSymlinks.has(rel);
+    const reason = isSym
+      ? "symlinked package.json was skipped and not scanned"
+      : "unreadable or non-regular package.json could not be read";
+    recordPackageJsonUnscanned(findings, rel, reason);
+    if (fromExtra) {
+      state.warn(`failed to read package.json extra file ${rel}`);
+    }
+  };
+
+  for (const rel of packageJsonTargetsForScope(options.root, options.scope)) {
+    ingestPackageJson(rel, false);
   }
 
   for (const raw of extraFiles) {
-    if (typeof raw !== "string" || !raw.endsWith("package.json")) {
+    if (typeof raw !== "string") {
       continue;
     }
     let norm: string;
@@ -645,18 +797,20 @@ export function collectTrust(
     } catch {
       continue;
     }
-    const text = readRelFileText(options.root, raw, state);
-    if (text) {
-      scanPackageJson(norm, text, findings);
+    if (!isPackageJsonPath(norm)) {
+      continue;
     }
+    ingestPackageJson(norm, true);
   }
 
+  const walkWarnings = [...state.warnings];
   const changed = changedUnscannedFromExtras(extraFiles, state);
 
   return {
     ok: true,
     findings: sortFindings(findings),
-    warnings: [...new Set(walkWarnings)].slice(0, 32),
+    incomplete: parseWarnings.length > 0,
+    warnings: [...new Set([...walkWarnings, ...parseWarnings])].slice(0, 32),
     skipped_symlinks: state.skippedSymlinks,
     excluded_dirs_with_sources: state.excludedDirsWithSources,
     changed_unscanned_files: changed,
