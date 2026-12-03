@@ -95,37 +95,62 @@ function relPosixFromAbs(rootAbs: string, absPath: string): string | null {
   return rel;
 }
 
-function realpathSafe(absPath: string): string {
-  try {
-    return fs.realpathSync.native(absPath);
-  } catch {
-    return path.resolve(absPath);
+function stripLeadingPrivate(absPath: string): string {
+  if (absPath.startsWith("/private/")) {
+    return absPath.slice("/private".length);
   }
+  return absPath;
 }
 
-/** Map an absolute path to a workspace-relative POSIX path (macOS /private vs /var). */
+/** Map an absolute path to a workspace-relative POSIX path (macOS /private vs /var, no realpath). */
 function relUnderWorkspaceRoot(rootAbs: string, absPath: string): string | null {
-  const rootReal = realpathSafe(rootAbs);
-  const absReal = realpathSafe(absPath);
-  const pairs: [string, string][] = [
-    [rootAbs, absPath],
-    [rootAbs, absReal],
-    [rootReal, absPath],
-    [rootReal, absReal],
-  ];
+  const roots = [rootAbs, stripLeadingPrivate(rootAbs)];
+  const paths = [absPath, stripLeadingPrivate(absPath)];
   const seen = new Set<string>();
-  for (const [root, p] of pairs) {
-    const key = `${root}\0${p}`;
-    if (seen.has(key)) {
-      continue;
-    }
-    seen.add(key);
-    const rel = relPosixFromAbs(root, p);
-    if (rel !== null) {
-      return rel;
+  for (const root of roots) {
+    for (const p of paths) {
+      const key = `${root}\0${p}`;
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      const rel = relPosixFromAbs(root, p);
+      if (rel !== null) {
+        return rel;
+      }
     }
   }
   return null;
+}
+
+function joinUnderRootAbs(rootAbs: string, relPosix: string): string {
+  const segs = relPosix.split("/").filter(Boolean);
+  return segs.length === 0 ? rootAbs : path.join(rootAbs, ...segs);
+}
+
+function resolveConfinedPath(
+  root: string,
+  p: string,
+  options: ts.CompilerOptions,
+  state: ConfinedHostState,
+): string {
+  if (isUnderBundledLib(options, p)) {
+    return p;
+  }
+  const rootAbs = workspaceRootAbs(root);
+  const absPath = path.isAbsolute(p) ? path.normalize(p) : path.join(rootAbs, p);
+  const rel = relUnderWorkspaceRoot(rootAbs, absPath);
+  if (rel === null) {
+    return p;
+  }
+  const resolved = resolveWorkspaceAbsPath(root, absPath, state);
+  if (resolved.kind === "ok") {
+    const relResolved = relUnderWorkspaceRoot(rootAbs, resolved.absPath);
+    if (relResolved !== null) {
+      return joinUnderRootAbs(rootAbs, relResolved);
+    }
+  }
+  return joinUnderRootAbs(rootAbs, rel);
 }
 
 function hasNodeModulesSegment(relPosix: string): boolean {
@@ -644,6 +669,8 @@ export function makeConfinedCompilerHost(
       scriptKind?: ts.ScriptKind,
     ) =>
       sourceFileFromConfinedRead(fileName, languageVersionOrOptions, scriptKind),
+    realpath: (fileName) =>
+      resolveConfinedPath(root, fileName, effectiveOptions, state),
   } as ts.CompilerHost;
 
   if ("getSourceFileByPath" in base) {
