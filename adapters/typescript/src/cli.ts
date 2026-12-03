@@ -3,6 +3,7 @@ import fs from "node:fs";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { runCheck } from "./check.js";
+import { runImpact, type ImpactTarget } from "./impact.js";
 import { ADAPTER_VERSION, PROTOCOL, parseRelSegments } from "./fs.js";
 import { collectHoles } from "./holes.js";
 import { collectSymbols } from "./sigs.js";
@@ -15,7 +16,7 @@ const HANDSHAKE = {
   version: ADAPTER_VERSION,
   detect_files: ["tsconfig.json"],
   detect_extensions: [".ts", ".tsx", ".mts", ".cts"],
-  capabilities: ["sigs", "lookup", "trust", "holes", "check"],
+  capabilities: ["sigs", "lookup", "trust", "holes", "check", "impact"],
 } as const;
 
 export type AdapterRequest = {
@@ -30,6 +31,8 @@ export type AdapterRequest = {
   scopes?: unknown;
   package_only?: boolean;
   packages?: unknown;
+  target?: unknown;
+  strict_provenance?: boolean;
 };
 
 function validateScopeField(scope: unknown): void {
@@ -94,6 +97,32 @@ function packagesField(value: unknown): string[] {
     out.push(trimmed);
   }
   return out;
+}
+
+function parseImpactTarget(raw: unknown): ImpactTarget {
+  if (!raw || typeof raw !== "object") {
+    throw new Error("target must be an object");
+  }
+  const t = raw as Record<string, unknown>;
+  if (typeof t.name !== "string" || !t.name) {
+    throw new Error("target.name is required");
+  }
+  if (typeof t.file !== "string" || !t.file) {
+    throw new Error("target.file is required");
+  }
+  if (typeof t.line !== "number" || !Number.isFinite(t.line) || t.line < 1) {
+    throw new Error("target.line must be a positive number");
+  }
+  parseRelSegments(t.file, "target.file");
+  const file = t.file.replace(/\\/g, "/");
+  return {
+    name: t.name,
+    file,
+    line: Math.trunc(t.line),
+    qualified_name:
+      typeof t.qualified_name === "string" ? t.qualified_name : undefined,
+    signature: typeof t.signature === "string" ? t.signature : undefined,
+  };
 }
 
 function stringArrayField(value: unknown, label: string): string[] {
@@ -180,6 +209,16 @@ export function handle(req: AdapterRequest): Record<string, unknown> {
           scopes: stringArrayField(req.scopes, "scopes"),
           packageOnly: Boolean(req.package_only),
           packages,
+        }),
+      };
+    }
+    if (op === "impact") {
+      const target = parseImpactTarget(req.target);
+      return {
+        ...runImpact({
+          root,
+          target,
+          strict_provenance: Boolean(req.strict_provenance),
         }),
       };
     }

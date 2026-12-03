@@ -1,0 +1,241 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { handle } from "../dist/cli.js";
+import { joinUnderRoot } from "../dist/fs.js";
+import { runImpact } from "../dist/impact.js";
+
+function mkWorkspace(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "sirius-ts-g2-"));
+}
+
+function write(root: string, rel: string, content: string): void {
+  const abs = joinUnderRoot(root, rel);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  fs.writeFileSync(abs, content, "utf8");
+}
+
+test("cross-file callers resolve with enclosing_symbol and declaration", () => {
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({ compilerOptions: { strict: true }, include: ["src"] }),
+    );
+    write(dir, "src/util.ts", "export function run(): void {}\n");
+    write(
+      dir,
+      "src/main.ts",
+      `import { run } from "./util.js";
+function bootstrap(): void {
+  run();
+}
+`,
+    );
+    const out = runImpact({
+      root: dir,
+      target: { name: "run", file: "src/util.ts", line: 1 },
+    });
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    const callRef = out.references.find(
+      (r) => r.file === "src/main.ts" && r.enclosing_symbol === "bootstrap",
+    );
+    assert.ok(callRef, "expected bootstrap caller in src/main.ts");
+    assert.ok(callRef!.declaration?.signature.includes("bootstrap"));
+    assert.equal(callRef!.is_test, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("marks references in test files with is_test", () => {
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { strict: true },
+        include: ["src"],
+      }),
+    );
+    write(dir, "src/util.ts", "export function run(): void {}\n");
+    write(
+      dir,
+      "src/util.test.ts",
+      `import { run } from "./util.js";
+test("x", () => run());
+`,
+    );
+    const out = runImpact({
+      root: dir,
+      target: { name: "run", file: "src/util.ts", line: 1 },
+    });
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    const testRef = out.references.find((r) => r.file === "src/util.test.ts");
+    assert.ok(testRef);
+    assert.equal(testRef!.is_test, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("solution-style cross-package callers resolve", () => {
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({
+        files: [],
+        references: [{ path: "./packages/a" }, { path: "./packages/b" }],
+      }),
+    );
+    write(
+      dir,
+      "packages/a/tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { composite: true, strict: true, declaration: true },
+        include: ["src"],
+      }),
+    );
+    write(
+      dir,
+      "packages/b/tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { composite: true, strict: true },
+        include: ["src"],
+        references: [{ path: "../a" }],
+      }),
+    );
+    write(dir, "packages/a/src/lib.ts", "export function helper(): void {}\n");
+    write(
+      dir,
+      "packages/b/src/use.ts",
+      `import { helper } from "../../a/src/lib.js";
+export function invoke(): void {
+  helper();
+}
+`,
+    );
+    const out = runImpact({
+      root: dir,
+      target: { name: "helper", file: "packages/a/src/lib.ts", line: 1 },
+    });
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    assert.ok(
+      out.references.some((r) => r.file === "packages/b/src/use.ts"),
+      `got refs: ${JSON.stringify(out.references)}`,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("disambiguates Foo.run vs Bar.run by target line", () => {
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({ compilerOptions: { strict: true }, include: ["src"] }),
+    );
+    write(
+      dir,
+      "src/duo.ts",
+      `export class Foo {
+  run(): void {}
+}
+export class Bar {
+  run(): void {}
+}
+export function drive(foo: Foo, bar: Bar): void {
+  foo.run();
+  bar.run();
+}
+`,
+    );
+    const fooLine = 2;
+    const out = runImpact({
+      root: dir,
+      target: { name: "run", file: "src/duo.ts", line: fooLine },
+    });
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    assert.ok(out.references.length > 0);
+    for (const ref of out.references) {
+      assert.ok(
+        ref.snippet.includes("foo.run") || !ref.snippet.includes("bar.run"),
+      );
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("missing tsconfig returns workspace_unresolved prefix", () => {
+  const dir = mkWorkspace();
+  try {
+    write(dir, "src/a.ts", "export const x = 1;\n");
+    const out = runImpact({
+      root: dir,
+      target: { name: "x", file: "src/a.ts", line: 1 },
+    });
+    assert.equal(out.ok, false);
+    if (out.ok) return;
+    assert.ok(out.message.startsWith("workspace_unresolved: "));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("malformed tsconfig returns workspace_unresolved prefix", () => {
+  const dir = mkWorkspace();
+  try {
+    write(dir, "tsconfig.json", "{ nope");
+    write(dir, "src/a.ts", "export function a(): void {}\n");
+    const out = runImpact({
+      root: dir,
+      target: { name: "a", file: "src/a.ts", line: 1 },
+    });
+    assert.equal(out.ok, false);
+    if (out.ok) return;
+    assert.ok(out.message.startsWith("workspace_unresolved: "));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("target outside program returns workspace_unresolved", () => {
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({ compilerOptions: { strict: true }, include: ["src"] }),
+    );
+    write(dir, "src/in.ts", "export function inScope(): void {}\n");
+    write(dir, "orphan/out.ts", "export function orphan(): void {}\n");
+    const out = runImpact({
+      root: dir,
+      target: { name: "orphan", file: "orphan/out.ts", line: 1 },
+    });
+    assert.equal(out.ok, false);
+    if (out.ok) return;
+    assert.ok(out.message.startsWith("workspace_unresolved: "));
+    assert.match(out.message, /not part of any resolved/i);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cli handshake advertises impact capability", () => {
+  const resp = handle({ op: "handshake" }) as { capabilities?: string[] };
+  assert.ok(resp.capabilities?.includes("impact"));
+});

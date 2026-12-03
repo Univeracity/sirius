@@ -235,5 +235,5 @@ test("TypeScript version mismatch warning is forwarded", () => {
 test("cli handshake advertises check capability", () => {
   const resp = handle({ op: "handshake" }) as { capabilities?: string[] };
   assert.ok(resp.capabilities?.includes("check"));
-  assert.ok(!resp.capabilities?.includes("impact"));
+  assert.ok(resp.capabilities?.includes("impact"));
 });
