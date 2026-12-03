@@ -167,11 +167,8 @@ export function handle(req: AdapterRequest): Record<string, unknown> {
     }
     if (op === "lookup") {
       validateScopeField(req.scope);
-      const onlyFile =
-        typeof req.file === "string" ? req.file : req.file === null ? null : null;
-      if (onlyFile !== null) {
-        validateFileField(onlyFile);
-      }
+      validateFileField(req.file);
+      const onlyFile = typeof req.file === "string" ? req.file : null;
       const { symbols, warnings } = collectSymbols({
         root,
         scope: req.scope ?? null,

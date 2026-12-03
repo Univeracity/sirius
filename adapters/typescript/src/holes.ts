@@ -107,19 +107,13 @@ function scanCommentRanges(
   holes: HoleEntry[],
 ): void {
   const text = sourceFile.text;
-  const leadingFile = ts.getLeadingCommentRanges(text, 0) ?? [];
-  for (const range of leadingFile) {
-    emitSiriusHoleComment(
-      sourceFile,
-      rel,
-      holes,
-      text.slice(range.pos, range.end),
-      range.pos,
-    );
-  }
-  const visit = (node: ts.Node): void => {
-    const ranges = ts.getLeadingCommentRanges(text, node.getFullStart()) ?? [];
-    for (const range of ranges) {
+  const seen = new Set<number>();
+  const consume = (ranges: ts.CommentRange[] | undefined): void => {
+    for (const range of ranges ?? []) {
+      if (seen.has(range.pos)) {
+        continue;
+      }
+      seen.add(range.pos);
       emitSiriusHoleComment(
         sourceFile,
         rel,
@@ -128,9 +122,40 @@ function scanCommentRanges(
         range.pos,
       );
     }
+  };
+  consume(ts.getLeadingCommentRanges(text, 0));
+  const visit = (node: ts.Node): void => {
+    consume(ts.getLeadingCommentRanges(text, node.getFullStart()));
+    consume(ts.getTrailingCommentRanges(text, node.getEnd()));
     ts.forEachChild(node, visit);
   };
   visit(sourceFile);
+
+  const variant = rel.toLowerCase().endsWith(".tsx")
+    ? ts.LanguageVariant.JSX
+    : ts.LanguageVariant.Standard;
+  const scanner = ts.createScanner(
+    ts.ScriptTarget.Latest,
+    false,
+    variant,
+    text,
+  );
+  while (scanner.scan() !== ts.SyntaxKind.EndOfFileToken) {
+    if (scanner.getToken() === ts.SyntaxKind.SingleLineCommentTrivia) {
+      const pos = scanner.getTokenPos();
+      if (seen.has(pos)) {
+        continue;
+      }
+      seen.add(pos);
+      emitSiriusHoleComment(
+        sourceFile,
+        rel,
+        holes,
+        scanner.getTokenText(),
+        pos,
+      );
+    }
+  }
 }
 
 function isTodoThrow(node: ts.ThrowStatement): boolean {
@@ -160,7 +185,12 @@ function exprName(expr: ts.Expression): string | null {
   return null;
 }
 
-function collectFromSource(rel: string, text: string, holes: HoleEntry[]): void {
+function collectFromSource(
+  rel: string,
+  text: string,
+  holes: HoleEntry[],
+  warnings: string[],
+): void {
   const sourceFile = ts.createSourceFile(
     rel,
     text,
@@ -168,6 +198,21 @@ function collectFromSource(rel: string, text: string, holes: HoleEntry[]): void 
     true,
     scriptKindForFile(rel),
   );
+  const parseDiagnostics =
+    (
+      sourceFile as ts.SourceFile & {
+        parseDiagnostics?: readonly ts.Diagnostic[];
+      }
+    ).parseDiagnostics ?? [];
+  if (parseDiagnostics.length > 0) {
+    const msg = parseDiagnostics
+      .slice(0, 3)
+      .map((d: ts.Diagnostic) =>
+        ts.flattenDiagnosticMessageText(d.messageText, " "),
+      )
+      .join("; ");
+    warnings.push(`parse issues in ${rel}: ${msg}`);
+  }
 
   scanCommentRanges(sourceFile, rel, holes);
 
@@ -237,11 +282,12 @@ export function collectHoles(options: CollectHolesOptions): Record<string, unkno
   });
 
   const holes: HoleEntry[] = [];
+  const parseWarnings: string[] = [];
   for (const { rel, text } of sources) {
-    collectFromSource(rel, text, holes);
+    collectFromSource(rel, text, holes, parseWarnings);
   }
 
-  const warnings = [...state.warnings];
+  const warnings = [...state.warnings, ...parseWarnings];
   return {
     ok: true,
     holes: sortHoles(holes),

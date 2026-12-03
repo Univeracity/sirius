@@ -266,3 +266,276 @@ test("trust findings deterministic sort", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("eval() emits a single unsafe finding (no duplicate global handlers)", () => {
+  const dir = mk();
+  try {
+    write(dir, "eval.ts", `eval("1");\nglobalThis.eval("2");\n`);
+    const { findings } = collectTrust({ root: dir, includeTests: true }) as {
+      findings: { line: number; category: string }[];
+    };
+    const unsafe = findings.filter((f) => f.category === "unsafe");
+    assert.equal(unsafe.filter((f) => f.line === 1).length, 1);
+    assert.equal(unsafe.filter((f) => f.line === 2).length, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("eval alias and indirect eval flagged unsafe", () => {
+  const dir = mk();
+  try {
+    write(
+      dir,
+      "eval-alias.ts",
+      `const e = eval;\ne("x");\n(0, eval)("y");\n`,
+    );
+    const { findings } = collectTrust({ root: dir, includeTests: true }) as {
+      findings: { line: number; category: string; reason: string }[];
+    };
+    const unsafe = findings.filter((f) => f.category === "unsafe");
+    assert.ok(unsafe.some((f) => f.line === 2 && f.reason.includes("eval")));
+    assert.ok(
+      unsafe.some(
+        (f) => f.line === 3 && f.reason.includes("indirect eval"),
+      ),
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("process.binding and process.dlopen flagged unsafe", () => {
+  const dir = mk();
+  try {
+    write(dir, "proc.ts", `process.binding("foo");\nprocess.dlopen("mod.so");\n`);
+    const { findings } = collectTrust({ root: dir, includeTests: true }) as {
+      findings: { line: number; category: string }[];
+    };
+    assert.ok(findings.some((f) => f.line === 1 && f.category === "unsafe"));
+    assert.ok(findings.some((f) => f.line === 2 && f.category === "unsafe"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("literal dynamic import() treated like static import", () => {
+  const dir = mk();
+  try {
+    write(
+      dir,
+      "dyn.ts",
+      `import('child_process');\nconst cp = await import("node:child_process");\ncp.exec("x");\nconst { exec } = await import('node:child_process');\nexec("y");\n`,
+    );
+    const { findings } = collectTrust({ root: dir, includeTests: true }) as {
+      findings: { line: number; category: string }[];
+    };
+    assert.ok(findings.some((f) => f.line === 1 && f.category === "process_exec"));
+    assert.ok(
+      findings.some(
+        (f) => (f.line === 3 || f.line === 4) && f.category === "process_exec",
+      ),
+    );
+    assert.ok(findings.some((f) => f.line === 5 && f.category === "process_exec"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fs.promises mutation via default import alias", () => {
+  const dir = mk();
+  try {
+    write(
+      dir,
+      "fs.ts",
+      `import fs from "fs";\nfs.promises.writeFile("a", "b");\nimport { promises as fsx } from "fs";\nfsx.writeFile("c", "d");\n`,
+    );
+    const { findings } = collectTrust({ root: dir, includeTests: true }) as {
+      findings: { line: number; category: string }[];
+    };
+    assert.ok(findings.some((f) => f.line === 2 && f.category === "filesystem"));
+    assert.ok(findings.some((f) => f.line === 4 && f.category === "filesystem"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("package.json scoped to workspace root vs file scope", () => {
+  const dir = mk();
+  try {
+    write(dir, "package.json", `{"scripts":{"prepare":"echo root"}}\n`);
+    write(dir, "sub/package.json", `{"scripts":{"prepare":"echo sub"}}\n`);
+    write(dir, "src/a.ts", `export const a = 1;\n`);
+    const scoped = collectTrust({
+      root: dir,
+      scope: "sub",
+      includeTests: true,
+    }) as { findings: { file: string; category: string }[] };
+    assert.ok(
+      scoped.findings.some(
+        (f) => f.category === "build_config" && f.file === "sub/package.json",
+      ),
+    );
+    assert.ok(
+      !scoped.findings.some(
+        (f) => f.category === "build_config" && f.file === "package.json",
+      ),
+    );
+    const fileScope = collectTrust({
+      root: dir,
+      scope: "src/a.ts",
+      includeTests: true,
+    }) as { findings: { file: string; category: string }[] };
+    assert.ok(
+      !fileScope.findings.some((f) => f.category === "build_config"),
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("extra_files ignores foo-package.json basename", () => {
+  const dir = mk();
+  try {
+    write(
+      dir,
+      "foo-package.json",
+      `{"scripts":{"prepare":"echo should-not-scan"}}\n`,
+    );
+    const { findings } = collectTrust({
+      root: dir,
+      includeTests: true,
+      extraFiles: ["foo-package.json"],
+    }) as { findings: { category: string }[] };
+    assert.ok(!findings.some((f) => f.category === "build_config"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("malformed TS adds parse warning to trust response", () => {
+  const dir = mk();
+  try {
+    write(dir, "broken.ts", `export const x = ;\n`);
+    const resp = collectTrust({ root: dir, includeTests: true }) as {
+      warnings: string[];
+    };
+    assert.ok(resp.warnings.length > 0);
+    assert.ok(resp.warnings.some((w) => w.includes("parse issues")));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("holes: trailing and empty-body sirius:hole once each", () => {
+  const dir = mk();
+  try {
+    write(
+      dir,
+      "h.ts",
+      `function f(): number {
+  return 0; // sirius:hole
+}
+function g() { // sirius:hole
+}
+`,
+    );
+    const { holes } = collectHoles({ root: dir, includeTests: true }) as {
+      holes: { line: number; kind: string }[];
+    };
+    const comments = holes.filter((h) => h.kind === "sirius_hole_comment");
+    assert.equal(comments.length, 2);
+    assert.ok(comments.some((h) => h.line === 2));
+    assert.ok(comments.some((h) => h.line === 4 || h.line === 5));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("symlinked root package.json warns without extra_files", () => {
+  const dir = mk();
+  try {
+    write(dir, "real-package.json", `{"scripts":{"prepare":"echo x"}}\n`);
+    fs.symlinkSync(
+      "real-package.json",
+      joinUnderRoot(dir, "package.json"),
+    );
+    const resp = collectTrust({
+      root: dir,
+      includeTests: true,
+    }) as {
+      findings: { category: string; file: string }[];
+      warnings: string[];
+    };
+    assert.ok(
+      resp.findings.some(
+        (f) => f.category === "unscanned_source" && f.file === "package.json",
+      ),
+    );
+    assert.ok(resp.warnings.length > 0);
+    assert.ok(
+      resp.warnings.some((w) => w.includes("skipped symlinked package.json")),
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("symlinked scoped package.json under directory scope is ingested", () => {
+  const dir = mk();
+  try {
+    write(dir, "real-package.json", `{"scripts":{"prepare":"echo x"}}\n`);
+    fs.mkdirSync(joinUnderRoot(dir, "pkg"), { recursive: true });
+    fs.symlinkSync(
+      "../real-package.json",
+      joinUnderRoot(dir, "pkg/package.json"),
+    );
+    const resp = collectTrust({
+      root: dir,
+      includeTests: true,
+      scope: "pkg",
+    }) as {
+      findings: { category: string; file: string }[];
+      warnings: string[];
+    };
+    assert.ok(
+      resp.findings.some(
+        (f) => f.category === "unscanned_source" && f.file === "pkg/package.json",
+      ),
+    );
+    assert.ok(
+      resp.warnings.some((w) => w.includes("skipped symlinked package.json")),
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("symlinked root package.json in extra_files records changed_unscanned_files", () => {
+  const dir = mk();
+  try {
+    write(dir, "real-package.json", `{"scripts":{"prepare":"echo x"}}\n`);
+    fs.symlinkSync(
+      "real-package.json",
+      joinUnderRoot(dir, "package.json"),
+    );
+    const resp = collectTrust({
+      root: dir,
+      includeTests: true,
+      extraFiles: ["package.json"],
+    }) as {
+      findings: { category: string; file: string }[];
+      warnings: string[];
+      changed_unscanned_files: string[];
+    };
+    assert.ok(
+      resp.findings.some(
+        (f) => f.category === "unscanned_source" && f.file === "package.json",
+      ),
+    );
+    assert.deepEqual(resp.changed_unscanned_files, ["package.json"]);
+    assert.ok(resp.warnings.length > 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

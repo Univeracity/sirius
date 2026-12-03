@@ -212,6 +212,51 @@ test("trust returns coverage counters from walk", () => {
   }
 });
 
+test("single-file scope on non-TS path yields empty walk", () => {
+  const dir = mkWorkspace("polyglot");
+  try {
+    write(dir, "Cargo.toml", '[package]\nname = "demo"\n');
+    const { sources, state } = iterTsSources({
+      root: dir,
+      scope: "Cargo.toml",
+      includeTests: true,
+    });
+    const walked = [...sources];
+    assert.deepEqual(walked, []);
+    assert.equal(state.warnings.length, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("lookup rejects non-string file field", () => {
+  const resp = handle({
+    op: "lookup",
+    root: ".",
+    file: 123,
+  });
+  assert.equal(resp.ok, false);
+  assert.match(String(resp.message), /file must be a string/i);
+});
+
+test("lookup include_tests false still reads explicit test file", () => {
+  const dir = mkWorkspace("lookup-test-file");
+  try {
+    write(dir, "src/foo.test.ts", `export function fixture(): number { return 1; }\n`);
+    const resp = handle({
+      op: "lookup",
+      root: dir,
+      file: "src/foo.test.ts",
+      include_tests: false,
+    });
+    assert.equal(resp.ok, true);
+    const symbols = resp.symbols as { name: string }[];
+    assert.ok(symbols.some((s) => s.name === "fixture"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("cli NDJSON handshake via dist/cli.js", () => {
   assert.ok(fs.existsSync(cliJs), "dist/cli.js must exist (npm run build)");
   const proc = spawnSync("node", [cliJs], {

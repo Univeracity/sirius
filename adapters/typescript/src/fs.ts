@@ -396,7 +396,7 @@ function* readScopedPath(
   }
   if (st.isFile()) {
     if (!isTsFileName(leaf)) {
-      throw new Error(`scope path is not a regular file or directory: ${scopeRaw}`);
+      return;
     }
     const text = readRegularFileUtf8(leafAbs);
     yield { rel: relPrefix, text };
@@ -411,6 +411,7 @@ function readExtraFile(
   includeTests: boolean,
   state: ScanState,
   strict: boolean,
+  applyIncludeTestsFilter = true,
 ): WalkedSource | null {
   let segs: string[];
   try {
@@ -429,7 +430,11 @@ function readExtraFile(
   if (!isTsFileName(segs[segs.length - 1]!)) {
     return null;
   }
-  if (!includeTests && isTestTsPath(norm, segs[segs.length - 1]!)) {
+  if (
+    applyIncludeTestsFilter &&
+    !includeTests &&
+    isTestTsPath(norm, segs[segs.length - 1]!)
+  ) {
     return null;
   }
 
@@ -510,7 +515,14 @@ export function iterTsSources(options: WalkOptions): {
       } catch (exc) {
         throw exc;
       }
-      const found = readExtraFile(root, options.onlyFile, includeTests, state, true);
+      const found = readExtraFile(
+        root,
+        options.onlyFile,
+        includeTests,
+        state,
+        true,
+        false,
+      );
       if (found) {
         seen.add(found.rel);
         yield found;

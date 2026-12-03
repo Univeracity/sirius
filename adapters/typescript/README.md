@@ -15,12 +15,24 @@ npm test
 
 ## Discovery
 
-Install the executable on `PATH` as **`sirius-adapter-typescript`** (the `package.json` `bin` name):
+Install the executable on `PATH` as **`sirius-adapter-typescript`** (the `package.json` `bin` name).
+
+**Option A — npm global/link (recommended)**
 
 ```bash
-export PATH="/path/to/adapters/typescript/dist:$PATH"
+cd adapters/typescript
+npm run build
+npm install -g .    # or: npm link
+```
+
+**Option B — manual symlink**
+
+```bash
+cd adapters/typescript
+npm run build
 ln -sf "$(pwd)/dist/cli.js" /somewhere/on/path/sirius-adapter-typescript
 chmod +x /somewhere/on/path/sirius-adapter-typescript
+export PATH="/somewhere/on/path:$PATH"
 ```
 
 Sirius resolves `--lang typescript` by executing `sirius-adapter-typescript` from `PATH` (without `--trust-workspace-adapters` unless you explicitly trust workspace-local adapter binaries).
@@ -93,5 +105,6 @@ Three consecutive runs against a **477-file TypeScript/TSX monorepo** (fresh clo
 **Daemon recommendation:** Full-workspace `check` over this monorepo costs ~6.7s wall per invoke (~5.4s inside the adapter) because every package `tsconfig` is typechecked separately after npm-workspace target union. Scoped `impact` on a single app package stabilizes at ~1.7s wall (~0.41s adapter `cold_start_ms`) with warm runs within a few milliseconds—there is no cross-invoke program cache today. Use `--scope apps/…` or `--scope packages/…` when iterating; reserve full-workspace `check` for CI-style sweeps. A future Sirius adapter pool/daemon would amortize `createProgram` across calls; until then one-shot CLI is appropriate for occasional lookups and scoped paths for tight loops.
 
 ## Trust boundary
+
 
 The adapter imports **only** its pinned `typescript` dependency from `adapters/typescript/package-lock.json`. It never loads `target_workspace/node_modules/typescript`, so untrusted checkouts cannot substitute the compiler used for read-only scans or semantic ops.
