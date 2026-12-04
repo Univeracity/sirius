@@ -13,13 +13,13 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.3"
 edition = "2021"
 rust-version = "1.80"
 license = "Apache-2.0"
 repository = "https://github.com/Univeracity/sirius"
 readme = "README.md"
-keywords = ["rust", "go", "mcp", "coding-agent", "static-analysis"]
+keywords = ["rust", "go", "typescript", "mcp", "coding-agent"]
 categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
@@ -33,6 +33,6 @@ sha2 = "0.10"
 syn = { version = "2", features = ["full", "parsing", "extra-traits", "visit"] }
 thiserror = "2"
 walkdir = "2"
-sirius-core = { version = "0.2.1", path = "crates/sirius-core" }
-sirius-rust = { version = "0.2.1", path = "crates/sirius-rust" }
-sirius-go = { version = "0.2.1", path = "crates/sirius-go" }
+sirius-core = { version = "0.2.3", path = "crates/sirius-core" }
+sirius-rust = { version = "0.2.3", path = "crates/sirius-rust" }
+sirius-go = { version = "0.2.3", path = "crates/sirius-go" }

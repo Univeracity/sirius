@@ -2,7 +2,7 @@
 
 ## Threat Model
 
-Sirius is a local developer and coding-agent tooling layer (`sirius.code.v1`) operating over Rust and Go repositories on Linux and macOS. Its security boundaries are designed around the following adversaries and explicit non-goals.
+Sirius is a local developer and coding-agent tooling layer (`sirius.code.v1`) operating over bundled Rust and Go repositories, the first-party TypeScript adapter (`adapters/typescript`), and external `sirius.adapter.v1` language plugins on Linux and macOS. Its security boundaries are designed around the following adversaries and explicit non-goals.
 
 ### In-Scope Adversaries
 

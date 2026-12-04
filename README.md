@@ -7,14 +7,14 @@
 </p>
 
 <p align="center">
-  <strong>Compact code intelligence for Rust and Go.</strong><br>
-  Token-budgeted API maps, compiler- and LSP-verified callers, delta diagnostics, and diff-scoped PR review via CLI and MCP.
+  <strong>Compact code intelligence for coding agents.</strong><br>
+  Bundled Rust and Go intelligence, a first-party TypeScript adapter, and an open language protocol—through one CLI and MCP contract.
 </p>
 
 <p align="center">
   <a href="LICENSE"><img alt="Apache-2.0 license" src="https://img.shields.io/badge/license-Apache--2.0-0369A1?labelColor=0B1020"></a>
   <a href="https://github.com/Univeracity/sirius/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/Univeracity/sirius/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://crates.io/crates/sirius-cli"><img alt="Version 0.2.1" src="https://img.shields.io/badge/version-0.2.1-0369A1?labelColor=0B1020"></a>
+  <a href="https://crates.io/crates/sirius-cli"><img alt="Version 0.2.3" src="https://img.shields.io/badge/version-0.2.3-0369A1?labelColor=0B1020"></a>
   <a href="#connect-a-coding-agent"><img alt="MCP 2026-07-28" src="https://img.shields.io/badge/MCP-2026--07--28-0369A1?labelColor=0B1020"></a>
   <a href="CHANGELOG.md"><img alt="Status: Alpha" src="https://img.shields.io/badge/status-alpha-5CE1FF?labelColor=0B1020"></a>
 </p>
@@ -32,18 +32,24 @@
 
 ---
 
-Sirius gives coding agents the API signatures, resolved callers, and compiler diagnostics they need to make a change without wading through whole-file reads or raw toolchain dumps. It compacts outputs to a hard token budget and works directly with your existing Rust (`syn`, `cargo`, `rust-analyzer`) and Go (`go/types`, `go vet`, `go test`) toolchains over both a standalone CLI and a local stdio MCP server.
+Sirius gives coding agents the API signatures, resolved callers, compiler diagnostics, and diff-scoped PR review signals they need without wading through whole-file reads or raw toolchain dumps. It compacts outputs to a hard token budget over one CLI and local stdio MCP contract—with bundled Rust (`syn`, `cargo`, `rust-analyzer`) and Go (`go/types`, `go vet`, `go test`) intelligence, a first-party TypeScript adapter (`adapters/typescript`), and the open [`sirius.adapter.v1`](docs/ADAPTER-SPEC.md) external language protocol.
 
 ## Try Sirius
 
-On Linux or macOS, install from [crates.io](https://crates.io/crates/sirius-cli) (requires stable Rust; add `rust-analyzer` for Rust semantic lookups and Go 1.22+ for Go workspaces) or grab prebuilt archives from [GitHub Releases](https://github.com/Univeracity/sirius/releases):
+On Linux or macOS, install from [crates.io](https://crates.io/crates/sirius-cli) (requires stable Rust; add `rust-analyzer` + `rust-src` for Rust semantic lookups and Go 1.22+ for Go workspaces) or grab prebuilt archives from [GitHub Releases](https://github.com/Univeracity/sirius/releases):
 
 ```bash
 cargo install sirius-cli sirius-mcp --locked   # or: cargo binstall sirius-cli
 sirius demo
 ```
 
-`sirius-cli` installs `sirius`; `sirius-mcp` installs the optional MCP server. `sirius demo` creates a temporary Rust and Go workspace and runs a compact API map, a compiler-verified caller lookup, and a review report (pass `--keep` to inspect the workspace).
+`sirius-cli` installs `sirius`; `sirius-mcp` installs the optional MCP server (Node-free). `sirius demo` creates a temporary Rust and Go workspace and runs a compact API map, a compiler-verified caller lookup, and a review report (pass `--keep` to inspect the workspace).
+
+For **TypeScript** workspaces (Node 20+), build and install the first-party [`adapters/typescript`](adapters/typescript/README.md) adapter on your `PATH` as `sirius-adapter-typescript` (npm package publishing is planned ahead of `v0.3.0`):
+
+```bash
+cd adapters/typescript && npm ci --ignore-scripts && npm run build && npm install -g .
+```
 
 <details>
 <summary>Install from a checkout and toolchain notes</summary>
@@ -61,7 +67,7 @@ cargo install --path crates/sirius-cli --locked
 cargo install --path crates/sirius-mcp --locked
 ```
 
-With a Cargo or binary install, provide `rust-analyzer` separately (for example `rustup component add rust-analyzer`) for Rust semantic lookups. For Go, Sirius builds its bundled helper on demand when not already on `PATH`. Use a Go toolchain that supports the target repository, including when building the helper used for type checking.
+With a Cargo or binary install, provide `rust-analyzer` and `rust-src` separately (for example `rustup component add rust-analyzer rust-src`) for Rust semantic lookups. For Go, Sirius builds its bundled helper on demand when not already on `PATH`. Use a Go toolchain that supports the target repository, including when building the helper used for type checking.
 
 </details>
 
@@ -178,7 +184,7 @@ Use [the GitHub Action](.github/actions/sirius-review/action.yml) to put finding
 <details>
 <summary>GitHub Actions example and trust boundaries</summary>
 
-In a `pull_request` workflow, check out enough history to resolve the PR base. Pin the action and CLI install to a release tag (such as `v0.2.0`) or commit SHA from `Univeracity/sirius`:
+In a `pull_request` workflow, check out enough history to resolve the PR base. Pin the action and CLI install to a release tag (such as `v0.2.3`) or commit SHA from `Univeracity/sirius`:
 
 ```yaml
 - uses: actions/checkout@v7
@@ -186,10 +192,10 @@ In a `pull_request` workflow, check out enough history to resolve the PR base. P
     fetch-depth: 0
 
 - name: Install Sirius
-  run: cargo install --locked --git https://github.com/Univeracity/sirius --tag v0.2.0 sirius-cli
+  run: cargo install --locked --git https://github.com/Univeracity/sirius --tag v0.2.3 sirius-cli
 
 - name: Review pull request
-  uses: Univeracity/sirius/.github/actions/sirius-review@v0.2.0
+  uses: Univeracity/sirius/.github/actions/sirius-review@v0.2.3
   with:
     base-ref: ${{ github.event.pull_request.base.sha }}
     fail-on-holes: "true"
@@ -223,13 +229,13 @@ The live comparisons used author-defined tasks with one to five runs per task, a
 
 ## Provenance and limits
 
-Findings carry a provenance tier where applicable. Use `--strict-provenance` when a caller result must be backed by `rust-analyzer` or Go type checking. `check`, `test`, `profile check`, `review`, `impact`, and `explain --with-impact` may run project toolchains or code. Use them on trusted workspaces.
+Findings carry a provenance tier where applicable. Use `--strict-provenance` when a caller result must be backed by `rust-analyzer`, Go type checking, or the TypeScript compiler. `check`, `test`, `profile check`, `review`, `impact`, and `explain --with-impact` may run project toolchains or code. Use them on trusted workspaces.
 
-- `lsp_resolved` and `compiler_verified` report results from `rust-analyzer` and Go type checking, respectively, for semantic lookups. `ast_only` marks syntax-derived findings. `advisory` marks findings that merit review.
-- When Cargo cannot resolve a Rust workspace's dependency graph, strict reference lookups return `workspace_unresolved`. A non-strict lookup of an identified declaration falls back to syntax and includes the Cargo failure in its warnings.
+- `lsp_resolved` and `compiler_verified` report results from `rust-analyzer`, Go type checking, and the TypeScript compiler, respectively, for semantic lookups. `ast_only` marks syntax-derived findings. `advisory` marks findings that merit review.
+- When Cargo cannot resolve a Rust workspace's dependency graph (or an adapter cannot construct a complete project graph, such as a missing or broken `tsconfig.json`), strict reference lookups return `workspace_unresolved`. A non-strict lookup of an identified declaration falls back to syntax and includes the failure in its warnings.
 - `trust` reports added lines with signals such as unsafe code, subprocess execution, build-configuration changes, or unscanned source. A zero count means the scan found no new hazard syntax in its coverage. Existing wrappers and macros can still carry authority.
 - Reports disclose unreadable and unscanned files. Gated `trust` and `review` fail when required scan coverage is incomplete.
-- Additional languages can be added via the external adapter protocol. Rust and Go adapters analyze their own language; cross-language FFI call graphs are outside the supported scope. Linux and macOS are supported today.
+- Rust and Go are bundled; TypeScript is provided as a first-party `sirius.adapter.v1` package (`adapters/typescript`), and additional languages can be added through the same protocol. Each adapter analyzes its own language; cross-language FFI call graphs are outside the supported scope. Linux and macOS are supported today.
 
 ## Reference
 
@@ -237,6 +243,7 @@ Findings carry a provenance tier where applicable. Use `--strict-provenance` whe
 | --- | --- |
 | Engine and output contract (`sirius.code.v1`) | [docs/design-v0.2.md](docs/design-v0.2.md) |
 | External language adapter specification (`sirius.adapter.v1`) | [docs/ADAPTER-SPEC.md](docs/ADAPTER-SPEC.md) |
+| First-party TypeScript adapter | [adapters/typescript/README.md](adapters/typescript/README.md) |
 | Security policy and supported use | [SECURITY.md](SECURITY.md) |
 | Security internals and confinement | [docs/SECURITY-INTERNALS.md](docs/SECURITY-INTERNALS.md) |
 | Agent skill | [skills/sirius/SKILL.md](skills/sirius/SKILL.md) |

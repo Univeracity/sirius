@@ -1,6 +1,6 @@
 [package]
 name = "sirius-mcp"
-description = "Stdio MCP server for Rust and Go code intelligence, with compact context for lower token use"
+description = "Stdio MCP server for Sirius compact code intelligence (Rust, Go, TypeScript, and open adapter protocol)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

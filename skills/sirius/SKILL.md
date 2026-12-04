@@ -1,16 +1,16 @@
 ---
 name: sirius
-description: Use Sirius (sirius CLI or sirius-mcp) for bounded, compiler- and LSP-verified navigation, cross-file caller impact, causal diagnostic deltas, swarm lane scoping, and diff-scoped PR governance in Rust and Go repositories.
+description: Use Sirius (sirius CLI or sirius-mcp) for bounded, compiler- and LSP-verified navigation, cross-file caller impact, causal diagnostic deltas, swarm lane scoping, and diff-scoped PR governance across bundled Rust and Go, the first-party TypeScript adapter, and sirius.adapter.v1 language plugins.
 ---
 
-# Sirius — Semantic Navigation, Verification & Governance for Rust and Go
+# Sirius — Compact Code Intelligence for Coding Agents
 
-Use Sirius to replace noisy repo greps, multi-slice file reads, and full compiler log dumps with compact, provenance-tagged semantic outputs (`sirius.code.v1`).
+Use Sirius to replace noisy repo greps, multi-slice file reads, and full compiler log dumps with compact, provenance-tagged semantic outputs (`sirius.code.v1`) across bundled Rust and Go intelligence, the first-party TypeScript adapter (`sirius-adapter-typescript`), and external `sirius.adapter.v1` language adapters.
 
 ## When to Use Sirius (and When to Skip It)
 
 **Use Sirius when:**
-- Exploring an unfamiliar or large (>5k LOC) Rust or Go repository (`sigs`).
+- Exploring an unfamiliar or large (>5k LOC) Rust, Go, or TypeScript repository (`sigs`).
 - Finding exact cross-file/cross-package callers or affected tests before changing a symbol (`explain <SYM> --with-impact --strict-provenance` or `impact <SYM>`).
 - Iterating on compile/vet/test failures across multiple turns (`check --since <SNAP>` / `test --affected` / `--session <ID>`).
 - Working in parallel or in a swarm lane (`--scope <PATH>` / `$SIRIUS_SCOPE` + `file_sha256` freshness checks).
@@ -37,7 +37,7 @@ sirius sigs [SCOPE] --budget 1200 --text
 # 2. Inspect a symbol + exact semantic callers & affected tests in one call
 sirius explain <SYMBOL> --with-impact --strict-provenance --text
 
-# 3. Callers/references only (Rust rust-analyzer LSP or Go go/types)
+# 3. Callers/references only (Rust rust-analyzer LSP, Go go/types, or TypeScript compiler)
 sirius impact <SYMBOL> --compact --strict-provenance --text
 
 # 4. Normalized compile/vet diagnostics with patches + causal deltas
@@ -73,7 +73,7 @@ Every Sirius result carries an explicit provenance tier—treat each accurately:
 
 | Provenance | Meaning | How to act |
 | :--- | :--- | :--- |
-| `compiler_verified` | Verified by `cargo`/`go`/Go `go/types` | Ground truth for compiler diagnostics & Go callers |
+| `compiler_verified` | Verified by `cargo`/`go`, Go `go/types`, or the TypeScript compiler | Ground truth for compiler diagnostics & Go/TypeScript callers |
 | `lsp_resolved` | Verified by `rust-analyzer` LSP | Ground truth for Rust cross-file callers |
 | `ast_only` | Lexical/AST fallback | Approximate—re-run with `--strict-provenance` or verify manually if completeness is required |
 | `advisory` | Pattern-based authority/hazard ledger (`trust`, `review`) | Review signal (`unsafe`, `exec`, `fs`, `net`, `unwrap`), **not** a formal soundness proof |

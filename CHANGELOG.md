@@ -2,6 +2,22 @@
 
 All notable changes to Sirius are documented in this file.
 
+## [0.2.3] - 2026-12-03
+
+*(Interim release combining the Phase 1 and Phase 2 first-party TypeScript adapter milestones ahead of `v0.3.0` and npm package publishing.)*
+
+### Added
+- **First-party TypeScript external adapter (`adapters/typescript`, `#3`, `#5`)**:
+  - Standalone `sirius.adapter.v1` package (`sirius-adapter-typescript`, Node 20+, keeping the Rust/Go crates Node-free) backed by its own pinned bundled `typescript` compiler (never executing target-workspace `node_modules/typescript`).
+  - **Phase 1 (AST):** fast `sigs`, `lookup`, `trust` (import-alias/`require()` attribution, `package.json` lifecycle scripts, symlink/unreadable `unscanned_source` reporting), and `holes` (`// sirius:hole`, explicit TODO throws/calls).
+  - **Phase 2 (Semantic):** `check` (`ts.createProgram` `noEmit` over nearest/solution-style/npm-workspace `tsconfig.json` targets with `selected_targets`, `invocation_errors`, and confined symlink handling) and `impact` (`ts.createLanguageService` cross-file and cross-package `compiler_verified` callers with `enclosing_symbol`/`declaration` grouping for `--compact`, failing closed with `workspace_unresolved` on broken/incomplete configs).
+  - Dedicated Node 20 CI job running unit tests (`111` tests) and `sirius adapter-test` across single-package and solution-workspace fixtures.
+- **External link hash drift CI (`scripts/check_external_links.py`, `.github/workflows/external-drift.yml`):** Daily and `main`-push verification for referenced community integrations (starting with the Bezel Nushell skill wrapper).
+
+### Changed
+- **Single-file external adapter scope filtering (`crates/sirius-core/src/engine.rs`, `#4`):** Skip external adapters whose `detect_extensions` do not match an explicit single-file `--scope`.
+- **Documentation & packaging reframing (`README.md`, `skills/sirius/SKILL.md`, `SECURITY.md`, `CONTRIBUTING.md`, `Cargo.toml`):** Reframed Sirius around compact code intelligence for coding agents across bundled Rust and Go, the first-party TypeScript adapter, and the open `sirius.adapter.v1` language protocol.
+
 ## [0.2.1] - 2026-12-02
 
 ### Changed

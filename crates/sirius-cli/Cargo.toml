@@ -1,6 +1,6 @@
 [package]
 name = "sirius-cli"
-description = "Code intelligence CLI for Rust and Go, designed to compact context and reduce token use"
+description = "Compact code intelligence CLI for coding agents (Rust, Go, TypeScript, and open adapter protocol)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
