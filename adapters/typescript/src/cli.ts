@@ -2,6 +2,8 @@
 import fs from "node:fs";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
+import { runCheck } from "./check.js";
+import { runImpact, type ImpactTarget } from "./impact.js";
 import { ADAPTER_VERSION, PROTOCOL, parseRelSegments } from "./fs.js";
 import { collectHoles } from "./holes.js";
 import { collectSymbols } from "./sigs.js";
@@ -14,7 +16,8 @@ const HANDSHAKE = {
   version: ADAPTER_VERSION,
   detect_files: ["tsconfig.json"],
   detect_extensions: [".ts", ".tsx", ".mts", ".cts"],
-  capabilities: ["sigs", "lookup", "trust", "holes"],
+  capabilities: ["sigs", "lookup", "trust", "holes", "check", "impact"],
+  trust_files: ["package.json"],
 } as const;
 
 export type AdapterRequest = {
@@ -25,6 +28,12 @@ export type AdapterRequest = {
   file?: string | null;
   extra_files?: unknown;
   scan_vendor?: boolean;
+  offline?: boolean;
+  scopes?: unknown;
+  package_only?: boolean;
+  packages?: unknown;
+  target?: unknown;
+  strict_provenance?: boolean;
 };
 
 function validateScopeField(scope: unknown): void {
@@ -61,6 +70,76 @@ function validateExtraFiles(extra: unknown): string[] {
     parseRelSegments(item, "extra_files");
   }
   return extra;
+}
+
+function packagesField(value: unknown): string[] {
+  if (value === null || value === undefined) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    throw new Error("packages must be an array");
+  }
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") {
+      throw new Error("packages must contain only strings");
+    }
+    const trimmed = item.trim();
+    if (!trimmed) {
+      continue;
+    }
+    if (
+      trimmed.includes("/") &&
+      !trimmed.startsWith("@") &&
+      !trimmed.includes(":")
+    ) {
+      parseRelSegments(trimmed.replace(/^\.\//, ""), "packages");
+    }
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function parseImpactTarget(raw: unknown): ImpactTarget {
+  if (!raw || typeof raw !== "object") {
+    throw new Error("target must be an object");
+  }
+  const t = raw as Record<string, unknown>;
+  if (typeof t.name !== "string" || !t.name) {
+    throw new Error("target.name is required");
+  }
+  if (typeof t.file !== "string" || !t.file) {
+    throw new Error("target.file is required");
+  }
+  if (typeof t.line !== "number" || !Number.isFinite(t.line) || t.line < 1) {
+    throw new Error("target.line must be a positive number");
+  }
+  parseRelSegments(t.file, "target.file");
+  const file = t.file.replace(/\\/g, "/");
+  return {
+    name: t.name,
+    file,
+    line: Math.trunc(t.line),
+    qualified_name:
+      typeof t.qualified_name === "string" ? t.qualified_name : undefined,
+    signature: typeof t.signature === "string" ? t.signature : undefined,
+  };
+}
+
+function stringArrayField(value: unknown, label: string): string[] {
+  if (value === null || value === undefined) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    throw new Error(`${label} must be an array`);
+  }
+  for (const item of value) {
+    if (typeof item !== "string") {
+      throw new Error(`${label} must contain only strings`);
+    }
+    parseRelSegments(item, label);
+  }
+  return value;
 }
 
 export function handle(req: AdapterRequest): Record<string, unknown> {
@@ -118,6 +197,28 @@ export function handle(req: AdapterRequest): Record<string, unknown> {
         includeTests,
         scanVendor: Boolean(req.scan_vendor),
       });
+    }
+    if (op === "check") {
+      const packages = packagesField(req.packages);
+      return {
+        ...runCheck({
+          root,
+          offline: Boolean(req.offline),
+          scopes: stringArrayField(req.scopes, "scopes"),
+          packageOnly: Boolean(req.package_only),
+          packages,
+        }),
+      };
+    }
+    if (op === "impact") {
+      const target = parseImpactTarget(req.target);
+      return {
+        ...runImpact({
+          root,
+          target,
+          strict_provenance: Boolean(req.strict_provenance),
+        }),
+      };
     }
     return { ok: false, message: `unsupported op: ${op}` };
   } catch (exc) {

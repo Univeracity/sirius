@@ -224,7 +224,7 @@ function declarationHeaderEnd(node: ts.Node, sourceFile: ts.SourceFile): number 
   return node.end;
 }
 
-function compactSignature(node: ts.Node, sourceFile: ts.SourceFile): string {
+export function compactSignature(node: ts.Node, sourceFile: ts.SourceFile): string {
   const start = node.getStart(sourceFile);
   const end = declarationHeaderEnd(node, sourceFile);
   const raw = sourceFile.text.slice(start, end).trimEnd();

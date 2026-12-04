@@ -1,0 +1,10 @@
+{
+  "private": true,
+  "name": "sirius-ts-solution-workspace-fixture",
+  "workspaces": {
+    "packages": ["apps/*", "packages/*"]
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2"
+  }
+}
