@@ -385,7 +385,11 @@ export function usePing(): void { ping(); }
     const onExportLine = out.references.filter(
       (r) => r.file === "src/index.ts",
     );
-    assert.ok(onExportLine.length <= 1, "no duplicate entries on re-export line");
+    assert.equal(
+      onExportLine.length,
+      0,
+      "re-export line must not emit duplicate or alias references",
+    );
     assert.ok(out.references.some((r) => r.file === "src/consumer.ts"));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -509,6 +513,106 @@ test("check and impact accept root .", () => {
     assert.equal(impact.ok, true);
   } finally {
     process.chdir(os.tmpdir());
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("root . solution-workspace cross-package impact on sharedPing", () => {
+  const root = fixtureRoot("solution-workspace");
+  const prev = process.cwd();
+  try {
+    process.chdir(root);
+    const out = runImpact({
+      root: ".",
+      target: { name: "sharedPing", file: "packages/lib/src/shared.ts", line: 1 },
+    });
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    assert.ok(
+      out.references.some((r) => r.file === "apps/demo/src/app.tsx"),
+    );
+  } finally {
+    process.chdir(prev);
+  }
+});
+
+test("root . cross-package renamed re-export impact reaches demo consumer", () => {
+  const dir = mkWorkspace();
+  const prev = process.cwd();
+  try {
+    process.chdir(dir);
+    write(
+      dir,
+      "package.json",
+      JSON.stringify({
+        name: "mono",
+        private: true,
+        workspaces: ["packages/*", "apps/*"],
+      }),
+    );
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({
+        files: [],
+        references: [{ path: "./packages/lib" }, { path: "./apps/demo" }],
+      }),
+    );
+    write(
+      dir,
+      "packages/lib/package.json",
+      JSON.stringify({ name: "@fx/lib", version: "0.0.0" }),
+    );
+    write(
+      dir,
+      "packages/lib/tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { composite: true, strict: true, declaration: true },
+        include: ["src"],
+      }),
+    );
+    write(
+      dir,
+      "packages/lib/src/shared.ts",
+      "export function sharedPing(): string { return \"pong\"; }\n",
+    );
+    write(
+      dir,
+      "packages/lib/src/index.ts",
+      'export { sharedPing as ping } from "./shared.js";\n',
+    );
+    write(
+      dir,
+      "apps/demo/package.json",
+      JSON.stringify({
+        name: "@fx/demo",
+        version: "0.0.0",
+        dependencies: { "@fx/lib": "*" },
+      }),
+    );
+    write(
+      dir,
+      "apps/demo/tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { composite: true, strict: true },
+        include: ["src"],
+        references: [{ path: "../../packages/lib" }],
+      }),
+    );
+    write(
+      dir,
+      "apps/demo/src/a.ts",
+      `import { ping } from "@fx/lib";\nexport function app(): string { return ping(); }\n`,
+    );
+    const out = runImpact({
+      root: ".",
+      target: { name: "sharedPing", file: "packages/lib/src/shared.ts", line: 1 },
+    });
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    assert.ok(out.references.some((r) => r.file === "apps/demo/src/a.ts"));
+  } finally {
+    process.chdir(prev);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

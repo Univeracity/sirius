@@ -544,10 +544,9 @@ test("two-hop node_modules symlink cannot pull outside via triple-slash", () => 
     );
     const nmA = joinUnderRoot(dir, "node_modules/a");
     const nmB = joinUnderRoot(dir, "node_modules/b");
-    fs.mkdirSync(path.dirname(nmA), { recursive: true });
-    fs.mkdirSync(path.dirname(nmB), { recursive: true });
+    fs.mkdirSync(joinUnderRoot(dir, "node_modules"), { recursive: true });
     fs.symlinkSync(path.dirname(outsideDts), nmB, "dir");
-    fs.symlinkSync(nmB, nmA, "dir");
+    fs.symlinkSync("./b", nmA, "dir");
     write(
       dir,
       "tsconfig.json",
@@ -579,6 +578,77 @@ test("two-hop node_modules symlink cannot pull outside via triple-slash", () => 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("check diagnostics never expose virtual TypeScript workspace root", () => {
+  const dir = mkWorkspace();
+  try {
+    process.chdir(dir);
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({ compilerOptions: { strict: true }, include: ["src"] }),
+    );
+    write(dir, "src/bad.ts", "export const x: number = \"nope\";\n");
+    const out = runCheck({ root: "." });
+    const blob = `${out.raw_log}\n${out.diagnostics.map((d) => `${d.file ?? ""}:${d.message}`).join("\n")}`;
+    assert.ok(!blob.includes("/__sirius_ws__/"));
+  } finally {
+    process.chdir(os.tmpdir());
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("check warns when symlinked workspace source is skipped", () => {
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({ compilerOptions: { strict: true }, include: ["src"] }),
+    );
+    write(dir, "src/real.ts", "export const ok = 1;\n");
+    fs.symlinkSync("real.ts", joinUnderRoot(dir, "src/link.ts"));
+    write(dir, "src/use.ts", 'import { ok } from "./link.js";\nexport const v = ok;\n');
+    const out = runCheck({ root: dir });
+    assert.ok(
+      out.warnings.some((w) => w.startsWith("skipped symlinked workspace path:")),
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("root . solution-workspace check selects all tsconfigs and surfaces diagnostics", () => {
+  const root = path.join(import.meta.dirname, "..", "test", "fixtures", "solution-workspace");
+  const prev = process.cwd();
+  try {
+    process.chdir(root);
+    const out = runCheck({ root: "." });
+    assert.equal(out.ok, true);
+    assert.deepEqual(out.selected_targets.sort(), [
+      "apps/demo/tsconfig.json",
+      "packages/lib/tsconfig.json",
+      "tsconfig.json",
+    ]);
+    assert.equal(out.diagnostics.length, 5);
+    assert.ok(!out.raw_log.includes("/__sirius_ws__/"));
+  } finally {
+    process.chdir(prev);
+  }
+});
+
+test("root . solution-workspace check --packages filters demo app", () => {
+  const root = path.join(import.meta.dirname, "..", "test", "fixtures", "solution-workspace");
+  const prev = process.cwd();
+  try {
+    process.chdir(root);
+    const out = runCheck({ root: ".", packages: ["@fixture/demo"] });
+    assert.equal(out.ok, true);
+    assert.deepEqual(out.selected_targets, ["apps/demo/tsconfig.json"]);
+  } finally {
+    process.chdir(prev);
   }
 });
 

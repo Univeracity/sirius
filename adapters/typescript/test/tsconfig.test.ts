@@ -460,3 +460,37 @@ test("npm workspaces union root slice tsconfig with package tsconfigs", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("root . resolves scoped @org/cfg/base extends via package exports", () => {
+  const dir = mkWorkspace();
+  const prev = process.cwd();
+  try {
+    process.chdir(dir);
+    write(
+      dir,
+      "node_modules/@org/cfg/package.json",
+      JSON.stringify({
+        name: "@org/cfg",
+        exports: { "./base": "./tsconfig/base.json" },
+      }),
+    );
+    write(
+      dir,
+      "node_modules/@org/cfg/tsconfig/base.json",
+      JSON.stringify({ compilerOptions: { strict: true } }),
+    );
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({ extends: "@org/cfg/base", include: ["src"] }),
+    );
+    write(dir, "src/a.ts", "export const a = 1;\n");
+    const out = resolveTsconfigTargets({ root: "." });
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    assert.deepEqual(out.selected_targets, ["tsconfig.json"]);
+  } finally {
+    process.chdir(prev);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -13,10 +13,11 @@ import {
   parsePackageJsonObject,
   parseTsconfigJsonObject,
   readFileConfined,
+  typescriptPathFromRel,
+  workspaceFsBase,
   readStrictConfigText,
   resolveRelFromDir,
   strictConfigExists,
-  workspaceRootAbs,
   type ConfinedHostState,
 } from "./host.js";
 
@@ -206,8 +207,12 @@ function resolveExtendsViaPackageExports(
 ): string | undefined {
   const state: ConfinedHostState = { warnings: [] };
   const pkgJsonRel = `${pkgRootRel}/package.json`;
-  const abs = joinUnderRoot(root, pkgJsonRel);
-  const text = readFileConfined(root, abs, STUB_COMPILER_OPTIONS, state);
+  const text = readFileConfined(
+    root,
+    typescriptPathFromRel(root, pkgJsonRel),
+    STUB_COMPILER_OPTIONS,
+    state,
+  );
   if (!text) {
     return undefined;
   }
@@ -475,7 +480,7 @@ function readPackageJsonName(root: string, dirRel: string): string | undefined {
 }
 
 function discoverPackages(root: string): PackageTarget[] {
-  const rootAbs = workspaceRootAbs(root);
+  const rootAbs = workspaceFsBase(root);
   const out: PackageTarget[] = [];
 
   function walk(dirRel: string, absDir: string, visited: Set<string>): void {
@@ -517,7 +522,7 @@ function discoverPackages(root: string): PackageTarget[] {
         continue;
       }
       const childRel = dirRel ? `${dirRel}/${name}` : name;
-      walk(childRel, joinUnderRoot(absDir, name), visited);
+      walk(childRel, joinUnderRoot(root, childRel), visited);
     }
   }
 

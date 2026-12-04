@@ -34,6 +34,32 @@ export function workspaceFsBase(root: string): string {
   return joinUnderRoot(root, ".");
 }
 
+/** Workspace-relative POSIX path for either a TS virtual path or an on-disk path. */
+export function workspaceDisplayRelFromPath(
+  root: string,
+  pathArg: string,
+): string | null {
+  const segs = workspaceRelSegmentsFromPath(root, pathArg);
+  if (segs === null) {
+    return null;
+  }
+  return segs.length === 0 ? "" : segs.join("/");
+}
+
+export function rewriteVirtualWorkspacePaths(
+  root: string,
+  text: string,
+): string {
+  const virtual = typescriptRootAbs(root);
+  if (virtual === SIRIUS_TYPESCRIPT_WS_ROOT) {
+    return text
+      .replaceAll(`${SIRIUS_TYPESCRIPT_WS_ROOT}/`, "")
+      .replaceAll(SIRIUS_TYPESCRIPT_WS_ROOT, ".");
+  }
+  const prefix = `${virtual}/`;
+  return text.includes(prefix) ? text.replaceAll(prefix, "") : text;
+}
+
 function workspaceRelFromFsAbs(root: string, fsAbs: string): string | null {
   const rel = path.relative(workspaceFsBase(root), fsAbs).replace(/\\/g, "/");
   if (relEscapesWorkspace(rel)) {
@@ -255,9 +281,23 @@ function workspaceRelSegmentsFromPath(
   return fsRel ? fsRel.split("/").filter(Boolean) : null;
 }
 
+function pushSkippedSymlinkWorkspace(
+  state: ConfinedHostState | undefined,
+  relPosix: string,
+): void {
+  if (!state) {
+    return;
+  }
+  const msg = `skipped symlinked workspace path: ${relPosix}`;
+  if (!state.warnings.includes(msg)) {
+    state.warnings.push(msg);
+  }
+}
+
 function readStrictWorkspaceFile(
   root: string,
   pathArg: string,
+  state?: ConfinedHostState,
 ): string | undefined {
   const segs = workspaceRelSegmentsFromPath(root, pathArg);
   if (segs === null) {
@@ -274,6 +314,10 @@ function readStrictWorkspaceFile(
       return undefined;
     }
     if (st.isSymbolicLink()) {
+      pushSkippedSymlinkWorkspace(
+        state,
+        segs.slice(0, i + 1).join("/"),
+      );
       return undefined;
     }
     if (i < segs.length - 1 && !st.isDirectory()) {
@@ -281,10 +325,6 @@ function readStrictWorkspaceFile(
     }
   }
   return readRegularNoFollow(cur);
-}
-
-function resolveRelativeLink(fromDir: string, linkTarget: string): string {
-  return path.resolve(fromDir, linkTarget);
 }
 
 function resolveNodeModulesSymlinkTarget(
@@ -367,24 +407,21 @@ function resolveWorkspaceAbsPath(
   absPath: string,
   state: ConfinedHostState,
 ): WorkspacePathResolution {
-  const rootAbs = workspaceRootAbs(root);
-  const rel = relUnderWorkspaceRoot(rootAbs, absPath);
-  const displayRel = rel ?? absPath;
-  const segs = segmentsUnderRoot(rootAbs, absPath);
+  const segs = workspaceRelSegmentsFromPath(root, absPath);
   if (segs === null) {
-    if (rel !== null && hasNodeModulesSegment(rel)) {
-      pushNmEscapeWarning(state, displayRel);
-      return { kind: "escaped", displayRel };
-    }
     return { kind: "missing" };
   }
+  const rel = segs.length === 0 ? "" : segs.join("/");
+  const displayRel = rel || ".";
 
-  const inNodeModules = hasNodeModulesSegment(rel ?? "");
+  const inNodeModules = hasNodeModulesSegment(rel);
   let queue = [...segs];
   let cur = workspaceFsBase(root);
+  let prefixLen = 0;
   let hops = 0;
   while (queue.length > 0) {
     const seg = queue.shift()!;
+    prefixLen += 1;
     const next = path.join(cur, seg);
     let st: fs.Stats;
     try {
@@ -394,6 +431,7 @@ function resolveWorkspaceAbsPath(
     }
     if (st.isSymbolicLink()) {
       if (!inNodeModules) {
+        pushSkippedSymlinkWorkspace(state, segs.slice(0, prefixLen).join("/"));
         return { kind: "missing" };
       }
       hops += 1;
@@ -495,8 +533,7 @@ function readNodeModulesWorkspaceFile(
   absPath: string,
   state: ConfinedHostState,
 ): string | undefined {
-  const rootAbs = workspaceRootAbs(root);
-  const rel = relUnderWorkspaceRoot(rootAbs, absPath);
+  const rel = workspaceDisplayRelFromPath(root, absPath);
   if (rel === null || !hasNodeModulesSegment(rel)) {
     return undefined;
   }
@@ -528,61 +565,16 @@ export function readFileConfined(
     return ts.sys.readFile(absPath);
   }
 
-  const rootAbs = workspaceRootAbs(root);
-  const rel = relUnderWorkspaceRoot(rootAbs, absPath);
-  if (rel === null) {
+  const segs = workspaceRelSegmentsFromPath(root, absPath);
+  if (segs === null) {
     return undefined;
   }
-
+  const rel = segs.join("/");
   if (!hasNodeModulesSegment(rel)) {
-    return readStrictWorkspaceFile(root, absPath);
+    return readStrictWorkspaceFile(root, absPath, state);
   }
 
   return readNodeModulesWorkspaceFile(root, absPath, state);
-}
-
-function matchesExcludePattern(relFromWalkRoot: string, pattern: string): boolean {
-  const p = pattern.replace(/\\/g, "/").trim();
-  if (!p) {
-    return false;
-  }
-  const rel = relFromWalkRoot.replace(/\\/g, "/");
-  if (!p.includes("*")) {
-    return rel === p || rel.startsWith(`${p}/`);
-  }
-  const escaped = p
-    .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*\*/g, "§§")
-    .replace(/\*/g, "[^/]*")
-    .replace(/§§/g, ".*");
-  return new RegExp(`^${escaped}$`).test(rel);
-}
-
-function isExcludedRelative(
-  relFromDir: string,
-  excludes: readonly string[] | undefined,
-): boolean {
-  if (!excludes?.length) {
-    return false;
-  }
-  return excludes.some((pat) => matchesExcludePattern(relFromDir, pat));
-}
-
-function mergeExtensions(
-  dir: string,
-  names: string[],
-  extensions?: readonly string[],
-): string[] {
-  if (!extensions || extensions.length === 0) {
-    return names.map((n) => path.join(dir, n));
-  }
-  const out: string[] = [];
-  for (const name of names) {
-    if (extensions.some((ext) => name.endsWith(ext))) {
-      out.push(path.join(dir, name));
-    }
-  }
-  return out;
 }
 
 type TypeScriptMatchFilesFn = (
@@ -647,6 +639,10 @@ function confinedGetAccessibleFileSystemEntries(
         continue;
       }
       if (childSt.isSymbolicLink()) {
+        const childRel = workspaceDisplayRelFromPath(root, childFs);
+        if (childRel !== null) {
+          pushSkippedSymlinkWorkspace(state, childRel);
+        }
         continue;
       }
       if (childSt.isFile()) {

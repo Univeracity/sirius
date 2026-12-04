@@ -11,9 +11,9 @@ import {
   makeConfinedCompilerHost,
   makeConfinedParseHost,
   readFileConfined,
-  workspaceRootAbs,
-  withWorkspacePackagePaths,
   typescriptPathFromRel,
+  workspaceDisplayRelFromPath,
+  withWorkspacePackagePaths,
   workspaceFsBase,
   type ConfinedHostState,
 } from "./host.js";
@@ -108,12 +108,7 @@ function isImportReference(token: ts.Node): boolean {
 }
 
 function relPathFromAbs(root: string, absPath: string): string | null {
-  const rootAbs = workspaceRootAbs(root);
-  const rel = path.relative(rootAbs, absPath).replace(/\\/g, "/");
-  if (rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) {
-    return null;
-  }
-  return rel;
+  return workspaceDisplayRelFromPath(root, absPath);
 }
 
 function unresolved(message: string): ImpactFailure {
@@ -250,8 +245,12 @@ function packageNameForTsconfig(
 ): string | undefined {
   const dir = posixDir(tsconfigRel);
   const pkgRel = dir ? `${dir}/package.json` : "package.json";
-  const abs = joinUnderRoot(root, pkgRel);
-  const text = readFileConfined(root, abs, { noEmit: true }, { warnings: [] });
+  const text = readFileConfined(
+    root,
+    typescriptPathFromRel(root, pkgRel),
+    { noEmit: true },
+    { warnings: [] },
+  );
   if (!text) {
     return undefined;
   }
@@ -576,6 +575,12 @@ function isReExportSpecifierIdentifier(
   }
   if (parent.propertyName !== node && parent.name !== node) {
     return false;
+  }
+  if (parent.propertyName && node === parent.name) {
+    return true;
+  }
+  if (parent.propertyName === node) {
+    return true;
   }
   const bound = parent.propertyName ?? parent.name;
   const sym = checker.getSymbolAtLocation(bound);

@@ -6,8 +6,9 @@ import {
   makeConfinedCompilerHost,
   makeConfinedParseHost,
   readFileConfined,
+  rewriteVirtualWorkspacePaths,
   typescriptPathFromRel,
-  workspaceRootAbs,
+  workspaceDisplayRelFromPath,
   type ConfinedHostState,
 } from "./host.js";
 import { resolveTsconfigTargets, type ResolveTsconfigResult } from "./tsconfig.js";
@@ -57,12 +58,7 @@ function severityFromCategory(
 }
 
 function relPathFromAbs(root: string, absPath: string): string | null {
-  const rootAbs = workspaceRootAbs(root);
-  const rel = path.relative(rootAbs, absPath).replace(/\\/g, "/");
-  if (rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) {
-    return null;
-  }
-  return rel;
+  return workspaceDisplayRelFromPath(root, absPath);
 }
 
 export function fingerprintForDiagnostic(
@@ -96,10 +92,13 @@ export function diagnosticFromTs(
   const codeNum =
     typeof diagnostic.code === "number" ? diagnostic.code : undefined;
   const code = codeNum !== undefined ? `TS${codeNum}` : "TS0";
-  const message = ts.flattenDiagnosticMessageText(
-    diagnostic.messageText,
-    "\n",
+  const message = rewriteVirtualWorkspacePaths(
+    root,
+    ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n"),
   );
+  if (file !== null) {
+    file = rewriteVirtualWorkspacePaths(root, file);
+  }
   const fingerprint = fingerprintForDiagnostic(
     file,
     line,
@@ -169,14 +168,17 @@ function dedupeSorted(entries: DiagnosticEntry[]): DiagnosticEntry[] {
   return [...byFp.values()].sort(sortDiagnostics);
 }
 
-function formatRawLog(entries: DiagnosticEntry[]): string {
+function formatRawLog(root: string, entries: DiagnosticEntry[]): string {
   return entries
     .map((d) => {
       const loc =
         d.file && d.line
           ? `${d.file}:${d.line}${d.column ? `:${d.column}` : ""}`
           : "(global)";
-      return `${loc} [${d.code}] ${d.message}`;
+      return rewriteVirtualWorkspacePaths(
+        root,
+        `${loc} [${d.code}] ${d.message}`,
+      );
     })
     .join("\n");
 }
@@ -284,7 +286,7 @@ export function runCheck(options: RunCheckOptions): CheckResponse {
     return {
       ok: true,
       diagnostics,
-      raw_log: formatRawLog(diagnostics),
+      raw_log: formatRawLog(options.root, diagnostics),
       exit_code: 1,
       invocation_errors,
       selected_targets: resolved.selected_targets,
@@ -297,7 +299,7 @@ export function runCheck(options: RunCheckOptions): CheckResponse {
   return {
     ok: true,
     diagnostics,
-    raw_log: formatRawLog(diagnostics),
+    raw_log: formatRawLog(options.root, diagnostics),
     exit_code: hasErrors ? 1 : 0,
     invocation_errors: [],
     selected_targets: resolved.selected_targets,
