@@ -142,7 +142,7 @@ jobs:
         run: |
           cmp -s LICENSE adapters/typescript/LICENSE
           cmp -s NOTICE adapters/typescript/NOTICE
-          npm --prefix adapters/typescript pack --dry-run
+          (cd adapters/typescript && npm pack --dry-run)
 
       - name: Build sirius CLI for adapter-test
         run: cargo build -p sirius-cli --locked
