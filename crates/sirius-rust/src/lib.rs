@@ -175,9 +175,57 @@ impl LanguageAdapter for RustAdapter {
                 "rust-analyzer",
                 &["--version"],
                 false,
-                "Run `rustup component add rust-analyzer` for lsp_resolved impact and holes queries.",
+                "Run `rustup component add rust-analyzer rust-src` for lsp_resolved impact queries.",
             ),
+            rust_src_check(),
         ]
+    }
+}
+
+fn has_rust_core_src(root: &std::path::Path) -> bool {
+    root.join("core/src/lib.rs").is_file() || root.join("library/core/src/lib.rs").is_file()
+}
+
+fn rust_src_check() -> DoctorCheck {
+    if let Some(env_src) = std::env::var_os("RUST_SRC_PATH").filter(|v| !v.is_empty()) {
+        let path = std::path::PathBuf::from(env_src);
+        if has_rust_core_src(&path) {
+            return DoctorCheck {
+                id: "rust_src".to_string(),
+                status: CheckStatus::Pass,
+                summary: "rust-src sysroot sources are available (via RUST_SRC_PATH).".to_string(),
+                provenance: Provenance::CompilerVerified,
+                path: Some(path.display().to_string()),
+                version: None,
+                hint: None,
+            };
+        }
+    }
+    if let Some(sysroot) = probe_version_line("rustc", &["--print", "sysroot"]) {
+        let src_dir = std::path::PathBuf::from(sysroot.trim()).join("lib/rustlib/src/rust");
+        if has_rust_core_src(&src_dir) {
+            return DoctorCheck {
+                id: "rust_src".to_string(),
+                status: CheckStatus::Pass,
+                summary: "rust-src sysroot sources are available.".to_string(),
+                provenance: Provenance::CompilerVerified,
+                path: Some(src_dir.display().to_string()),
+                version: None,
+                hint: None,
+            };
+        }
+    }
+    DoctorCheck {
+        id: "rust_src".to_string(),
+        status: CheckStatus::Warn,
+        summary: "rust-src sysroot sources were not found; rust-analyzer may return incomplete Rust impact results.".to_string(),
+        provenance: Provenance::Advisory,
+        path: None,
+        version: None,
+        hint: Some(
+            "Run `rustup component add rust-src` so rust-analyzer can resolve core/std types and callers."
+                .to_string(),
+        ),
     }
 }
 
@@ -250,8 +298,24 @@ mod tests {
                 "rust_rustc",
                 "rust_clippy",
                 "rust_rustfmt",
-                "rust_analyzer"
+                "rust_analyzer",
+                "rust_src"
             ]
         );
+    }
+
+    #[test]
+    fn has_rust_core_src_recognizes_standard_and_library_layouts() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sirius-rust-src-check-{nanos}"));
+        std::fs::create_dir_all(dir.join("library/core/src")).unwrap();
+        assert!(!has_rust_core_src(&dir));
+        std::fs::write(dir.join("library/core/src/lib.rs"), "").unwrap();
+        assert!(has_rust_core_src(&dir));
+        assert!(has_rust_core_src(&dir.join("library")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

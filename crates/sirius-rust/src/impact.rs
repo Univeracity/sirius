@@ -242,8 +242,8 @@ fn query_rust_analyzer_references(
     )?;
 
     // Wait for initialize response.
-    let mut workspace_error = None;
-    wait_for_response(&mut stdin, &rx, 1, budget.initialize, &mut workspace_error)?;
+    let mut lsp_state = OneShotLspState::default();
+    wait_for_response(&mut stdin, &rx, 1, budget.initialize, &mut lsp_state)?;
 
     send_lsp(
         &mut stdin,
@@ -268,72 +268,28 @@ fn query_rust_analyzer_references(
     // Wait until rust-analyzer reports `experimental/serverStatus` with `quiescent: true`
     // and no active `$/progress` tokens (after loading cargo metadata and indexing crates).
     let cold_deadline = Instant::now() + budget.cold_quiescent;
-    let mut saw_busy = false;
-    let mut quiescent = false;
-    let mut active_progress: BTreeSet<String> = BTreeSet::new();
 
     while Instant::now() < cold_deadline && !command_cancelled() {
         match rx.recv_timeout(Duration::from_millis(120)) {
             Ok(msg) => {
                 handle_server_request(&mut stdin, &msg);
-                refresh_workspace_error(&msg, &mut workspace_error);
-                match msg.get("method").and_then(Value::as_str) {
-                    Some("experimental/serverStatus") => {
-                        if let Some(q) = msg
-                            .get("params")
-                            .and_then(|p| p.get("quiescent"))
-                            .and_then(Value::as_bool)
-                        {
-                            if !q {
-                                saw_busy = true;
-                                quiescent = false;
-                            } else {
-                                quiescent = true;
-                                if active_progress.is_empty()
-                                    && (saw_busy || start.elapsed() > Duration::from_millis(500))
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    Some("$/progress") => {
-                        if let Some(params) = msg.get("params") {
-                            let token = match params.get("token") {
-                                Some(Value::String(s)) => s.clone(),
-                                Some(Value::Number(n)) => n.to_string(),
-                                _ => String::new(),
-                            };
-                            if !token.is_empty() {
-                                match params
-                                    .get("value")
-                                    .and_then(|v| v.get("kind"))
-                                    .and_then(Value::as_str)
-                                {
-                                    Some("begin") | Some("report") => {
-                                        saw_busy = true;
-                                        active_progress.insert(token);
-                                    }
-                                    Some("end") => {
-                                        active_progress.remove(&token);
-                                        if quiescent && active_progress.is_empty() {
-                                            break;
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
+                lsp_state.observe(&msg);
+                if lsp_state.workspace_error.is_some() {
+                    break;
+                }
+                if lsp_state.quiescent
+                    && lsp_state.active_progress.is_empty()
+                    && (lsp_state.saw_busy || start.elapsed() > Duration::from_millis(500))
+                {
+                    break;
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if quiescent && active_progress.is_empty() {
+                if lsp_state.quiescent && lsp_state.active_progress.is_empty() {
                     break;
                 }
-                if !saw_busy
-                    && active_progress.is_empty()
+                if !lsp_state.saw_busy
+                    && lsp_state.active_progress.is_empty()
                     && start.elapsed() > Duration::from_secs(3)
                 {
                     break;
@@ -349,7 +305,10 @@ fn query_rust_analyzer_references(
     let mut locations: Option<Vec<Value>> = None;
     let mut last_lsp_err: Option<String> = None;
 
-    while workspace_error.is_none() && Instant::now() < query_deadline && !command_cancelled() {
+    while lsp_state.workspace_error.is_none()
+        && Instant::now() < query_deadline
+        && !command_cancelled()
+    {
         send_lsp(
             &mut stdin,
             &json!({
@@ -369,20 +328,20 @@ fn query_rust_analyzer_references(
 
         let remaining = query_deadline.saturating_duration_since(Instant::now());
         let wait_step = remaining.min(budget.stall_timeout.min(Duration::from_secs(10)));
-        if let Ok(resp) =
-            wait_for_response(&mut stdin, &rx, req_id, wait_step, &mut workspace_error)
-        {
+        if let Ok(resp) = wait_for_response(&mut stdin, &rx, req_id, wait_step, &mut lsp_state) {
+            if lsp_state.workspace_error.is_some() {
+                break;
+            }
             match parse_lsp_references_response(&resp) {
                 Ok(arr) => {
-                    if !arr.is_empty() || quiescent {
+                    if lsp_state.is_ready_for_results() {
                         locations = Some(arr);
                         break;
                     }
-                    locations = Some(arr);
                 }
                 Err(err) => {
                     last_lsp_err = Some(err);
-                    if quiescent {
+                    if lsp_state.is_ready_for_results() {
                         break;
                     }
                 }
@@ -410,11 +369,18 @@ fn query_rust_analyzer_references(
     if command_cancelled() {
         return Err("rust-analyzer request cancelled".to_string());
     }
-    if let Some(err) = workspace_error {
+    if let Some(err) = lsp_state.workspace_error {
         return Err(err);
     }
     let raw_locs = locations.ok_or_else(|| {
-        last_lsp_err.unwrap_or_else(|| "timed out waiting for rust-analyzer references".to_string())
+        last_lsp_err.unwrap_or_else(|| {
+            if lsp_state.saw_server_status && !lsp_state.quiescent {
+                "timed out waiting for rust-analyzer workspace indexing to become quiescent"
+                    .to_string()
+            } else {
+                "timed out waiting for rust-analyzer references".to_string()
+            }
+        })
     })?;
     workspace.verify_unchanged()?;
     let cold_ms = start.elapsed().as_millis() as u64;
@@ -448,6 +414,70 @@ pub(crate) fn handle_server_request(stdin: &mut ChildStdin, msg: &Value) {
     }
 }
 
+#[derive(Default)]
+struct OneShotLspState {
+    saw_server_status: bool,
+    saw_busy: bool,
+    quiescent: bool,
+    active_progress: BTreeSet<String>,
+    workspace_error: Option<String>,
+}
+
+impl OneShotLspState {
+    fn observe(&mut self, msg: &Value) {
+        refresh_workspace_error(msg, &mut self.workspace_error);
+        match msg.get("method").and_then(Value::as_str) {
+            Some("experimental/serverStatus") => {
+                self.saw_server_status = true;
+                if let Some(q) = msg
+                    .get("params")
+                    .and_then(|p| p.get("quiescent"))
+                    .and_then(Value::as_bool)
+                {
+                    if !q {
+                        self.saw_busy = true;
+                        self.quiescent = false;
+                    } else {
+                        self.quiescent = true;
+                    }
+                }
+            }
+            Some("$/progress") => {
+                if let Some(params) = msg.get("params") {
+                    let token = match params.get("token") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(Value::Number(n)) => n.to_string(),
+                        _ => String::new(),
+                    };
+                    if !token.is_empty() {
+                        match params
+                            .get("value")
+                            .and_then(|v| v.get("kind"))
+                            .and_then(Value::as_str)
+                        {
+                            Some("begin") | Some("report") => {
+                                self.saw_busy = true;
+                                self.active_progress.insert(token);
+                            }
+                            Some("end") => {
+                                self.active_progress.remove(&token);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn is_ready_for_results(&self) -> bool {
+        self.workspace_error.is_none()
+            && self.active_progress.is_empty()
+            && (!self.saw_server_status || self.quiescent)
+    }
+}
+
 pub(crate) fn refresh_workspace_error(msg: &Value, error: &mut Option<String>) {
     if msg.get("method").and_then(Value::as_str) != Some("experimental/serverStatus") {
         return;
@@ -458,14 +488,29 @@ pub(crate) fn refresh_workspace_error(msg: &Value, error: &mut Option<String>) {
     let Some(health) = params.get("health").and_then(Value::as_str) else {
         return;
     };
-    *error = (health == "error").then(|| {
-        let message = params
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("workspace load failed");
-        let message: String = message.chars().take(512).collect();
-        format!("rust-analyzer workspace error: {message}")
-    });
+    *error = match health {
+        "error" => {
+            let message = params
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("workspace load failed");
+            let message: String = message.chars().take(512).collect();
+            Some(format!(
+                "{WORKSPACE_UNRESOLVED}rust-analyzer workspace error: {message}"
+            ))
+        }
+        "warning" => {
+            let message = params
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("workspace loaded with degraded health");
+            let message: String = message.chars().take(512).collect();
+            Some(format!(
+                "{WORKSPACE_UNRESOLVED}rust-analyzer workspace warning: {message}"
+            ))
+        }
+        _ => None,
+    };
 }
 
 fn wait_for_response(
@@ -473,7 +518,7 @@ fn wait_for_response(
     rx: &mpsc::Receiver<Value>,
     expected_id: u64,
     timeout: Duration,
-    workspace_error: &mut Option<String>,
+    lsp_state: &mut OneShotLspState,
 ) -> Result<Value, String> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -483,7 +528,7 @@ fn wait_for_response(
         let rem = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(rem.min(Duration::from_millis(100))) {
             Ok(msg) => {
-                refresh_workspace_error(&msg, workspace_error);
+                lsp_state.observe(&msg);
                 if msg.get("id").and_then(Value::as_u64) == Some(expected_id)
                     && (msg.get("result").is_some() || msg.get("error").is_some())
                 {
@@ -726,5 +771,71 @@ mod tests {
         assert!(err.contains("rust-analyzer references error"));
         // Missing result field must also fail closed.
         assert!(parse_lsp_references_response(&json!({"id": 1})).is_err());
+    }
+
+    #[test]
+    fn refresh_workspace_error_flags_warning_and_clears_on_ok() {
+        let mut err = None;
+        refresh_workspace_error(
+            &json!({
+                "method": "experimental/serverStatus",
+                "params": {
+                    "health": "warning",
+                    "quiescent": true,
+                    "message": "sysroot is missing a `core` library, try running `rustup component add rust-src`"
+                }
+            }),
+            &mut err,
+        );
+        let msg = err
+            .as_deref()
+            .expect("warning should record workspace error");
+        assert!(msg.starts_with(WORKSPACE_UNRESOLVED));
+        assert!(msg.contains("rust-analyzer workspace warning:"));
+        assert!(msg.contains("rust-src"));
+
+        refresh_workspace_error(
+            &json!({
+                "method": "experimental/serverStatus",
+                "params": { "health": "ok", "quiescent": true }
+            }),
+            &mut err,
+        );
+        assert!(err.is_none());
+    }
+
+    #[test]
+    fn one_shot_lsp_state_requires_quiescence_and_no_active_progress() {
+        let mut state = OneShotLspState::default();
+        // Server starts indexing: must not accept partial non-empty responses early.
+        state.observe(&json!({
+            "method": "experimental/serverStatus",
+            "params": { "health": "ok", "quiescent": false }
+        }));
+        assert!(!state.is_ready_for_results());
+
+        state.observe(&json!({
+            "method": "$/progress",
+            "params": { "token": "indexing", "value": { "kind": "begin" } }
+        }));
+        state.observe(&json!({
+            "method": "experimental/serverStatus",
+            "params": { "health": "ok", "quiescent": true }
+        }));
+        // Still has active progress token -> not ready yet.
+        assert!(!state.is_ready_for_results());
+
+        state.observe(&json!({
+            "method": "$/progress",
+            "params": { "token": "indexing", "value": { "kind": "end" } }
+        }));
+        assert!(state.is_ready_for_results());
+
+        // Degraded health immediately marks state not ready.
+        state.observe(&json!({
+            "method": "experimental/serverStatus",
+            "params": { "health": "warning", "quiescent": true, "message": "sysroot error" }
+        }));
+        assert!(!state.is_ready_for_results());
     }
 }

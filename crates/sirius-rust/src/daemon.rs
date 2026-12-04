@@ -1351,6 +1351,7 @@ impl RaClient {
         }
         let target_path = self.root.join(file);
         let doc_uri = self.sync_edits_and_open_target(&target_path)?;
+        self.check_workspace_health()?;
         let resp = self.send_request(
             "textDocument/references",
             json!({
@@ -2060,7 +2061,22 @@ mod tests {
         activity.record_message(&json!({ "id": 2, "result": [] }), now);
         assert_eq!(
             activity.workspace_error.as_deref(),
-            Some("rust-analyzer workspace error: Failed to load workspaces.")
+            Some("workspace_unresolved: rust-analyzer workspace error: Failed to load workspaces.")
+        );
+        activity.record_message(
+            &json!({
+                "method": "experimental/serverStatus",
+                "params": {
+                    "health": "warning",
+                    "quiescent": true,
+                    "message": "sysroot missing core"
+                }
+            }),
+            now,
+        );
+        assert_eq!(
+            activity.workspace_error.as_deref(),
+            Some("workspace_unresolved: rust-analyzer workspace warning: sysroot missing core")
         );
         activity.record_message(
             &json!({
