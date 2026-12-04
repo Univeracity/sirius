@@ -61,7 +61,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sirius_explain",
-            "description": "Focused view of a symbol: full signature, members, doc first-line, file:line, file_sha256, and optional compiler/LSP caller impact in one call (note: with_impact=true runs rust-analyzer or go list -export on the workspace).",
+            "description": "Focused view of a symbol: full signature, members, doc first-line, file:line, file_sha256, and optional compiler/LSP caller impact in one call (note: with_impact=true runs rust-analyzer, go list -export, or external language adapters on the workspace).",
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true },
             "inputSchema": {
                 "type": "object",
@@ -73,7 +73,7 @@ fn tool_definitions() -> Value {
                     "budget": { "type": "integer" },
                     "lang": { "type": "string", "description": "Language filter (e.g. rust, go, or external adapter id)" },
                     "include_tests": { "type": "boolean" },
-                    "with_impact": { "type": "boolean", "description": "Attach LSP/go/types callers and affected tests for the top match" },
+                    "with_impact": { "type": "boolean", "description": "Attach compiler/LSP callers and affected tests for the top match" },
                     "strict_provenance": { "type": "boolean" },
                     "fresh": { "type": "boolean" }
                 }
@@ -90,9 +90,9 @@ fn tool_definitions() -> Value {
                     "root": { "type": "string" },
                     "scope": { "type": "string", "description": "Optional workspace-relative lane/path prefix filter" },
                     "scopes": { "type": "array", "items": { "type": "string" } },
-                    "package_only": { "type": "boolean", "description": "Resolve scope paths to Cargo/Go packages instead of running full workspace check" },
-                    "package": { "type": "string", "description": "Explicit Cargo package name to check (-p)" },
-                    "packages": { "type": "array", "items": { "type": "string" }, "description": "Explicit Cargo package names to check (-p)" },
+                    "package_only": { "type": "boolean", "description": "Resolve scope paths to Cargo/Go/adapter packages instead of running full workspace check" },
+                    "package": { "type": "string", "description": "Explicit package name to check (-p)" },
+                    "packages": { "type": "array", "items": { "type": "string" }, "description": "Explicit package names to check (-p)" },
                     "since": { "type": "string", "description": "Prior snapshot_id for causal delta" },
                     "budget": { "type": "integer" },
                     "lang": { "type": "string", "description": "Language filter (e.g. rust, go, or external adapter id)" },
@@ -103,7 +103,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sirius_impact",
-            "description": "Cross-file/cross-package callers, references, file_sha256, and affected tests for a symbol (runs rust-analyzer or go list -export on the workspace).",
+            "description": "Cross-file/cross-package callers, references, file_sha256, and affected tests for a symbol (runs rust-analyzer, go list -export, or external language adapters on the workspace).",
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true },
             "inputSchema": {
                 "type": "object",

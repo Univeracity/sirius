@@ -17,15 +17,22 @@ npm test
 
 Install the executable on `PATH` as **`sirius-adapter-typescript`** (the `package.json` `bin` name).
 
-**Option A — npm global/link (recommended)**
+**Option A — npm (recommended)**
+
+```bash
+npm install -g sirius-typescript
+```
+
+**Option B — local checkout (`npm install -g .` / `npm link`)**
 
 ```bash
 cd adapters/typescript
+npm ci --ignore-scripts
 npm run build
 npm install -g .    # or: npm link
 ```
 
-**Option B — manual symlink**
+**Option C — manual symlink**
 
 ```bash
 cd adapters/typescript

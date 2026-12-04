@@ -2,6 +2,24 @@
 
 All notable changes to Sirius are documented in this file.
 
+## [0.3.0] - 2026-12-04
+
+### Added
+- **npm package `sirius-typescript`:** The first-party TypeScript adapter is published from `adapters/typescript` (installs the `sirius-adapter-typescript` executable). The release workflow verifies the tag against `package.json`, checks that `LICENSE`/`NOTICE` match the repository root, runs the adapter tests, and publishes with npm provenance via OIDC Trusted Publishing.
+- **Diff language coverage (`trust --diff`, `review`, `#7`):** Reports now include `languages` and `diff_coverage` (`analyzed_source_files`, `unsupported_source_files`, `unsupported_by_extension`), and the text/Markdown renderers show them. A diff whose changed source files all fall outside active language adapters is reported as `incomplete` (a `review` status of `"incomplete"`, `ok: false`) instead of a clean pass.
+- **`capabilities` lists first-party adapters:** a new `first_party_adapters` field names the TypeScript adapter, its command, its npm package, and the operations it advertises.
+- **Toolchain drift canary (`.github/workflows/toolchain-canary.yml`, `#6`):** Weekly Rust beta + latest stable Go run of the parser and test suites.
+
+### Fixed
+- **Rust `impact` provenance integrity (`#8`):** `rust-analyzer` `experimental/serverStatus` warnings and errors (such as missing `rust-src` / sysroot `core` errors) now fail closed as `workspace_unresolved` under `--strict-provenance` (falling back to `ast_only` with warnings otherwise), `sirius doctor` and `scripts/install-local.sh` check for `rust-src`, and one-shot `impact` waits for quiescence with no active `$/progress` tokens before accepting results.
+- **TypeScript adapter confinement & re-export `impact` (`#10`, `#11`):** `workspaceRelSegmentsFromPath` now normalizes relative inputs and rejects internal `..` segments, and renamed exports keep `propertyName` as a single reference while skipping the alias identifier across both module and local named exports.
+
+### Changed
+- **Language-aware `workspace_unresolved` hints (`#9`):** `semantic_error` now selects hints by target language (Rust Cargo/`rust-src`, none for built-in Go, and a generic hint naming the adapter language for external adapters) instead of stamping a Cargo hint on every adapter, and `docs/ADAPTER-SPEC.md` documents the `workspace_unresolved: ` prefix contract.
+- **Unadvertised external adapter operations fail closed:** `check`, `test`, and `profile` with `--lang <adapter>` now return `unsupported_operation` when the adapter does not advertise that capability (previously TypeScript `profile check` returned `passed` and `test` returned `no_targets`). Without `--lang`, such adapters are skipped and omitted from `languages`.
+- **Go `check` uses `go vet -json` (`#6`):** analyzer findings carry `vet:<analyzer>` codes. Analyzer errors and unexpected JSON shapes fail closed via `invocation_errors` instead of returning a false clean pass.
+- **Toolchain output schema drift is surfaced (`#6`):** unparseable/drifted `cargo check` and `go vet -json` output fails closed via `invocation_errors`, and unexpected `go test -json` lines are reported in `warnings` instead of being dropped.
+
 ## [0.2.3] - 2026-12-03
 
 *(Interim release combining the Phase 1 and Phase 2 first-party TypeScript adapter milestones ahead of `v0.3.0` and npm package publishing.)*

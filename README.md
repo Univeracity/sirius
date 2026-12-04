@@ -14,7 +14,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="Apache-2.0 license" src="https://img.shields.io/badge/license-Apache--2.0-0369A1?labelColor=0B1020"></a>
   <a href="https://github.com/Univeracity/sirius/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/Univeracity/sirius/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://crates.io/crates/sirius-cli"><img alt="Version 0.2.3" src="https://img.shields.io/badge/version-0.2.3-0369A1?labelColor=0B1020"></a>
+  <a href="https://crates.io/crates/sirius-cli"><img alt="Version 0.3.0" src="https://img.shields.io/badge/version-0.3.0-0369A1?labelColor=0B1020"></a>
   <a href="#connect-a-coding-agent"><img alt="MCP 2026-07-28" src="https://img.shields.io/badge/MCP-2026--07--28-0369A1?labelColor=0B1020"></a>
   <a href="CHANGELOG.md"><img alt="Status: Alpha" src="https://img.shields.io/badge/status-alpha-5CE1FF?labelColor=0B1020"></a>
 </p>
@@ -46,16 +46,16 @@ sirius demo
 
 `sirius-cli` installs `sirius`; `sirius-mcp` installs the optional MCP server (Node-free). `sirius demo` creates a temporary Rust and Go workspace and runs a compact API map, a compiler-verified caller lookup, and a review report (pass `--keep` to inspect the workspace).
 
-For **TypeScript** workspaces (Node 20+), build and install the first-party [`adapters/typescript`](adapters/typescript/README.md) adapter on your `PATH` as `sirius-adapter-typescript` (npm package publishing is planned ahead of `v0.3.0`):
+For **TypeScript** workspaces (Node 20+), install the first-party [`sirius-typescript`](https://www.npmjs.com/package/sirius-typescript) package (places `sirius-adapter-typescript` on your `PATH`; see [adapters/typescript/README.md](adapters/typescript/README.md) for source builds):
 
 ```bash
-cd adapters/typescript && npm ci --ignore-scripts && npm run build && npm install -g .
+npm install -g sirius-typescript
 ```
 
 <details>
 <summary>Install from a checkout and toolchain notes</summary>
 
-From a Sirius checkout (installs `sirius`, `sirius-mcp`, and `sirius-go-helper` into `~/.local/bin` and adds `rust-analyzer` via `rustup` when needed):
+From a Sirius checkout (installs `sirius`, `sirius-mcp`, and `sirius-go-helper` into `~/.local/bin` and adds `rust-analyzer` and `rust-src` via `rustup` when needed):
 
 ```bash
 bash scripts/install-local.sh
@@ -106,6 +106,24 @@ crates/searcher/src/searcher/mod.rs:
   L127: pub struct Encoding  // An encoding to use when searching.
 
 Omitted 112 symbol(s) due to budget. Narrow with a path scope or `sirius explain <symbol>`.
+```
+
+Compiler-verified TypeScript caller lookup on `adapters/typescript` (via `sirius-typescript`):
+
+```text
+$ sirius -r . impact readFileConfined --lang typescript --compact --strict-provenance --text
+sirius impact src.host.readFileConfined (src/host.ts:563) [CompilerVerified latency=1412ms] refs=11/11 files=4 tests=0
+  src/check.ts readResult [196:5]
+  src/host.ts confinedFileExists [559:5]
+  src/host.ts host [787:7]
+  src/host.ts makeConfinedParseHost [711:7]
+  src/host.ts nm [854:14]
+  src/host.ts strictConfigExists [866:5]
+  src/host.ts text [754:18]
+  src/impact.ts readResult [126:5]
+  src/impact.ts text [248:16]
+  src/impact.ts text [342:18]
+  src/tsconfig.ts text [210:16]
 ```
 
 ## Use Sirius in a repository
@@ -185,7 +203,7 @@ Use [the GitHub Action](.github/actions/sirius-review/action.yml) to put finding
 <details>
 <summary>GitHub Actions example and trust boundaries</summary>
 
-In a `pull_request` workflow, check out enough history to resolve the PR base. Pin the action and CLI install to a release tag (such as `v0.2.3`) or commit SHA from `Univeracity/sirius`:
+In a `pull_request` workflow, check out enough history to resolve the PR base. Pin the action and CLI install to a release tag (such as `v0.3.0`) or commit SHA from `Univeracity/sirius`:
 
 ```yaml
 - uses: actions/checkout@v7
@@ -193,10 +211,10 @@ In a `pull_request` workflow, check out enough history to resolve the PR base. P
     fetch-depth: 0
 
 - name: Install Sirius
-  run: cargo install --locked --git https://github.com/Univeracity/sirius --tag v0.2.3 sirius-cli
+  run: cargo install --locked --git https://github.com/Univeracity/sirius --tag v0.3.0 sirius-cli
 
 - name: Review pull request
-  uses: Univeracity/sirius/.github/actions/sirius-review@v0.2.3
+  uses: Univeracity/sirius/.github/actions/sirius-review@v0.3.0
   with:
     base-ref: ${{ github.event.pull_request.base.sha }}
     fail-on-holes: "true"

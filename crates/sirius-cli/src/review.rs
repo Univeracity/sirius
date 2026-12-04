@@ -74,6 +74,30 @@ fn print_review_human(report: &ReviewReport) {
         report.hole_count,
         report.existing_hole_count
     );
+    if !report.languages.is_empty() {
+        let langs: Vec<&str> = report.languages.iter().map(|l| l.as_str()).collect();
+        println!("  languages: {}", langs.join(", "));
+    }
+    if let Some(cov) = &report.diff_coverage {
+        if cov.unsupported_source_files > 0 {
+            let exts: Vec<String> = cov
+                .unsupported_by_extension
+                .iter()
+                .map(|(ext, count)| format!("{ext}={count}"))
+                .collect();
+            println!(
+                "  diff_coverage: analyzed_sources={} unsupported_sources={} ({})",
+                cov.analyzed_source_files,
+                cov.unsupported_source_files,
+                exts.join(", ")
+            );
+            if cov.analyzed_source_files == 0 {
+                println!(
+                    "  note: 0 changed source files matched active language adapters; unsupported changes were not scanned."
+                );
+            }
+        }
+    }
     if !report.hazards.is_empty() {
         println!("New advisory hazards:");
         for h in report.hazards.iter().take(20) {
@@ -148,8 +172,18 @@ pub fn render_review_markdown(report: &ReviewReport) -> String {
     };
 
     out.push_str(&format!("## Sirius Review — **{badge}**\n\n"));
+    let langs_summary = if report.languages.is_empty() {
+        "none".to_string()
+    } else {
+        report
+            .languages
+            .iter()
+            .map(|l| l.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     out.push_str(&format!(
-        "Scope: {scope} · Contract: `{}` · Duration: `{}ms`\n\n",
+        "Scope: {scope} · Languages: `{langs_summary}` · Contract: `{}` · Duration: `{}ms`\n\n",
         report.contract, report.duration_ms
     ));
     if report.incomplete {
@@ -161,6 +195,20 @@ pub fn render_review_markdown(report: &ReviewReport) -> String {
         out.push_str(
             "> **NO TARGETS:** No supported Rust, Go, or configured external adapter targets were detected in this workspace; review did not pass.\n\n",
         );
+    }
+    if let Some(cov) = &report.diff_coverage {
+        if cov.analyzed_source_files == 0 && cov.unsupported_source_files > 0 {
+            let exts: Vec<String> = cov
+                .unsupported_by_extension
+                .iter()
+                .map(|(ext, count)| format!("`{ext}` ({count})"))
+                .collect();
+            out.push_str(&format!(
+                "> **COVERAGE NOTE:** No changed source files matched active language adapters (`{langs_summary}`). {} changed source file(s) outside active language coverage ({}) were not scanned.\n\n",
+                cov.unsupported_source_files,
+                exts.join(", ")
+            ));
+        }
     }
     out.push_str("| Gate | Count | Notes |\n");
     out.push_str("| :--- | :---: | :--- |\n");
@@ -182,6 +230,21 @@ pub fn render_review_markdown(report: &ReviewReport) -> String {
         "| Open typed holes (`holes`) | **{}** | `todo!`, `unimplemented!`, Go `sirius:hole` / `panic(\"todo\")` ({} baseline outside diff) |\n",
         report.hole_count, report.existing_hole_count
     ));
+    if let Some(cov) = &report.diff_coverage {
+        if cov.unsupported_source_files > 0 {
+            let exts: Vec<String> = cov
+                .unsupported_by_extension
+                .iter()
+                .map(|(ext, count)| format!("`{ext}` ({count})"))
+                .collect();
+            out.push_str(&format!(
+                "| Diff source coverage | **{} analyzed / {} unsupported** | Unsupported source extensions not scanned: {} |\n",
+                cov.analyzed_source_files,
+                cov.unsupported_source_files,
+                exts.join(", ")
+            ));
+        }
+    }
     if report.incomplete || !report.warnings.is_empty() {
         out.push_str(&format!(
             "| Scan completeness | **Incomplete** | {} warning(s); skipped files prevented complete analysis |\n",

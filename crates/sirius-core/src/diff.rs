@@ -37,6 +37,8 @@ impl<'a> GitExecTarget<'a> {
 pub struct GitDiffSummary {
     /// Resolved base commit SHA used for this diff.
     pub base_sha: String,
+    /// Workspace-relative POSIX paths of all non-deleted files changed or untracked in this diff.
+    pub changed_files: BTreeSet<String>,
     /// Workspace-relative POSIX file path -> 1-based line numbers added relative to base.
     pub added_lines: BTreeMap<String, BTreeSet<usize>>,
     /// Workspace-relative paths of symlinks (mode `120000` or untracked symlink) changed in diff.
@@ -571,6 +573,7 @@ fn git_diff_summary_since_inner(
     let diff_text = String::from_utf8_lossy(&diff_out.stdout);
     let parsed = parse_unified_diff_strict(&diff_text)?;
     let mut map = parsed.added_lines;
+    let mut changed_files = BTreeSet::new();
     let mut changed_symlinks = BTreeSet::new();
     let mut changed_submodules = BTreeSet::new();
 
@@ -580,6 +583,7 @@ fn git_diff_summary_since_inner(
         if entry.status == "D" {
             continue;
         }
+        changed_files.insert(entry.path.clone());
         if entry.new_mode == "120000" {
             changed_symlinks.insert(entry.path.clone());
             map.entry(entry.path.clone()).or_default().insert(1);
@@ -672,6 +676,7 @@ fn git_diff_summary_since_inner(
     }
     exec_target.verify()?;
     for rel_norm in parse_nul_paths(&untracked.stdout)? {
+        changed_files.insert(rel_norm.clone());
         let is_symlink = match exec_target {
             GitExecTarget::Workspace(ws) => matches!(
                 ws.rel_path_kind(Path::new(&rel_norm)),
@@ -707,6 +712,7 @@ fn git_diff_summary_since_inner(
 
     Ok(GitDiffSummary {
         base_sha: resolved_sha,
+        changed_files,
         added_lines: map,
         changed_symlinks,
         changed_submodules,

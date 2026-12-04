@@ -79,10 +79,12 @@ Every Sirius result carries an explicit provenance tier—treat each accurately:
 | `advisory` | Pattern-based authority/hazard ledger (`trust`, `review`) | Review signal (`unsafe`, `exec`, `fs`, `net`, `unwrap`), **not** a formal soundness proof |
 
 - **Fail-closed statuses:** For `check` and `test`, `ok` and the exit code are the verdict; `status` says why.
-  - `check` `status: "invocation_failed"` (the compiler or linter could not run) or `"no_targets"` (nothing matched): `ok: false`, non-zero exit. Not a clean pass—inspect `invocation_errors` / `warnings`.
+  - `check` `status: "invocation_failed"` (the compiler or linter could not run, *or* its output could not be fully parsed—e.g. drifted `cargo`/`go vet -json` output or a failed vet analyzer) or `"no_targets"` (nothing matched): `ok: false`, non-zero exit. Not a clean pass—inspect `invocation_errors` / `warnings`. `invocation_failed` takes precedence over `failed`, so `diagnostics` may still contain real compiler errors to fix.
   - `test` `status: "no_targets"` with an explicit `--scope`: `ok: false`, non-zero exit—the scope matched no tests.
   - `test` `status: "no_targets"` without `--scope` (e.g. `--affected` when no source files changed): `ok: true`—there was nothing to run.
   - `test` `status: "incomplete"`: `ok: true`—the affected/scoped selection could not be narrowed (dependency graph unavailable), so a broader suite ran and passed. Check `warnings` for the cause.
+  - `code: "unsupported_operation"` (error, non-zero exit): you passed `--lang` for an external adapter that does not advertise that operation (e.g. TypeScript `test` / `profile`). Without `--lang` such adapters are skipped, so they never count as a clean pass. `sirius capabilities` lists each first-party adapter's operations.
+- **Diff coverage:** `trust --diff` and `review` report `diff_coverage` (`analyzed_source_files`, `unsupported_source_files`, `unsupported_by_extension`). If no changed source file matched an active language, the result is `incomplete: true` (`review` `status: "incomplete"`, `ok: false`)—those changes were not scanned at all.
 - **Untrusted repositories:** External adapters in workspace `.sirius.toml` are inert by default. Never pass `--trust-workspace-adapters` on untrusted codebases.
 
 ## Troubleshooting & Overrides

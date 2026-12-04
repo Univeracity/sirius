@@ -155,8 +155,8 @@ pub fn run_rust_check(
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     let raw_log = format!("=== cargo stdout ===\n{stdout}\n=== cargo stderr ===\n{stderr}\n");
 
-    let mut diagnostics = parse_cargo_json_lines(&stdout);
-    let mut invocation_errors = Vec::new();
+    let (mut diagnostics, parse_errors) = parse_cargo_json_lines_with_warnings(&stdout);
+    let mut invocation_errors = parse_errors;
     let has_error_diag = diagnostics
         .iter()
         .any(|d| d.severity == DiagnosticSeverity::Error);
@@ -208,8 +208,13 @@ pub fn run_rust_check(
 }
 
 pub fn parse_cargo_json_lines(stdout: &str) -> Vec<DiagnosticEntry> {
+    parse_cargo_json_lines_with_warnings(stdout).0
+}
+
+pub fn parse_cargo_json_lines_with_warnings(stdout: &str) -> (Vec<DiagnosticEntry>, Vec<String>) {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut dropped_json_lines = 0usize;
 
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -217,6 +222,7 @@ pub fn parse_cargo_json_lines(stdout: &str) -> Vec<DiagnosticEntry> {
             continue;
         }
         let Ok(msg) = serde_json::from_str::<CargoMessage>(trimmed) else {
+            dropped_json_lines += 1;
             continue;
         };
         if msg.reason != "compiler-message" {
@@ -300,7 +306,13 @@ pub fn parse_cargo_json_lines(stdout: &str) -> Vec<DiagnosticEntry> {
             .then_with(|| a.line.cmp(&b.line))
             .then_with(|| a.fingerprint.cmp(&b.fingerprint))
     });
-    out
+    let mut warnings = Vec::new();
+    if dropped_json_lines > 0 {
+        warnings.push(format!(
+            "cargo check emitted {dropped_json_lines} JSON line(s) that did not match the expected Cargo message schema; diagnostics may be incomplete"
+        ));
+    }
+    (out, warnings)
 }
 
 fn collect_patches(spans: &[RustcSpan], out: &mut Vec<SuggestedPatch>) {
@@ -341,5 +353,14 @@ mod tests {
         assert_eq!(diags[0].patches.len(), 1);
         assert_eq!(diags[0].patches[0].replacement, "_x");
         assert_eq!(diags[0].patches[0].applicability, "machineapplicable");
+    }
+
+    #[test]
+    fn parse_cargo_json_lines_reports_schema_drop_warnings() {
+        let sample = "{\"unexpected_schema\":123}\n{\"reason\":42}\n";
+        let (diags, warnings) = parse_cargo_json_lines_with_warnings(sample);
+        assert!(diags.is_empty());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("2 JSON line(s)"));
     }
 }

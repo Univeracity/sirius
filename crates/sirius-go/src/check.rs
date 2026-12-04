@@ -173,7 +173,7 @@ pub fn run_go_check(
         let mut cmd = Command::new("go");
         sirius_core::policy::ensure_writable_go_cache_env(&mut cmd);
         workspace.prepare_go_module_command(&mut cmd, mod_dir)?;
-        cmd.arg("vet");
+        cmd.args(["vet", "-json"]);
         for t in &vet_targets {
             cmd.arg(t);
         }
@@ -186,12 +186,25 @@ pub fn run_go_check(
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         raw_log.push_str(&format!(
-            "=== go vet ({}) ===\n{stdout}\n{stderr}\n",
+            "=== go vet -json ({}) ===\n{stdout}\n{stderr}\n",
             mod_dir.display()
         ));
 
         let combined = format!("{stdout}\n{stderr}");
-        let mut parsed = parse_go_diagnostics(&combined, &workspace.root, mod_dir);
+        let (mut parsed, vet_parse_errors) =
+            parse_go_vet_output(&combined, &workspace.root, mod_dir);
+        if !vet_parse_errors.is_empty() {
+            // Unparseable/drifted `go vet -json` output or analyzer errors must fail closed
+            // rather than reporting a clean `passed` result on exit 0.
+            invocation_errors.extend(vet_parse_errors);
+            if exit_code == Some(0) {
+                exit_code = Some(1);
+            }
+        }
+        if !parsed.is_empty() && exit_code == Some(0) {
+            // `go vet -json` exits 0 when reporting analyzer findings; normalize to exit 1.
+            exit_code = Some(1);
+        }
         if !output.status.success() && parsed.is_empty() {
             let fallback_msg = combined
                 .lines()
@@ -240,6 +253,204 @@ pub fn run_go_check(
         selected_targets,
         warnings,
     })
+}
+
+fn relativize_go_path(file_part: &str, workspace_root: &Path, mod_dir: &Path) -> String {
+    let raw = Path::new(file_part);
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        mod_dir.join(file_part.trim_start_matches("./"))
+    };
+    if let Ok(rel) = abs.strip_prefix(workspace_root) {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    if let (Ok(canon_root), Ok(canon_abs)) = (
+        std::fs::canonicalize(workspace_root),
+        std::fs::canonicalize(&abs),
+    ) {
+        if let Ok(rel) = canon_abs.strip_prefix(&canon_root) {
+            return rel.to_string_lossy().replace('\\', "/");
+        }
+    }
+    abs.to_string_lossy().replace('\\', "/")
+}
+
+fn parse_go_vet_posn(posn: &str) -> Option<(&str, usize, Option<usize>)> {
+    let go_idx = posn.find(".go:")?;
+    let file_end = go_idx + 3;
+    let file = &posn[..file_end];
+    let rest = &posn[file_end + 1..];
+    let mut parts = rest.split(':');
+    let line_num = parts.next()?.trim().parse::<usize>().ok()?;
+    let col_num = parts.next().and_then(|s| s.trim().parse::<usize>().ok());
+    Some((file, line_num, col_num))
+}
+
+pub fn parse_go_vet_output(
+    output: &str,
+    workspace_root: &Path,
+    mod_dir: &Path,
+) -> (Vec<DiagnosticEntry>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut warnings = Vec::new();
+    let mut json_buf = String::new();
+    let mut plain_buf = String::new();
+    let mut brace_depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut collecting_json = false;
+
+    for raw_line in output.lines() {
+        let trimmed = raw_line.trim();
+        if !collecting_json && trimmed.starts_with('{') {
+            collecting_json = true;
+            brace_depth = 0;
+            in_string = false;
+            escaped = false;
+            json_buf.clear();
+        }
+        if collecting_json {
+            json_buf.push_str(raw_line);
+            json_buf.push('\n');
+            for ch in raw_line.chars() {
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        in_string = false;
+                    }
+                } else {
+                    match ch {
+                        '"' => in_string = true,
+                        '{' => brace_depth += 1,
+                        '}' => brace_depth = brace_depth.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+            }
+            if brace_depth == 0 {
+                collecting_json = false;
+                parse_go_vet_json_block(
+                    &json_buf,
+                    workspace_root,
+                    mod_dir,
+                    &mut out,
+                    &mut seen,
+                    &mut warnings,
+                );
+                json_buf.clear();
+            }
+        } else {
+            plain_buf.push_str(raw_line);
+            plain_buf.push('\n');
+        }
+    }
+    if collecting_json && !json_buf.trim().is_empty() {
+        warnings.push(
+            "go vet -json emitted an incomplete JSON object; diagnostics may be incomplete"
+                .to_string(),
+        );
+    }
+
+    for diag in parse_go_diagnostics(&plain_buf, workspace_root, mod_dir) {
+        if seen.insert((diag.fingerprint.clone(), diag.line.unwrap_or(0))) {
+            out.push(diag);
+        }
+    }
+
+    (out, warnings)
+}
+
+fn parse_go_vet_json_block(
+    block: &str,
+    workspace_root: &Path,
+    mod_dir: &Path,
+    out: &mut Vec<DiagnosticEntry>,
+    seen: &mut BTreeSet<(String, usize)>,
+    warnings: &mut Vec<String>,
+) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(block) else {
+        warnings.push(
+            "go vet -json emitted malformed JSON that did not match expected schema; diagnostics may be incomplete"
+                .to_string(),
+        );
+        return;
+    };
+    let Some(pkg_map) = val.as_object() else {
+        warnings.push(
+            "go vet -json emitted non-object JSON payload; diagnostics may be incomplete"
+                .to_string(),
+        );
+        return;
+    };
+    let mut dropped_entries = 0usize;
+    for (_pkg, analyzers_val) in pkg_map {
+        let Some(analyzers) = analyzers_val.as_object() else {
+            dropped_entries += 1;
+            continue;
+        };
+        for (analyzer, items_val) in analyzers {
+            if let Some(err) = items_val.get("error").and_then(serde_json::Value::as_str) {
+                warnings.push(format!(
+                    "go vet analyzer `{analyzer}` failed: {err}; diagnostics may be incomplete"
+                ));
+                continue;
+            }
+            let Some(items) = items_val.as_array() else {
+                dropped_entries += 1;
+                continue;
+            };
+            for item in items {
+                let (Some(posn), Some(message)) = (
+                    item.get("posn").and_then(serde_json::Value::as_str),
+                    item.get("message").and_then(serde_json::Value::as_str),
+                ) else {
+                    dropped_entries += 1;
+                    continue;
+                };
+                let (file, line_num, col_num) = match parse_go_vet_posn(posn) {
+                    Some((f, l, c)) => (
+                        Some(relativize_go_path(f, workspace_root, mod_dir)),
+                        Some(l),
+                        c,
+                    ),
+                    None => (None, None, None),
+                };
+                let code = Some(format!("vet:{analyzer}"));
+                let fp = diagnostic_fingerprint(
+                    "go",
+                    "error",
+                    code.as_deref(),
+                    file.as_deref(),
+                    line_num,
+                    message,
+                );
+                if seen.insert((fp.clone(), line_num.unwrap_or(0))) {
+                    out.push(DiagnosticEntry {
+                        fingerprint: fp,
+                        language: Language::Go,
+                        severity: DiagnosticSeverity::Error,
+                        code,
+                        file,
+                        line: line_num,
+                        column: col_num,
+                        message: message.to_string(),
+                        patches: Vec::new(),
+                        provenance: Provenance::CompilerVerified,
+                    });
+                }
+            }
+        }
+    }
+    if dropped_entries > 0 {
+        warnings.push(format!(
+            "go vet -json emitted {dropped_entries} entry(ies) that did not match expected schema; diagnostics may be incomplete"
+        ));
+    }
 }
 
 pub fn parse_go_diagnostics(
@@ -342,5 +553,35 @@ mod tests {
         assert_eq!(diags[2].file.as_deref(), Some("go-helper/sigs.go"));
         assert_eq!(diags[2].line, Some(19));
         assert_eq!(diags[2].column, None);
+    }
+
+    #[test]
+    fn parses_go_vet_json_and_reports_schema_drop_warnings() {
+        let raw = "# example.com/app\n{\n\t\"example.com/app\": {\n\t\t\"printf\": [\n\t\t\t{\n\t\t\t\t\"posn\": \"/repo/go-helper/main.go:14:9\",\n\t\t\t\t\"message\": \"fmt.Printf format %d has arg s of wrong type string\"\n\t\t\t}\n\t\t]\n\t}\n}\n";
+        let root = PathBuf::from("/repo");
+        let mod_dir = PathBuf::from("/repo/go-helper");
+        let (diags, warnings) = parse_go_vet_output(raw, &root, &mod_dir);
+        assert!(warnings.is_empty());
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].code.as_deref(), Some("vet:printf"));
+        assert_eq!(diags[0].file.as_deref(), Some("go-helper/main.go"));
+        assert_eq!(diags[0].line, Some(14));
+        assert_eq!(diags[0].column, Some(9));
+
+        let drifted = "{\"example.com/app\": {\"printf\": [{\"unexpected\": 1}]}}\n";
+        let (diags2, warnings2) = parse_go_vet_output(drifted, &root, &mod_dir);
+        assert!(diags2.is_empty());
+        assert_eq!(warnings2.len(), 1);
+        assert!(warnings2[0].contains("expected schema"));
+    }
+
+    #[test]
+    fn go_vet_json_analyzer_error_is_reported_as_failure_not_schema_drift() {
+        let raw = "{\"example.com/app\": {\"printf\": {\"error\": \"analysis skipped\"}}}\n";
+        let root = PathBuf::from("/repo");
+        let (diags, warnings) = parse_go_vet_output(raw, &root, &root);
+        assert!(diags.is_empty());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("analyzer `printf` failed: analysis skipped"));
     }
 }

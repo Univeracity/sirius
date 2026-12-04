@@ -102,12 +102,32 @@ pub struct CapabilitiesReport {
     pub contract: String,
     pub version: String,
     pub mode: String,
+    /// Languages built into this binary (every operation supported).
     pub languages: Vec<Language>,
+    /// First-party `sirius.adapter.v1` adapters that are installed separately and
+    /// resolved from `PATH`, with the operations each one advertises. Operations not
+    /// listed fail with `unsupported_operation` when requested via `--lang`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub first_party_adapters: Vec<FirstPartyAdapter>,
     pub implemented_commands: Vec<String>,
     pub planned_commands: Vec<String>,
     pub provenance_tiers: Vec<Provenance>,
     pub develish_tool_result_compat: bool,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirstPartyAdapter {
+    pub language: String,
+    pub protocol: String,
+    pub command: String,
+    pub npm_package: String,
+    pub operations: Vec<String>,
+}
+
+/// Operations advertised by the first-party TypeScript adapter handshake
+/// (`adapters/typescript/src/cli.ts`); kept in sync by a unit test.
+pub const TYPESCRIPT_ADAPTER_OPERATIONS: &[&str] =
+    &["sigs", "lookup", "trust", "holes", "check", "impact"];
 
 impl CapabilitiesReport {
     pub fn current() -> Self {
@@ -117,6 +137,16 @@ impl CapabilitiesReport {
             version: TOOL_VERSION.to_string(),
             mode: "mode_a_unified_tooling".to_string(),
             languages: vec![Language::Rust, Language::Go],
+            first_party_adapters: vec![FirstPartyAdapter {
+                language: "typescript".to_string(),
+                protocol: "sirius.adapter.v1".to_string(),
+                command: "sirius-adapter-typescript".to_string(),
+                npm_package: "sirius-typescript".to_string(),
+                operations: TYPESCRIPT_ADAPTER_OPERATIONS
+                    .iter()
+                    .map(|op| (*op).to_string())
+                    .collect(),
+            }],
             implemented_commands: vec![
                 "capabilities".to_string(),
                 "doctor".to_string(),
@@ -399,11 +429,21 @@ pub struct TrustFinding {
     pub provenance: Provenance,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffLanguageCoverage {
+    pub analyzed_source_files: usize,
+    pub unsupported_source_files: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unsupported_by_extension: BTreeMap<String, usize>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustReport {
     pub ok: bool,
     pub contract: String,
     pub root: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<Language>,
     pub diff_only: bool,
     pub added_count: usize,
     pub existing_count: usize,
@@ -414,6 +454,8 @@ pub struct TrustReport {
     pub findings: Vec<TrustFinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omissions: Vec<OmissionEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_coverage: Option<DiffLanguageCoverage>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub incomplete: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -630,6 +672,8 @@ pub struct ReviewReport {
     #[serde(default)]
     pub existing_hole_count: usize,
     pub holes: Vec<HoleEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_coverage: Option<DiffLanguageCoverage>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub incomplete: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -707,5 +751,29 @@ impl SiriusErrorEnvelope {
             message: message.into(),
             hint,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typescript_adapter_operations_match_adapter_handshake() {
+        let cli_ts = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../adapters/typescript/src/cli.ts");
+        let Ok(src) = std::fs::read_to_string(&cli_ts) else {
+            // Not present outside the repository checkout (e.g. a published crate).
+            return;
+        };
+        let line = src
+            .lines()
+            .find(|l| l.trim_start().starts_with("capabilities:"))
+            .expect("capabilities line in adapters/typescript/src/cli.ts");
+        let start = line.find('[').expect("capabilities array start");
+        let end = line.rfind(']').expect("capabilities array end");
+        let ops: Vec<String> =
+            serde_json::from_str(&line[start..=end]).expect("JSON-compatible array");
+        assert_eq!(ops, TYPESCRIPT_ADAPTER_OPERATIONS);
     }
 }

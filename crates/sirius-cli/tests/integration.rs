@@ -1336,6 +1336,25 @@ def helper_top(x: int) -> int:
     assert!(md.contains("## Sirius Review"));
     assert!(md.contains("not_implemented_error"));
 
+    // Operations the adapter does not advertise (check/test/profile) fail closed when
+    // explicitly requested instead of reporting a false-clean pass.
+    for op in [
+        vec!["check", "--lang", "python", "--offline"],
+        vec!["test", "--lang", "python", "--offline"],
+        vec!["profile", "check", "--lang", "python", "--offline"],
+    ] {
+        let mut args = vec!["--trust-workspace-adapters"];
+        args.extend(op.iter().copied());
+        let out = run_sirius(&ws, &args);
+        assert!(
+            !out.status.success(),
+            "{op:?} must fail for an adapter without that capability: stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let err: Value = serde_json::from_slice(&out.stderr).expect("structured error JSON");
+        assert_eq!(err["code"], "unsupported_operation", "{op:?}: {err}");
+    }
+
     let _ = fs::remove_dir_all(&ws);
 }
 
@@ -6908,4 +6927,335 @@ for line in sys.stdin:
     );
 
     let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn end_to_end_diff_trust_and_review_disclose_language_coverage() {
+    let ws = temp_workspace("diff_language_coverage");
+    write_file(
+        &ws,
+        "Cargo.toml",
+        "[package]\nname = \"covtest\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(&ws, "src/lib.rs", "pub fn ok() -> i32 {\n    1\n}\n");
+    write_file(&ws, "README.md", "# baseline\n");
+
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .current_dir(&ws)
+                .args(args)
+                .status()
+                .unwrap()
+                .success(),
+            "git {:?} failed",
+            args
+        );
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Sirius Test"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "baseline"]);
+
+    // Modify docs plus Python and QML source files without changing any Rust files.
+    write_file(&ws, "README.md", "# updated docs\n");
+    write_file(
+        &ws,
+        "scripts/helper.py",
+        "import subprocess\ndef run():\n    subprocess.run(['echo', 'hi'])\n",
+    );
+    write_file(&ws, "ui/Main.qml", "import QtQuick 2.15\nItem {}\n");
+
+    // 1. trust --diff --fail-on-hazards: nothing in the diff was analyzed, so the
+    //    report is incomplete (0 analyzed / 2 unsupported: .py, .qml; README.md is not
+    //    source) and the gate fails closed instead of reporting a false clean.
+    let trust_json = run_sirius(
+        &ws,
+        &["trust", "--diff", "--base", "HEAD", "--fail-on-hazards"],
+    );
+    assert!(
+        !trust_json.status.success(),
+        "an unanalyzed diff must not pass --fail-on-hazards: stdout={} stderr={}",
+        String::from_utf8_lossy(&trust_json.stdout),
+        String::from_utf8_lossy(&trust_json.stderr)
+    );
+    let tv: Value = serde_json::from_slice(&trust_json.stdout).expect("valid JSON");
+    assert_eq!(tv["ok"], false);
+    assert_eq!(tv["incomplete"], true);
+    assert!(
+        tv["warnings"].as_array().is_some_and(|w| w.iter().any(|m| m
+            .as_str()
+            .is_some_and(|m| m.contains("no changed source files matched")))),
+        "expected zero-coverage warning, got {tv}"
+    );
+    assert_eq!(tv["added_count"], 0);
+    assert_eq!(tv["languages"], serde_json::json!(["rust"]));
+    assert_eq!(tv["diff_coverage"]["analyzed_source_files"], 0);
+    assert_eq!(tv["diff_coverage"]["unsupported_source_files"], 2);
+    assert_eq!(
+        tv["diff_coverage"]["unsupported_by_extension"],
+        serde_json::json!({ ".py": 1, ".qml": 1 })
+    );
+
+    // Text and Markdown renderers surface the coverage disclosure clearly.
+    let trust_text = run_sirius(&ws, &["trust", "--diff", "--base", "HEAD", "--text"]);
+    assert!(trust_text.status.success());
+    let text_str = String::from_utf8_lossy(&trust_text.stdout);
+    assert!(
+        text_str.contains("diff_coverage: analyzed_sources=0 unsupported_sources=2")
+            && text_str.contains(".py=1")
+            && text_str.contains(".qml=1")
+            && text_str.contains("0 changed source files matched active language adapters"),
+        "expected coverage disclosure in trust --text, got:\n{text_str}"
+    );
+
+    let trust_md = run_sirius(
+        &ws,
+        &["trust", "--diff", "--base", "HEAD", "--format", "markdown"],
+    );
+    assert!(trust_md.status.success());
+    let md_str = String::from_utf8_lossy(&trust_md.stdout);
+    assert!(
+        md_str.contains("COVERAGE NOTE")
+            && md_str.contains("`.py` (1)")
+            && md_str.contains("`.qml` (1)"),
+        "expected coverage note in trust --format markdown, got:\n{md_str}"
+    );
+
+    // Review JSON + markdown carry the same diff_coverage disclosure.
+    let review_json = run_sirius(&ws, &["review", "--base", "HEAD"]);
+    assert!(
+        !review_json.status.success(),
+        "review of an unanalyzed diff must not pass"
+    );
+    let rv: Value = serde_json::from_slice(&review_json.stdout).expect("valid review JSON");
+    assert_eq!(rv["ok"], false);
+    assert_eq!(rv["status"], "incomplete");
+    assert_eq!(rv["diff_coverage"]["analyzed_source_files"], 0);
+    assert_eq!(rv["diff_coverage"]["unsupported_source_files"], 2);
+    assert_eq!(
+        rv["diff_coverage"]["unsupported_by_extension"],
+        serde_json::json!({ ".py": 1, ".qml": 1 })
+    );
+
+    // 2. Enabling the external Python adapter analyzes scripts/helper.py while still disclosing ui/Main.qml.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let py_adapter = repo_root.join("examples/sirius-adapter-python");
+    if py_adapter.is_file() {
+        write_file(&ws, "pyproject.toml", "[project]\nname = \"covtest\"\n");
+        write_file(
+            &ws,
+            ".sirius.toml",
+            &format!(
+                "[adapters.python]\ncommand = \"{}\"\n",
+                py_adapter.display()
+            ),
+        );
+        let py_trust = Command::new(env!("CARGO_BIN_EXE_sirius"))
+            .args([
+                "--root",
+                &ws.display().to_string(),
+                "--trust-workspace-adapters",
+                "trust",
+                "--diff",
+                "--base",
+                "HEAD",
+            ])
+            .output()
+            .expect("run sirius trust with python adapter");
+        assert!(
+            py_trust.status.success(),
+            "trust with python adapter failed: stderr={}",
+            String::from_utf8_lossy(&py_trust.stderr)
+        );
+        let ptv: Value = serde_json::from_slice(&py_trust.stdout).expect("valid JSON");
+        assert_eq!(
+            ptv["diff_coverage"]["analyzed_source_files"], 1,
+            "ptv={ptv}"
+        );
+        assert_eq!(
+            ptv["diff_coverage"]["unsupported_source_files"], 1,
+            "ptv={ptv}"
+        );
+        assert_eq!(
+            ptv["diff_coverage"]["unsupported_by_extension"],
+            serde_json::json!({ ".qml": 1 })
+        );
+        assert!(
+            ptv["added_count"].as_u64().unwrap_or(0) >= 1,
+            "expected Python subprocess hazard to be detected, got {ptv}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn end_to_end_live_toolchain_parser_contracts() {
+    // 1. Live Rust check warning + live Rust test failure location extraction.
+    let rust_ws = temp_workspace("live_rust_parser_contract");
+    write_file(
+        &rust_ws,
+        "Cargo.toml",
+        "[package]\nname = \"parsercontract\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &rust_ws,
+        "src/lib.rs",
+        "pub fn warn_me() -> i32 {\n    let unused_val = 7;\n    42\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn failing_contract_test() {\n        assert_eq!(1, 2);\n    }\n}\n",
+    );
+
+    let rust_check = run_sirius(&rust_ws, &["check", "--lang", "rust", "--offline"]);
+    assert!(
+        rust_check.status.success(),
+        "rust warning-only check should exit 0: stderr={}",
+        String::from_utf8_lossy(&rust_check.stderr)
+    );
+    let rcv: Value = serde_json::from_slice(&rust_check.stdout).expect("valid rust check JSON");
+    assert!(
+        rcv["warning_count"].as_u64().unwrap_or(0) >= 1,
+        "expected >=1 live cargo check warning, got {rcv}"
+    );
+    let warns = rcv["diagnostics"].as_array().unwrap();
+    assert!(
+        warns
+            .iter()
+            .any(|d| d["file"] == "src/lib.rs" && d["line"].as_u64().unwrap_or(0) >= 1),
+        "expected warning with file and line from real cargo check, got {rcv}"
+    );
+
+    let rust_test = run_sirius(&rust_ws, &["test", "--lang", "rust", "--offline"]);
+    assert!(
+        !rust_test.status.success(),
+        "failing cargo test should exit non-zero"
+    );
+    let rtv: Value = serde_json::from_slice(&rust_test.stdout).expect("valid rust test JSON");
+    assert_eq!(rtv["failed"], 1);
+    let failures = rtv["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["file"], "src/lib.rs");
+    assert_eq!(failures[0]["line"], 10);
+
+    // 2. Live Go `go vet -json` diagnostic extraction (file, line, vet:* code).
+    let go_ws = temp_workspace("live_go_vet_contract");
+    write_file(
+        &go_ws,
+        "go.mod",
+        "module example.com/vetcontract\n\ngo 1.22\n",
+    );
+    write_file(
+        &go_ws,
+        "main.go",
+        "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Printf(\"%d\", \"not-an-int\")\n}\n",
+    );
+    let go_check = run_sirius(&go_ws, &["check", "--lang", "go"]);
+    assert!(
+        !go_check.status.success(),
+        "go vet -json diagnostic should fail check: stdout={}",
+        String::from_utf8_lossy(&go_check.stdout)
+    );
+    let gcv: Value = serde_json::from_slice(&go_check.stdout).expect("valid go check JSON");
+    assert!(
+        gcv["error_count"].as_u64().unwrap_or(0) >= 1,
+        "expected >=1 live go vet diagnostic, got {gcv}"
+    );
+    let gdiags = gcv["diagnostics"].as_array().unwrap();
+    assert!(
+        gdiags.iter().any(|d| {
+            d["file"] == "main.go"
+                && d["line"] == 6
+                && d["code"].as_str().unwrap_or("").starts_with("vet:")
+        }),
+        "expected structured go vet -json diagnostic with file/line/vet:* code, got {gcv}"
+    );
+
+    let _ = fs::remove_dir_all(&rust_ws);
+    let _ = fs::remove_dir_all(&go_ws);
+}
+
+/// Drifted or failing `go vet -json` output must fail `check` closed via
+/// `invocation_errors` even when `go vet` itself exits 0.
+#[cfg(unix)]
+#[test]
+fn end_to_end_go_vet_schema_drift_fails_check_closed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(real_go) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|d| d.join("go"))
+        .find(|p| p.is_file())
+    else {
+        return;
+    };
+
+    let ws = temp_workspace("go_vet_drift");
+    write_file(&ws, "go.mod", "module example.com/drift\n\ngo 1.21\n");
+    write_file(
+        &ws,
+        "main.go",
+        "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"ok\") }\n",
+    );
+
+    let shim_dir = temp_workspace("go_vet_drift_shim");
+    let cases = [
+        (
+            "analyzer_error",
+            r#"{"example.com/drift": {"printf": {"error": "analysis skipped"}}}"#,
+            "analyzer `printf` failed",
+        ),
+        (
+            "schema_drift",
+            r#"{"example.com/drift": {"printf": [{"unexpected": 1}]}}"#,
+            "expected schema",
+        ),
+    ];
+    for (label, vet_json, needle) in cases {
+        let shim = shim_dir.join("go");
+        fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = vet ]; then printf '%s\\n' '{vet_json}' >&2; exit 0; fi\nexec '{}' \"$@\"\n",
+                real_go.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path = std::env::join_paths(
+            std::iter::once(shim_dir.clone())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let mut cmd = Command::new(sirius_bin());
+        cmd.arg("--root")
+            .arg(&ws)
+            .args(["check", "--lang", "go", "--offline"])
+            .env("PATH", path);
+        let helper = go_helper_bin();
+        if helper.is_file() {
+            cmd.env("SIRIUS_GO_HELPER", helper);
+        }
+        let out = cmd.output().expect("run sirius check");
+        assert!(
+            !out.status.success(),
+            "{label}: drifted vet output must not pass: stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).expect("valid check JSON");
+        assert_eq!(v["ok"], false, "{label}: {v}");
+        assert_eq!(v["status"], "invocation_failed", "{label}: {v}");
+        assert!(
+            v["invocation_errors"]
+                .as_array()
+                .is_some_and(|errs| errs.iter().any(|e| e.to_string().contains(needle))),
+            "{label}: expected invocation error containing {needle:?}, got {v}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&shim_dir);
 }

@@ -1080,8 +1080,18 @@ fn render_trust_markdown(report: &TrustReport, base_ref: Option<&str>) -> String
     out.push_str(&format!(
         "## Sirius Trust Audit (Read-Only) — **{badge}**\n\n"
     ));
+    let langs_summary = if report.languages.is_empty() {
+        "none".to_string()
+    } else {
+        report
+            .languages
+            .iter()
+            .map(|l| l.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     out.push_str(&format!(
-        "Scope: {scope} · Contract: `{}` · Mode: `read-only AST/diff` (no project code compiled or executed)\n\n",
+        "Scope: {scope} · Languages: `{langs_summary}` · Contract: `{}` · Mode: `read-only AST/diff` (no project code compiled or executed)\n\n",
         report.contract
     ));
     if report.incomplete {
@@ -1089,6 +1099,20 @@ fn render_trust_markdown(report: &TrustReport, base_ref: Option<&str>) -> String
             "> **INCOMPLETE SCAN:** {} file(s)/subtree(s) could not be read or parsed.\n\n",
             report.warnings.len()
         ));
+    }
+    if let Some(cov) = &report.diff_coverage {
+        if cov.analyzed_source_files == 0 && cov.unsupported_source_files > 0 {
+            let exts: Vec<String> = cov
+                .unsupported_by_extension
+                .iter()
+                .map(|(ext, count)| format!("`{ext}` ({count})"))
+                .collect();
+            out.push_str(&format!(
+                "> **COVERAGE NOTE:** No changed source files matched active language adapters (`{langs_summary}`). {} changed source file(s) outside active language coverage ({}) were not scanned.\n\n",
+                cov.unsupported_source_files,
+                exts.join(", ")
+            ));
+        }
     }
 
     out.push_str("| Metric | Count | Notes |\n");
@@ -1103,6 +1127,21 @@ fn render_trust_markdown(report: &TrustReport, base_ref: Option<&str>) -> String
             "| Advisory hazards (`trust`) | **{}** | Full workspace scan |\n",
             report.existing_count
         ));
+    }
+    if let Some(cov) = &report.diff_coverage {
+        if cov.unsupported_source_files > 0 {
+            let exts: Vec<String> = cov
+                .unsupported_by_extension
+                .iter()
+                .map(|(ext, count)| format!("`{ext}` ({count})"))
+                .collect();
+            out.push_str(&format!(
+                "| Diff source coverage | **{} analyzed / {} unsupported** | Unsupported source extensions not scanned: {} |\n",
+                cov.analyzed_source_files,
+                cov.unsupported_source_files,
+                exts.join(", ")
+            ));
+        }
     }
     if report.skipped_symlinks > 0 || report.excluded_dirs_with_sources > 0 {
         out.push_str(&format!(
@@ -1818,6 +1857,30 @@ fn print_trust_human(report: &TrustReport) {
         report.used_tokens,
         report.budget_tokens
     );
+    if !report.languages.is_empty() {
+        let langs: Vec<&str> = report.languages.iter().map(|l| l.as_str()).collect();
+        println!("  languages: {}", langs.join(", "));
+    }
+    if let Some(cov) = &report.diff_coverage {
+        if cov.unsupported_source_files > 0 {
+            let exts: Vec<String> = cov
+                .unsupported_by_extension
+                .iter()
+                .map(|(ext, count)| format!("{ext}={count}"))
+                .collect();
+            println!(
+                "  diff_coverage: analyzed_sources={} unsupported_sources={} ({})",
+                cov.analyzed_source_files,
+                cov.unsupported_source_files,
+                exts.join(", ")
+            );
+            if cov.analyzed_source_files == 0 {
+                println!(
+                    "  note: 0 changed source files matched active language adapters; unsupported changes were not scanned."
+                );
+            }
+        }
+    }
     if !report.by_category.is_empty() {
         let summary: Vec<String> = report
             .by_category
@@ -1955,6 +2018,15 @@ fn main() -> ExitCode {
                     cap.version, cap.contract, cap.mode
                 );
                 println!("  languages: {:?}", cap.languages);
+                for a in &cap.first_party_adapters {
+                    println!(
+                        "  adapter: {} via `{}` (npm {}; separate install): {}",
+                        a.language,
+                        a.command,
+                        a.npm_package,
+                        a.operations.join(", ")
+                    );
+                }
                 println!("  implemented: {}", cap.implemented_commands.join(", "));
             } else if let Err(code) = print_json(&cap) {
                 return code;

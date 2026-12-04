@@ -16,3 +16,6 @@
 .DS_Store
 __pycache__/
 *.pyc
+
+# Local agent coordination state (Develish)
+docs/dev_coordination/

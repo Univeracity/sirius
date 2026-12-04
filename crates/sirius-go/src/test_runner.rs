@@ -100,7 +100,8 @@ pub fn run_go_tests(
             mod_dir.display()
         ));
 
-        let (p, mut f, i, mut fails) = parse_go_test_json(&stdout);
+        let (p, mut f, i, mut fails, parse_warnings) = parse_go_test_json_with_warnings(&stdout);
+        warnings.extend(parse_warnings);
         if !output.status.success() && f == 0 && fails.is_empty() {
             f = 1;
             let excerpt: String = stderr
@@ -341,9 +342,17 @@ fn resolve_go_test_packages(
 }
 
 pub fn parse_go_test_json(stdout: &str) -> (usize, usize, usize, Vec<TestFailure>) {
+    let (p, f, i, fails, _) = parse_go_test_json_with_warnings(stdout);
+    (p, f, i, fails)
+}
+
+pub fn parse_go_test_json_with_warnings(
+    stdout: &str,
+) -> (usize, usize, usize, Vec<TestFailure>, Vec<String>) {
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut ignored = 0usize;
+    let mut dropped_json_lines = 0usize;
     let mut outputs: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
     let mut failed_tests: Vec<(String, String)> = Vec::new();
 
@@ -353,6 +362,7 @@ pub fn parse_go_test_json(stdout: &str) -> (usize, usize, usize, Vec<TestFailure
             continue;
         }
         let Ok(ev) = serde_json::from_str::<GoTestEvent>(trimmed) else {
+            dropped_json_lines += 1;
             continue;
         };
         if ev.test.is_empty() {
@@ -401,7 +411,14 @@ pub fn parse_go_test_json(stdout: &str) -> (usize, usize, usize, Vec<TestFailure
         })
         .collect();
 
-    (passed, failed, ignored, failures)
+    let mut warnings = Vec::new();
+    if dropped_json_lines > 0 {
+        warnings.push(format!(
+            "go test -json emitted {dropped_json_lines} JSON line(s) that did not match the expected Go test event schema; test counts may be incomplete"
+        ));
+    }
+
+    (passed, failed, ignored, failures, warnings)
 }
 
 fn extract_go_test_location(lines: &[String]) -> (Option<String>, Option<usize>) {
@@ -436,5 +453,16 @@ mod tests {
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].file.as_deref(), Some("app_test.go"));
         assert_eq!(failures[0].line, Some(19));
+    }
+
+    #[test]
+    fn parse_go_test_json_reports_schema_drop_warnings() {
+        let stream =
+            "{\"NotAction\":true}\n{\"Action\":\"pass\",\"Package\":\"p\",\"Test\":\"TestA\"}\n";
+        let (p, f, i, failures, warnings) = parse_go_test_json_with_warnings(stream);
+        assert_eq!((p, f, i), (1, 0, 0));
+        assert!(failures.is_empty());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("1 JSON line(s)"));
     }
 }

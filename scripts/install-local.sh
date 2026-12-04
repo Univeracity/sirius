@@ -17,6 +17,25 @@ if ! (cd "$ROOT_DIR" && rust-analyzer --version >/dev/null 2>&1); then
   fi
 fi
 
+has_rust_src=0
+if [ -n "${RUST_SRC_PATH:-}" ] && { [ -f "$RUST_SRC_PATH/core/src/lib.rs" ] || [ -f "$RUST_SRC_PATH/library/core/src/lib.rs" ]; }; then
+  has_rust_src=1
+elif SYSROOT="$(cd "$ROOT_DIR" && rustc --print sysroot 2>/dev/null)"; then
+  if [ -f "$SYSROOT/lib/rustlib/src/rust/library/core/src/lib.rs" ]; then
+    has_rust_src=1
+  fi
+fi
+if [ "$has_rust_src" -eq 0 ]; then
+  if command -v rustup >/dev/null 2>&1; then
+    echo "Installing rust-src for the active Rust toolchain..."
+    if ! (cd "$ROOT_DIR" && rustup component add rust-src); then
+      echo "Could not install rust-src. rust-src is required for complete rust-analyzer impact lookups." >&2
+    fi
+  else
+    echo "Install rust-src (or set RUST_SRC_PATH) so rust-analyzer can resolve core/std types." >&2
+  fi
+fi
+
 echo "Building sirius-go-helper..."
 (cd "$ROOT_DIR/go-helper" && go build -o "$ROOT_DIR/go-helper/sirius-go-helper" .)
 

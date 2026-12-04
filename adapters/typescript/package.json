@@ -1,18 +1,46 @@
 {
-  "name": "sirius-adapter-typescript",
-  "version": "0.1.0",
-  "private": true,
+  "name": "sirius-typescript",
+  "version": "0.3.0",
+  "description": "First-party TypeScript language adapter (sirius.adapter.v1) for Sirius compact code intelligence",
+  "license": "Apache-2.0",
+  "homepage": "https://univeracity.com/sirius/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Univeracity/sirius.git",
+    "directory": "adapters/typescript"
+  },
+  "bugs": {
+    "url": "https://github.com/Univeracity/sirius/issues"
+  },
+  "keywords": [
+    "sirius",
+    "typescript",
+    "code-intelligence",
+    "coding-agent",
+    "mcp",
+    "static-analysis"
+  ],
   "type": "module",
   "engines": {
     "node": ">=20.0.0"
   },
   "bin": {
-    "sirius-adapter-typescript": "./dist/cli.js"
+    "sirius-adapter-typescript": "dist/cli.js"
+  },
+  "files": [
+    "dist/",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "build": "tsc && node scripts/chmod-cli.cjs",
     "build:test": "tsc -p tsconfig.test.json",
-    "test": "npm run build && npm run build:test && node --test dist-test/*.test.js"
+    "test": "npm run build && npm run build:test && node --test dist-test/*.test.js",
+    "prepublishOnly": "npm test"
   },
   "dependencies": {
     "typescript": "5.7.2"

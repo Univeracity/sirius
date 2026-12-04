@@ -6,7 +6,12 @@ import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { handle } from "../dist/cli.js";
-import { iterTsSources, joinUnderRoot, parseRelSegments } from "../dist/fs.js";
+import {
+  ADAPTER_VERSION,
+  iterTsSources,
+  joinUnderRoot,
+  parseRelSegments,
+} from "../dist/fs.js";
 
 const pkgRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const cliJs = path.join(pkgRoot, "dist", "cli.js");
@@ -25,11 +30,15 @@ function write(relRoot: string, rel: string, content: string): void {
 test("handshake matches sirius.adapter.v1 contract", () => {
   const resp = handle({ op: "handshake" });
   assert.equal(resp.ok, true);
+  const pkg = JSON.parse(
+    fs.readFileSync(path.join(pkgRoot, "package.json"), "utf8"),
+  ) as { version: string };
+  assert.equal(ADAPTER_VERSION, pkg.version);
   assert.deepEqual(resp, {
     ok: true,
     protocol: "sirius.adapter.v1",
     language: "typescript",
-    version: "0.1.0",
+    version: ADAPTER_VERSION,
     detect_files: ["tsconfig.json"],
     detect_extensions: [".ts", ".tsx", ".mts", ".cts"],
     capabilities: ["sigs", "lookup", "trust", "holes", "check", "impact"],
@@ -268,5 +277,5 @@ test("cli NDJSON handshake via dist/cli.js", () => {
   const line = proc.stdout.trim().split("\n").pop();
   const parsed = JSON.parse(line ?? "{}");
   assert.equal(parsed.language, "typescript");
-  assert.equal(parsed.version, "0.1.0");
+  assert.equal(parsed.version, ADAPTER_VERSION);
 });

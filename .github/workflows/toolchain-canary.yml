@@ -1,0 +1,44 @@
+name: Toolchain Drift Canary
+
+on:
+  schedule:
+    - cron: "0 7 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  canary:
+    name: Rust beta + Go stable parser & test canary
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust beta toolchain
+        uses: dtolnay/rust-toolchain@beta
+        with:
+          components: clippy, rustfmt, rust-analyzer, rust-src
+
+      - name: Install latest stable Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache-dependency-path: go-helper/go.mod
+
+      - name: Record active toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+          rust-analyzer --version
+          go version
+
+      - name: Build and test Go helper
+        working-directory: go-helper
+        run: |
+          go test -v ./...
+          go build -o sirius-go-helper .
+
+      - name: Run Rust workspace tests against beta/stable toolchains
+        run: cargo test --workspace --locked

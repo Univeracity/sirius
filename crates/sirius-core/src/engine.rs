@@ -81,13 +81,19 @@ impl EngineError {
     }
 }
 
-fn semantic_error(default_code: &str, message: String) -> EngineError {
+fn semantic_error(language: &Language, default_code: &str, message: String) -> EngineError {
     if let Some(detail) = message.strip_prefix("workspace_unresolved: ") {
-        return EngineError::new(
-            "workspace_unresolved",
-            detail,
-            Some("Restore Cargo dependency resolution for the workspace and retry.".into()),
-        );
+        let hint = match language {
+            Language::Rust => Some(
+                "Restore Rust workspace resolution (Cargo dependencies / `rust-src`) and retry."
+                    .into(),
+            ),
+            Language::Go => None,
+            Language::External(name) => Some(format!(
+                "The {name} adapter could not resolve the workspace; fix its project configuration or dependencies and retry."
+            )),
+        };
+        return EngineError::new("workspace_unresolved", detail, hint);
     }
     EngineError::new(default_code, message, None)
 }
@@ -825,6 +831,32 @@ impl AdapterRef<'_> {
             Self::External(e) => &e.manifest.detect_extensions,
         }
     }
+
+    /// Built-in adapters implement every operation; external adapters only those
+    /// advertised in their handshake `capabilities`.
+    fn supports_op(&self, op: &str) -> bool {
+        match self {
+            Self::Builtin(_) => true,
+            Self::External(e) => e.supports(op),
+        }
+    }
+}
+
+/// Returns an `unsupported_operation` error when the caller explicitly selected a
+/// language (`--lang`) whose external adapter does not advertise `op`. Without an
+/// explicit language the adapter is skipped instead, so it never reports a false clean.
+fn unsupported_operation_error(lang: &Language, op: &str) -> EngineError {
+    EngineError::new(
+        "unsupported_operation",
+        format!(
+            "external adapter '{}' does not advertise the `{op}` capability",
+            lang.as_str()
+        ),
+        Some(format!(
+            "Run `sirius capabilities` or the adapter handshake to see supported operations; `{op}` cannot verify {} code.",
+            lang.as_str()
+        )),
+    )
 }
 
 fn collect_adapter_extensions(adapters: &[AdapterRef<'_>]) -> Vec<String> {
@@ -837,6 +869,192 @@ fn collect_adapter_extensions(adapters: &[AdapterRef<'_>]) -> Vec<String> {
         }
     }
     exts
+}
+
+fn is_known_source_extension(ext_lower: &str) -> bool {
+    matches!(
+        ext_lower,
+        // Systems / compiled
+        "rs"
+            | "go"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "hh"
+            | "hpp"
+            | "hxx"
+            | "m"
+            | "mm"
+            | "zig"
+            | "nim"
+            | "v"
+            | "odin"
+            | "swift"
+            | "kt"
+            | "kts"
+            | "java"
+            | "scala"
+            | "groovy"
+            | "cs"
+            | "fs"
+            | "fsx"
+            | "vb"
+            | "dart"
+            | "hs"
+            | "ml"
+            | "mli"
+            | "ex"
+            | "exs"
+            | "erl"
+            | "hrl"
+            | "clj"
+            | "cljs"
+            | "cljc"
+            | "gleam"
+            | "roc"
+            | "elm"
+            | "purs"
+            | "cr"
+            // Scripting / web / UI / shaders / IaC / IDL
+            | "py"
+            | "pyi"
+            | "pyw"
+            | "ts"
+            | "tsx"
+            | "mts"
+            | "cts"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "rb"
+            | "php"
+            | "pl"
+            | "pm"
+            | "lua"
+            | "r"
+            | "jl"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "nu"
+            | "ps1"
+            | "psm1"
+            | "qml"
+            | "vue"
+            | "svelte"
+            | "astro"
+            | "graphql"
+            | "gql"
+            | "proto"
+            | "thrift"
+            | "wgsl"
+            | "glsl"
+            | "hlsl"
+            | "metal"
+            | "nix"
+            | "tf"
+            | "hcl"
+            | "bzl"
+            | "star"
+            | "el"
+            | "vim"
+            | "sol"
+            | "move"
+            | "cairo"
+            | "awk"
+            | "sed"
+            | "tcl"
+            | "cmake"
+            | "mk"
+    )
+}
+
+/// A diff whose changed source files all fall outside active language coverage
+/// was not analyzed at all; report it as incomplete instead of a clean pass.
+fn zero_coverage_warning(cov: &crate::protocol::DiffLanguageCoverage) -> Option<String> {
+    if cov.analyzed_source_files > 0 || cov.unsupported_source_files == 0 {
+        return None;
+    }
+    let exts: Vec<String> = cov
+        .unsupported_by_extension
+        .iter()
+        .map(|(ext, n)| format!("{ext}={n}"))
+        .collect();
+    Some(format!(
+        "no changed source files matched active language adapters; {} changed source file(s) were not scanned ({})",
+        cov.unsupported_source_files,
+        exts.join(", ")
+    ))
+}
+
+fn compute_diff_language_coverage(
+    diff: &GitDiffSummary,
+    scopes: &[String],
+    checked_languages: &[Language],
+    adapters: &[AdapterRef<'_>],
+) -> crate::protocol::DiffLanguageCoverage {
+    let mut active_exts = BTreeSet::new();
+    if checked_languages.contains(&Language::Rust) {
+        active_exts.insert(".rs".to_string());
+    }
+    if checked_languages.contains(&Language::Go) {
+        active_exts.insert(".go".to_string());
+    }
+    for adapter in adapters {
+        let lang = adapter.as_adapter().language();
+        if checked_languages.contains(&lang) {
+            for ext in adapter.extra_diff_extensions() {
+                let lower = ext.to_ascii_lowercase();
+                if lower.starts_with('.') {
+                    active_exts.insert(lower);
+                } else if !lower.is_empty() {
+                    active_exts.insert(format!(".{lower}"));
+                }
+            }
+        }
+    }
+
+    let mut analyzed_source_files = 0usize;
+    let mut unsupported_source_files = 0usize;
+    let mut unsupported_by_extension: BTreeMap<String, usize> = BTreeMap::new();
+
+    for rel in &diff.changed_files {
+        if !scopes.is_empty() && !path_matches_scopes(rel, scopes) {
+            continue;
+        }
+        if diff.changed_symlinks.contains(rel) || diff.changed_submodules.contains(rel) {
+            continue;
+        }
+        if rel.split('/').any(|seg| {
+            matches!(
+                seg,
+                ".git" | ".sirius-artifacts" | "target" | "node_modules" | "vendor"
+            )
+        }) {
+            continue;
+        }
+        let Some(ext) = Path::new(rel).extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let ext_lower = ext.to_ascii_lowercase();
+        let dotted = format!(".{ext_lower}");
+        if active_exts.contains(&dotted) {
+            analyzed_source_files += 1;
+        } else if is_known_source_extension(&ext_lower) {
+            unsupported_source_files += 1;
+            *unsupported_by_extension.entry(dotted).or_insert(0) += 1;
+        }
+    }
+
+    crate::protocol::DiffLanguageCoverage {
+        analyzed_source_files,
+        unsupported_source_files,
+        unsupported_by_extension,
+    }
 }
 
 /// Shared execution engine powering both `sirius` CLI and `sirius-mcp` in-process,
@@ -1143,11 +1361,14 @@ impl SiriusEngine {
         let mut targets = Vec::new();
         for adapter in self.select_adapters(ws, config, lang)? {
             Self::verify_workspace_integrity(ws)?;
+            let adapter_lang = adapter.as_adapter().language();
             targets.extend(
                 adapter
                     .as_adapter()
                     .resolve_qualified_lookup(ws, opts, query)
-                    .map_err(|err| semantic_error("symbol_resolution_failed", err))?,
+                    .map_err(|err| {
+                        semantic_error(&adapter_lang, "symbol_resolution_failed", err)
+                    })?,
             );
         }
         Self::verify_workspace_integrity(ws)?;
@@ -1621,7 +1842,7 @@ impl SiriusEngine {
                 let res = adapter
                     .as_adapter()
                     .analyze_impact(&ws, &top.symbol, req.strict_provenance)
-                    .map_err(|err| semantic_error("impact_failed", err))?;
+                    .map_err(|err| semantic_error(&top.symbol.language, "impact_failed", err))?;
                 Self::verify_workspace_integrity(&ws)?;
 
                 let total_references = res.references.len();
@@ -1740,6 +1961,12 @@ impl SiriusEngine {
         for adapter in adapters {
             let adapter_lang = adapter.as_adapter().language();
             if !Self::should_run_adapter(&ws, &adapter_lang, req.lang.is_some()) {
+                continue;
+            }
+            if !adapter.supports_op("check") {
+                if req.lang.is_some() {
+                    return Err(unsupported_operation_error(&adapter_lang, "check"));
+                }
                 continue;
             }
             checked_languages.push(adapter_lang);
@@ -2077,8 +2304,18 @@ impl SiriusEngine {
 
         let mut added_count = 0usize;
         let mut existing_count = 0usize;
+        let mut diff_coverage = None;
 
         if let Some(diff_summary) = diff_summary {
+            diff_coverage = Some(compute_diff_language_coverage(
+                &diff_summary,
+                &scopes,
+                &checked_languages,
+                &adapters,
+            ));
+            if let Some(w) = diff_coverage.as_ref().and_then(zero_coverage_warning) {
+                warnings.push(w);
+            }
             let default_lang = checked_languages.first().cloned().unwrap_or(Language::Rust);
             collect_diff_unscanned_hazards(
                 &ws,
@@ -2136,6 +2373,7 @@ impl SiriusEngine {
             ok: !gate_failed,
             contract: PROTOCOL_VERSION.to_string(),
             root: ws.root.display().to_string(),
+            languages: checked_languages,
             diff_only: req.diff_only,
             added_count,
             existing_count,
@@ -2145,6 +2383,7 @@ impl SiriusEngine {
             budget_tokens: req.budget,
             findings: Vec::new(),
             omissions: Vec::new(),
+            diff_coverage,
             incomplete,
             skipped_symlinks,
             excluded_dirs_with_sources,
@@ -2249,7 +2488,7 @@ impl SiriusEngine {
         let res = adapter
             .as_adapter()
             .analyze_impact(&ws, &target, req.strict_provenance)
-            .map_err(|err| semantic_error("impact_failed", err))?;
+            .map_err(|err| semantic_error(&target.language, "impact_failed", err))?;
 
         let total_references = res.references.len();
         let mut affected_files_set = BTreeSet::new();
@@ -2530,6 +2769,12 @@ impl SiriusEngine {
             if !Self::should_run_adapter(&ws, &adapter_lang, req.lang.is_some()) {
                 continue;
             }
+            if !adapter.supports_op("test") {
+                if req.lang.is_some() {
+                    return Err(unsupported_operation_error(&adapter_lang, "test"));
+                }
+                continue;
+            }
             checked_languages.push(adapter_lang);
             let out = adapter
                 .as_adapter()
@@ -2738,9 +2983,15 @@ impl SiriusEngine {
         };
         let mut findings = Vec::new();
         let mut checked_languages = Vec::new();
-        for adapter in adapters {
+        for adapter in &adapters {
             let adapter_lang = adapter.as_adapter().language();
             if !Self::should_run_adapter(&ws, &adapter_lang, req.lang.is_some()) {
+                continue;
+            }
+            if !adapter.supports_op("profile") {
+                if req.lang.is_some() {
+                    return Err(unsupported_operation_error(&adapter_lang, "profile"));
+                }
                 continue;
             }
             Self::verify_workspace_integrity(&ws)?;
@@ -2889,7 +3140,7 @@ impl SiriusEngine {
         let mut changed_unscanned_set = BTreeSet::new();
         let mut checked_languages = Vec::new();
 
-        for adapter in adapters {
+        for adapter in &adapters {
             let adapter_lang = adapter.as_adapter().language();
             if !Self::should_run_adapter(&ws, &adapter_lang, req.lang.is_some()) {
                 continue;
@@ -2935,6 +3186,7 @@ impl SiriusEngine {
         }
 
         let mut diff_scoped = false;
+        let mut diff_coverage = None;
         let mut added_hazard_count = 0usize;
         let mut existing_hazard_count = 0usize;
         let mut existing_profile_violation_count = 0usize;
@@ -2942,6 +3194,15 @@ impl SiriusEngine {
 
         if let Some(diff_summary) = diff_summary {
             diff_scoped = true;
+            diff_coverage = Some(compute_diff_language_coverage(
+                &diff_summary,
+                &req_scopes,
+                &checked_languages,
+                &adapters,
+            ));
+            if let Some(w) = diff_coverage.as_ref().and_then(zero_coverage_warning) {
+                warnings.push(w);
+            }
             let default_lang = checked_languages.first().cloned().unwrap_or(Language::Rust);
             collect_diff_unscanned_hazards(
                 &ws,
@@ -3065,6 +3326,7 @@ impl SiriusEngine {
             hole_count,
             existing_hole_count,
             holes,
+            diff_coverage,
             incomplete,
             skipped_symlinks,
             excluded_dirs_with_sources,
@@ -3215,5 +3477,48 @@ mod tests {
         assert_eq!(err.code, "adapter_unavailable");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn semantic_error_uses_language_aware_workspace_unresolved_hints() {
+        let rust_err = semantic_error(
+            &Language::Rust,
+            "impact_failed",
+            "workspace_unresolved: missing crate".to_string(),
+        );
+        assert_eq!(rust_err.code, "workspace_unresolved");
+        assert_eq!(rust_err.message, "missing crate");
+        assert!(rust_err
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("Cargo") && h.contains("rust-src")));
+
+        let go_err = semantic_error(
+            &Language::Go,
+            "impact_failed",
+            "workspace_unresolved: unexpected".to_string(),
+        );
+        assert_eq!(go_err.code, "workspace_unresolved");
+        assert!(go_err.hint.is_none());
+
+        let ts_err = semantic_error(
+            &Language::External("typescript".to_string()),
+            "impact_failed",
+            "workspace_unresolved: cannot resolve tsconfig extends".to_string(),
+        );
+        assert_eq!(ts_err.code, "workspace_unresolved");
+        assert_eq!(ts_err.message, "cannot resolve tsconfig extends");
+        assert_eq!(
+            ts_err.hint.as_deref(),
+            Some("The typescript adapter could not resolve the workspace; fix its project configuration or dependencies and retry.")
+        );
+
+        let other = semantic_error(
+            &Language::External("typescript".to_string()),
+            "impact_failed",
+            "timed out".to_string(),
+        );
+        assert_eq!(other.code, "impact_failed");
+        assert!(other.hint.is_none());
     }
 }
