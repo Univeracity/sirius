@@ -552,13 +552,9 @@ function isDeclarationNameIdentifier(
   return false;
 }
 
-function isReExportSpecifierIdentifier(
-  node: ts.Identifier,
-  targetCanon: ts.Symbol,
-  checker: ts.TypeChecker,
-): boolean {
+function isRenamedExportAliasIdentifier(node: ts.Identifier): boolean {
   const parent = node.parent;
-  if (!ts.isExportSpecifier(parent)) {
+  if (!parent || !ts.isExportSpecifier(parent)) {
     return false;
   }
   const named = parent.parent;
@@ -566,44 +562,10 @@ function isReExportSpecifierIdentifier(
     return false;
   }
   const exportDecl = named.parent;
-  if (
-    !exportDecl ||
-    !ts.isExportDeclaration(exportDecl) ||
-    !exportDecl.moduleSpecifier
-  ) {
+  if (!exportDecl || !ts.isExportDeclaration(exportDecl)) {
     return false;
   }
-  if (parent.propertyName !== node && parent.name !== node) {
-    return false;
-  }
-  if (parent.propertyName && node === parent.name) {
-    return true;
-  }
-  if (parent.propertyName === node) {
-    return true;
-  }
-  const bound = parent.propertyName ?? parent.name;
-  const sym = checker.getSymbolAtLocation(bound);
-  if (!sym) {
-    return false;
-  }
-  let resolved = sym;
-  if (sym.flags & ts.SymbolFlags.Alias) {
-    try {
-      resolved = checker.getAliasedSymbol(sym);
-    } catch {
-      return false;
-    }
-  }
-  const targetDecl = targetCanon.declarations?.[0];
-  const resolvedDecl = resolved.declarations?.[0];
-  if (!targetDecl || !resolvedDecl) {
-    return false;
-  }
-  return (
-    targetDecl.getSourceFile() === resolvedDecl.getSourceFile() &&
-    targetDecl.getStart() === resolvedDecl.getStart()
-  );
+  return Boolean(parent.propertyName && node === parent.name);
 }
 
 function shouldEmitUsageReference(
@@ -618,15 +580,16 @@ function shouldEmitUsageReference(
   if (!sf) {
     return true;
   }
+  // Ensure parent pointers are bound on SourceFiles created with setParentNodes=false.
+  program.getTypeChecker();
   const token = tokenAtPosition(sf, ref.textSpan.start);
   if (!ts.isIdentifier(token)) {
     return true;
   }
-  const checker = program.getTypeChecker();
   if (isDeclarationNameIdentifier(token, targetCanon)) {
     return false;
   }
-  if (isReExportSpecifierIdentifier(token, targetCanon, checker)) {
+  if (isRenamedExportAliasIdentifier(token)) {
     return false;
   }
   return true;
@@ -675,7 +638,7 @@ function collectUsageRefsForTargetSymbol(
           decl &&
           (defKeys.has(declKey) || defKeys.has(declRelKey)) &&
           !isDeclarationNameIdentifier(node, targetCanon) &&
-          !isReExportSpecifierIdentifier(node, targetCanon, checker)
+          !isRenamedExportAliasIdentifier(node)
         ) {
           out.push({
             fileName: sf.fileName,

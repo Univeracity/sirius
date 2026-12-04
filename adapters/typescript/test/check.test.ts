@@ -479,6 +479,17 @@ test("readFileConfined serves bundled lib and rejects outside workspace", () => 
       undefined,
       "outside workspace .ts must not be readable",
     );
+    const outsideBase = path.basename(outsideBadTs);
+    assert.equal(
+      readFileConfined(dir, `src/../../${outsideBase}`, opts, state),
+      undefined,
+      "unnormalized relative traversal via internal .. must be rejected",
+    );
+    assert.equal(
+      readFileConfined(dir, `../${outsideBase}`, opts, state),
+      undefined,
+      "leading relative traversal must be rejected",
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     try {
@@ -583,6 +594,7 @@ test("two-hop node_modules symlink cannot pull outside via triple-slash", () => 
 
 test("check diagnostics never expose virtual TypeScript workspace root", () => {
   const dir = mkWorkspace();
+  const prev = process.cwd();
   try {
     process.chdir(dir);
     write(
@@ -595,7 +607,7 @@ test("check diagnostics never expose virtual TypeScript workspace root", () => {
     const blob = `${out.raw_log}\n${out.diagnostics.map((d) => `${d.file ?? ""}:${d.message}`).join("\n")}`;
     assert.ok(!blob.includes("/__sirius_ws__/"));
   } finally {
-    process.chdir(os.tmpdir());
+    process.chdir(prev);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

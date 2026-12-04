@@ -270,14 +270,19 @@ function workspaceRelSegmentsFromPath(
   if (rel !== null) {
     return rel.split("/").filter(Boolean);
   }
-  const norm = pathArg.replace(/\\/g, "/");
-  if (!path.isAbsolute(norm) && !relEscapesWorkspace(norm)) {
-    return norm.split("/").filter(Boolean);
+  const raw = pathArg.replace(/\\/g, "/");
+  if (!path.isAbsolute(raw)) {
+    const normalized = path.posix.normalize(raw);
+    if (relEscapesWorkspace(normalized)) {
+      return null;
+    }
+    const segs = normalized.split("/").filter((s) => s !== "" && s !== ".");
+    if (segs.some((s) => s === "..")) {
+      return null;
+    }
+    return segs;
   }
-  const fsRel = workspaceRelFromFsAbs(
-    root,
-    path.isAbsolute(pathArg) ? pathArg : joinUnderRoot(root, pathArg),
-  );
+  const fsRel = workspaceRelFromFsAbs(root, pathArg);
   return fsRel ? fsRel.split("/").filter(Boolean) : null;
 }
 

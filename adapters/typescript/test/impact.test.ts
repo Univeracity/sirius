@@ -355,7 +355,7 @@ test("unused exported symbol returns ok with empty references", () => {
   }
 });
 
-test("renamed re-export does not duplicate references on the same line", () => {
+test("renamed re-export keeps propertyName reference and skips alias duplicate", () => {
   const dir = mkWorkspace();
   try {
     write(
@@ -371,6 +371,16 @@ test("renamed re-export does not duplicate references on the same line", () => {
     );
     write(
       dir,
+      "src/plain.ts",
+      'export { sharedPing } from "./shared.js";\n',
+    );
+    write(
+      dir,
+      "src/local.ts",
+      'import { sharedPing } from "./shared.js";\nexport { sharedPing as localPing };\n',
+    );
+    write(
+      dir,
       "src/consumer.ts",
       `import { ping } from "./index.js";
 export function usePing(): void { ping(); }
@@ -382,14 +392,36 @@ export function usePing(): void { ping(); }
     });
     assert.equal(out.ok, true);
     if (!out.ok) return;
-    const onExportLine = out.references.filter(
+    const renamedBarrel = out.references.filter(
       (r) => r.file === "src/index.ts",
     );
     assert.equal(
-      onExportLine.length,
-      0,
-      "re-export line must not emit duplicate or alias references",
+      renamedBarrel.length,
+      1,
+      "renamed re-export must emit exactly 1 reference (propertyName)",
     );
+    assert.equal(renamedBarrel[0]?.column, 10);
+
+    const plainBarrel = out.references.filter(
+      (r) => r.file === "src/plain.ts",
+    );
+    assert.equal(
+      plainBarrel.length,
+      1,
+      "unrenamed re-export must emit 1 reference",
+    );
+
+    const localExport = out.references.filter(
+      (r) => r.file === "src/local.ts",
+    );
+    assert.equal(
+      localExport.length,
+      1,
+      "local renamed export must emit exactly 1 reference (propertyName, not alias)",
+    );
+    assert.equal(localExport[0]?.line, 2);
+    assert.equal(localExport[0]?.column, 10);
+
     assert.ok(out.references.some((r) => r.file === "src/consumer.ts"));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
