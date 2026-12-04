@@ -17,6 +17,7 @@ version = "0.2.3"
 edition = "2021"
 rust-version = "1.80"
 license = "Apache-2.0"
+homepage = "https://univeracity.com/sirius/"
 repository = "https://github.com/Univeracity/sirius"
 readme = "README.md"
 keywords = ["rust", "go", "typescript", "mcp", "coding-agent"]

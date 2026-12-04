@@ -20,6 +20,7 @@
 </p>
 
 <p align="center">
+  <a href="https://univeracity.com/sirius/">Website</a> ·
   <a href="#try-sirius">Try Sirius</a> ·
   <a href="#what-it-looks-like">Examples</a> ·
   <a href="#use-sirius-in-a-repository">Commands</a> ·
@@ -258,5 +259,5 @@ Sirius is licensed under [Apache License 2.0](LICENSE). Attribution notices are 
 ---
 
 <p align="center">
-  A <a href="https://univeracity.com">Univeracity</a> project
+  <a href="https://univeracity.com/sirius/">univeracity.com/sirius</a> · A <a href="https://univeracity.com">Univeracity</a> project
 </p>
