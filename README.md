@@ -239,6 +239,7 @@ On one Cobra caller lookup, Codex CLI with Sirius used **28.7% fewer median tota
 - **External coverage.** Sirius produced budgeted API maps on ten pinned Rust and Go repositories. The expanded tests include exact reference comparisons on Tokio and clap, compiler-verified lookup on chi, and a package-scoped Prometheus check. [Repository evidence](eval/external-2026-12/expansion.md)
 - **Go edit and verification.** Both arms passed the independent grader on the Codex `mcp-go` task. Sirius CLI used about 10% fewer total tokens and 16 tool calls versus 20 for the raw shell. Each arm ran once. [Cross-file lookup and MCP evaluation](docs/gate4-crossfile-and-mcp-eval.md)
 - **API maps.** With a budget of 1,200, the estimated token count of a `sigs` result ranged from 417 to 489 across four pinned Rust and Go repositories. These are estimates for the selected API entries. [Output sizes and latency](docs/gate2-external-benchmark.md#part-a--deterministic-context--latency-across-4-external-agentic-repos-685783-loc)
+- **Compact `sigs` packing (`v0.2.0` → `v0.3.0`).** On pinned ripgrep, `crates/searcher`, and Cobra checkouts at a 3,000-token budget, `v0.3.0` `sigs --compact` returned 84, 82, and 89 signatures in 11.6–11.7 KB versus 25, 30, and 34 in 14.4–15.3 KB from `v0.2.0` (**3.3–4.2×** more signatures per byte, deterministic across 84 successful runs with zero signature or doc mismatches). [Packing benchmark and run data](eval/sigs-2026-12/README.md)
 - **MCP overhead.** All six live MCP runs in the cross-file comparison passed the independent grader. The 11 tool schemas added about 2.5k–3.5k prompt tokens per turn in that setup, mostly served from cache. For short lookups with shell access, the CLI used fewer total input tokens in these runs. [MCP comparison](docs/gate4-crossfile-and-mcp-eval.md)
 - **Small edits and longer sessions.** On 50–130 line fixtures both arms already passed on the first attempt. Additional Sirius calls raised token usage by about 9–10%. Multi-turn and greenfield results varied by task, model, and turn. [Small-fixture comparison](docs/gate1-and-phase2-report.md) · [Multi-turn and greenfield comparison](docs/gate3-multiturn-and-greenfield.md)
 
@@ -277,5 +278,6 @@ Sirius is licensed under [Apache License 2.0](LICENSE). Attribution notices are 
 ---
 
 <p align="center">
-  <a href="https://univeracity.com/sirius/">univeracity.com/sirius</a> · A <a href="https://univeracity.com">Univeracity</a> project
+  A <a href="https://univeracity.com">Univeracity</a> project ·
+  <a href="https://univeracity.com/sirius/">univeracity.com/sirius</a>
 </p>
