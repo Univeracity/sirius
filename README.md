@@ -14,7 +14,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="Apache-2.0 license" src="https://img.shields.io/badge/license-Apache--2.0-0369A1?labelColor=0B1020"></a>
   <a href="https://github.com/Univeracity/sirius/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/Univeracity/sirius/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://crates.io/crates/sirius-cli"><img alt="Version 0.3.0" src="https://img.shields.io/badge/version-0.3.0-0369A1?labelColor=0B1020"></a>
+  <a href="https://crates.io/crates/sirius-cli"><img alt="Version 0.3.1" src="https://img.shields.io/badge/version-0.3.1-0369A1?labelColor=0B1020"></a>
   <a href="#connect-a-coding-agent"><img alt="MCP 2026-07-28" src="https://img.shields.io/badge/MCP-2026--07--28-0369A1?labelColor=0B1020"></a>
   <a href="CHANGELOG.md"><img alt="Status: Alpha" src="https://img.shields.io/badge/status-alpha-5CE1FF?labelColor=0B1020"></a>
 </p>
@@ -203,7 +203,7 @@ Use [the GitHub Action](.github/actions/sirius-review/action.yml) to put finding
 <details>
 <summary>GitHub Actions example and trust boundaries</summary>
 
-In a `pull_request` workflow, check out enough history to resolve the PR base. Pin the action and CLI install to a release tag (such as `v0.3.0`) or commit SHA from `Univeracity/sirius`:
+In a `pull_request` workflow, check out enough history to resolve the PR base. Pin the action and CLI install to a release tag (such as `v0.3.1`) or commit SHA from `Univeracity/sirius`:
 
 ```yaml
 - uses: actions/checkout@v7
@@ -211,10 +211,10 @@ In a `pull_request` workflow, check out enough history to resolve the PR base. P
     fetch-depth: 0
 
 - name: Install Sirius
-  run: cargo install --locked --git https://github.com/Univeracity/sirius --tag v0.3.0 sirius-cli
+  run: cargo install --locked --git https://github.com/Univeracity/sirius --tag v0.3.1 sirius-cli
 
 - name: Review pull request
-  uses: Univeracity/sirius/.github/actions/sirius-review@v0.3.0
+  uses: Univeracity/sirius/.github/actions/sirius-review@v0.3.1
   with:
     base-ref: ${{ github.event.pull_request.base.sha }}
     fail-on-holes: "true"

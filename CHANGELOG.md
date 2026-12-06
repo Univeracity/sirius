@@ -2,6 +2,16 @@
 
 All notable changes to Sirius are documented in this file.
 
+## [0.3.1] - 2026-12-06
+
+### Fixed
+- **TypeScript adapter cross-package `pathsBasePath` resolution:** `withWorkspacePackagePaths` now preserves a package's own `baseUrl` / `pathsBasePath` and explicit `paths` entries instead of overriding `baseUrl` with the workspace root, fixing silent zero-reference `impact` results across `pnpm` workspace subpath re-exports.
+- **TypeScript adapter root solution-style `impact`:** `impact` now expands solution-style nearest `tsconfig.json` files (`files: []` + `references`) before checking target-file membership, resolving targets under root solution references while still failing closed on excluded files.
+- **TypeScript adapter bare package `extends` & `pnpm` workspaces:** Bare package `extends` (such as `@sindresorhus/tsconfig` and `@modelcontextprotocol/tsconfig`) now follows TypeScript's `package.json` `exports` → `tsconfig` → direct file precedence (including string shorthand `"exports": "./tsconfig.json"`), and `pnpm-workspace.yaml` monorepos without a root `tsconfig.json` now discover workspace package tsconfigs automatically.
+
+### Changed
+- **TypeScript adapter bundled compiler:** Upgraded pinned bundled `typescript` in `sirius-typescript` from `5.7.2` to `5.9.3` (supporting TS 5.8/5.9 compiler options such as `erasableSyntaxOnly` and `module: "node20"`).
+
 ## [0.3.0] - 2026-12-04
 
 ### Added

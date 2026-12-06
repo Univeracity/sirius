@@ -90,23 +90,40 @@ export function withWorkspacePackagePaths(
     return options;
   }
   const rootAbs = workspaceRootAbs(root);
+  // `pathsBasePath` is a TypeScript internal option (pinned by impact.test.ts under TS 5.9.3).
+  const rawPathsBase = (options as { pathsBasePath?: unknown }).pathsBasePath;
+  const existingPathsBase =
+    (typeof options.baseUrl === "string" && options.baseUrl.length > 0
+      ? options.baseUrl
+      : undefined) ??
+    (typeof rawPathsBase === "string" && rawPathsBase.length > 0
+      ? rawPathsBase
+      : undefined);
+  const pathsBase = existingPathsBase ?? rootAbs;
   const paths: Record<string, string[]> = {
     ...((options.paths ?? {}) as Record<string, string[]>),
   };
   for (const [pkg, target] of resolutions) {
-    let rel: string;
+    if (Object.prototype.hasOwnProperty.call(paths, pkg)) {
+      continue;
+    }
+    let targetAbs: string;
     if (path.isAbsolute(target)) {
       const fromFs = workspaceRelFromFsAbs(root, target);
-      rel = fromFs ?? target.replace(/\\/g, "/");
+      targetAbs = fromFs ? typescriptPathFromRel(root, fromFs) : target;
     } else {
-      rel = target.replace(/\\/g, "/");
+      targetAbs = typescriptPathFromRel(root, target);
+    }
+    let rel = path.relative(pathsBase, targetAbs).replace(/\\/g, "/");
+    if (!rel.startsWith(".")) {
+      rel = `./${rel}`;
     }
     paths[pkg] = [rel];
   }
   const next: ts.CompilerOptions = {
     ...options,
     paths,
-    baseUrl: options.baseUrl ?? rootAbs,
+    ...(existingPathsBase ? {} : { pathsBasePath: rootAbs }),
   };
   if (!next.allowImportingTsExtensions) {
     const needsTs = [...resolutions.values()].some((p) => /\.tsx?$/i.test(p));

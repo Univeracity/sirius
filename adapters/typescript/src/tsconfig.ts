@@ -126,35 +126,12 @@ function readPackageJsonText(root: string, pkgRel: string): string {
   return readStrictConfigText(root, pkgRel);
 }
 
-function normalizeExtendsTarget(extendsRef: string): string {
-  const norm = extendsRef.replace(/\\/g, "/");
-  return norm.endsWith(".json") ? norm : `${norm}.json`;
-}
-
 function tsconfigCandidateRels(baseRel: string): string[] {
   const norm = baseRel.replace(/\\/g, "/");
-  const withJson = normalizeExtendsTarget(norm);
-  const out = [withJson];
-  if (!withJson.endsWith("/tsconfig.json")) {
-    out.push(
-      withJson.endsWith(".json")
-        ? withJson.replace(/\.json$/, "/tsconfig.json")
-        : `${withJson.replace(/\.json$/, "")}/tsconfig.json`,
-    );
+  if (norm.endsWith(".json")) {
+    return [norm];
   }
-  return [...new Set(out)];
-}
-
-function confinedTsconfigReadable(root: string, configRel: string): boolean {
-  if (confinedConfigExists(root, configRel)) {
-    return true;
-  }
-  for (const cand of tsconfigCandidateRels(configRel)) {
-    if (cand !== configRel && confinedConfigExists(root, cand)) {
-      return true;
-    }
-  }
-  return false;
+  return [...new Set([`${norm}.json`, `${norm}/tsconfig.json`])];
 }
 
 function firstExistingTsconfigRel(
@@ -176,11 +153,15 @@ function exportTargetToRel(
   pkgRootRel: string,
 ): string[] {
   if (typeof exportValue === "string") {
-    const t = exportValue.trim().replace(/^\.\//, "");
+    const t = exportValue.trim();
     if (!t) {
       return [];
     }
-    return [`${pkgRootRel}/${t}`.replace(/\/+/g, "/")];
+    try {
+      return [resolveRelFromDir(pkgRootRel, t)];
+    } catch {
+      return [];
+    }
   }
   if (
     exportValue &&
@@ -200,7 +181,7 @@ function exportTargetToRel(
   return [];
 }
 
-function resolveExtendsViaPackageExports(
+function resolveExtendsViaPackageJson(
   root: string,
   pkgRootRel: string,
   subpath: string,
@@ -223,13 +204,27 @@ function resolveExtendsViaPackageExports(
     return undefined;
   }
   const exports = data.exports;
-  const keys = [
-    `./${subpath}`,
-    `./${subpath}.json`,
-    `./${subpath}/tsconfig.json`,
-  ];
   const candidates: string[] = [];
-  if (exports && typeof exports === "object" && !Array.isArray(exports)) {
+  if (!subpath) {
+    if (typeof exports === "string") {
+      candidates.push(...exportTargetToRel(exports, pkgRootRel));
+    } else if (exports && typeof exports === "object" && !Array.isArray(exports)) {
+      const map = exports as Record<string, unknown>;
+      if (map["."] !== undefined) {
+        candidates.push(...exportTargetToRel(map["."], pkgRootRel));
+      } else {
+        candidates.push(...exportTargetToRel(map, pkgRootRel));
+      }
+    }
+    if (typeof data.tsconfig === "string" && data.tsconfig.trim()) {
+      candidates.push(...exportTargetToRel(data.tsconfig, pkgRootRel));
+    }
+  } else if (exports && typeof exports === "object" && !Array.isArray(exports)) {
+    const keys = [
+      `./${subpath}`,
+      `./${subpath}.json`,
+      `./${subpath}/tsconfig.json`,
+    ];
     const map = exports as Record<string, unknown>;
     for (const key of keys) {
       const hit = map[key];
@@ -253,14 +248,10 @@ function resolveExtendsRel(
   extendsField: string,
 ): string {
   const configDirRel = posixDir(configRel);
-  let extendsRel = normalizeExtendsTarget(
-    resolveRelFromDir(configDirRel, extendsField),
-  );
-  if (confinedTsconfigReadable(root, extendsRel)) {
-    return (
-      firstExistingTsconfigRel(root, [extendsRel]) ??
-      extendsRel
-    );
+  const resolvedBase = resolveRelFromDir(configDirRel, extendsField);
+  const foundLocal = firstExistingTsconfigRel(root, [resolvedBase]);
+  if (foundLocal) {
+    return foundLocal;
   }
   if (!extendsField.startsWith(".") && !extendsField.startsWith("/")) {
     let pkgName = extendsField;
@@ -288,6 +279,17 @@ function resolveExtendsRel(
         : `node_modules/${pkgName}`,
       `node_modules/${pkgName}`,
     ];
+    // Match TypeScript's package extends precedence: package.json `exports` / `tsconfig` before direct paths.
+    for (const pkgRoot of nmRoots) {
+      const viaPkgJson = resolveExtendsViaPackageJson(
+        root,
+        pkgRoot,
+        subpath,
+      );
+      if (viaPkgJson) {
+        return viaPkgJson;
+      }
+    }
     const directBases = [
       ...nmRoots.map((pkgRoot) =>
         subpath ? `${pkgRoot}/${subpath}` : pkgRoot,
@@ -299,18 +301,6 @@ function resolveExtendsRel(
     const foundDirect = firstExistingTsconfigRel(root, directBases);
     if (foundDirect) {
       return foundDirect;
-    }
-    for (const pkgRoot of nmRoots) {
-      if (subpath) {
-        const viaExports = resolveExtendsViaPackageExports(
-          root,
-          pkgRoot,
-          subpath,
-        );
-        if (viaExports) {
-          return viaExports;
-        }
-      }
     }
   }
   throw new Error(`cannot resolve ${extendsField}`);
@@ -534,12 +524,31 @@ function dedupeSort(items: string[]): string[] {
   return [...new Set(items)].sort((a, b) => a.localeCompare(b));
 }
 
+function hasPnpmWorkspace(root: string): boolean {
+  if (!confinedRegularFileExists(root, "pnpm-workspace.yaml")) {
+    return false;
+  }
+  try {
+    const abs = joinUnderRoot(root, "pnpm-workspace.yaml");
+    const st = fs.lstatSync(abs);
+    if (!st.isFile() || st.isSymbolicLink()) {
+      return false;
+    }
+    const text = readRegularFileUtf8(abs);
+    return /^\s*packages\s*:/m.test(text);
+  } catch {
+    return false;
+  }
+}
+
 function hasNpmWorkspaces(root: string): boolean {
+  if (hasPnpmWorkspace(root)) {
+    return true;
+  }
   if (!confinedRegularFileExists(root, "package.json")) {
     return false;
   }
   try {
-    const abs = joinUnderRoot(root, "package.json");
     const text = readPackageJsonText(root, "package.json");
     const pkg = parsePackageJsonObject(text, "package.json") as {
       workspaces?: unknown;
@@ -643,7 +652,7 @@ export function findNearestTsconfig(
   };
 }
 
-function expandEntryTarget(root: string, configRel: string): string[] {
+export function expandEntryTarget(root: string, configRel: string): string[] {
   try {
     readConfinedConfigText(root, configRel);
   } catch (exc) {

@@ -19,6 +19,7 @@ import {
 } from "./host.js";
 import {
   buildWorkspaceModuleResolutions,
+  expandEntryTarget,
   findNearestTsconfig,
   resolveTsconfigTargets,
 } from "./tsconfig.js";
@@ -943,20 +944,37 @@ export function runImpact(options: RunImpactOptions): ImpactResult {
     options.target.file,
   );
 
+  const owningTargets = new Set<string>();
   if (owningTsconfig) {
-    const owningParsed = parseConfigTarget(
-      options.root,
-      owningTsconfig,
-      hostState,
-    );
-    if (
-      !("error" in owningParsed) &&
-      !parsedIncludesTargetFile(
+    let expandedOwning: string[];
+    try {
+      expandedOwning = expandEntryTarget(options.root, owningTsconfig);
+    } catch (exc) {
+      return unresolved(exc instanceof Error ? exc.message : String(exc));
+    }
+    let anyIncluded = false;
+    let parsedAny = false;
+    for (const candidateRel of expandedOwning) {
+      owningTargets.add(candidateRel);
+      const owningParsed = parseConfigTarget(
         options.root,
-        owningParsed.parsed,
-        options.target.file,
-      )
-    ) {
+        candidateRel,
+        hostState,
+      );
+      if (!("error" in owningParsed)) {
+        parsedAny = true;
+        if (
+          parsedIncludesTargetFile(
+            options.root,
+            owningParsed.parsed,
+            options.target.file,
+          )
+        ) {
+          anyIncluded = true;
+        }
+      }
+    }
+    if (parsedAny && !anyIncluded) {
       return unresolved(
         `target file is not part of any resolved TypeScript program: ${options.target.file}`,
       );
@@ -975,7 +993,13 @@ export function runImpact(options: RunImpactOptions): ImpactResult {
       return unresolved(`${targetRel}: ${parsedOrErr.error}`);
     }
     parsedByTarget.set(targetRel, parsedOrErr.parsed);
-    const isOwning = targetRel === owningTsconfig;
+    const isOwning =
+      owningTargets.has(targetRel) &&
+      parsedIncludesTargetFile(
+        options.root,
+        parsedOrErr.parsed,
+        options.target.file,
+      );
     if (
       isOwning ||
       programMightReferenceTarget(

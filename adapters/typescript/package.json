@@ -1,6 +1,6 @@
 {
   "name": "sirius-typescript",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "First-party TypeScript language adapter (sirius.adapter.v1) for Sirius compact code intelligence",
   "license": "Apache-2.0",
   "homepage": "https://univeracity.com/sirius/",
@@ -43,7 +43,7 @@
     "prepublishOnly": "npm test"
   },
   "dependencies": {
-    "typescript": "5.7.2"
+    "typescript": "5.9.3"
   },
   "devDependencies": {
     "@types/node": "22.10.1"

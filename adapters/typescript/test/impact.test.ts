@@ -648,3 +648,174 @@ test("root . cross-package renamed re-export impact reaches demo consumer", () =
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("impact resolves targets under root solution-style tsconfig references and fails closed on excluded files", () => {
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({
+        files: [],
+        references: [
+          { path: "./tsconfig.build.json" },
+          { path: "./tsconfig.spec.json" },
+        ],
+      }),
+    );
+    write(
+      dir,
+      "tsconfig.build.json",
+      JSON.stringify({
+        compilerOptions: { composite: true, strict: true, noEmit: false },
+        include: ["src/**/*.ts"],
+        exclude: ["src/**/*.test.ts", "src/excluded.ts"],
+      }),
+    );
+    write(
+      dir,
+      "tsconfig.spec.json",
+      JSON.stringify({
+        compilerOptions: { strict: true, noEmit: true },
+        include: ["src/**/*.ts"],
+        exclude: ["src/excluded.ts"],
+      }),
+    );
+    write(
+      dir,
+      "src/helper.ts",
+      "export function parseToken(raw: string): string { return raw.trim(); }\n",
+    );
+    write(
+      dir,
+      "src/consumer.ts",
+      'import { parseToken } from "./helper.js";\nexport function run(x: string): string { return parseToken(x); }\n',
+    );
+    write(
+      dir,
+      "src/helper.test.ts",
+      'import { parseToken } from "./helper.js";\nexport const tested = parseToken("hi");\n',
+    );
+    write(
+      dir,
+      "src/excluded.ts",
+      "export function orphan(): number { return 1; }\n",
+    );
+
+    const out = runImpact({
+      root: dir,
+      target: { name: "parseToken", file: "src/helper.ts", line: 1 },
+    });
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    assert.ok(out.references.some((r) => r.file === "src/consumer.ts"));
+    assert.ok(out.references.some((r) => r.file === "src/helper.test.ts" && r.is_test));
+
+    const excluded = runImpact({
+      root: dir,
+      target: { name: "orphan", file: "src/excluded.ts", line: 1 },
+    });
+    assert.equal(excluded.ok, false);
+    if (excluded.ok) return;
+    assert.match(excluded.message, /workspace_unresolved:/);
+    assert.match(excluded.message, /not part of any resolved TypeScript program/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("impact preserves package-relative pathsBasePath for pnpm workspace subpath re-exports", () => {
+  const dir = mkWorkspace();
+  try {
+    write(dir, "pnpm-workspace.yaml", "packages:\n  - packages/*\n");
+    write(dir, "package.json", JSON.stringify({ name: "mono", private: true }));
+    write(
+      dir,
+      "packages/core/package.json",
+      JSON.stringify({ name: "@fx/core", version: "0.0.0" }),
+    );
+    write(
+      dir,
+      "packages/core/tsconfig.json",
+      JSON.stringify({
+        compilerOptions: {
+          strict: true,
+          module: "ESNext",
+          moduleResolution: "Bundler",
+        },
+        include: ["src"],
+      }),
+    );
+    write(
+      dir,
+      "packages/core/src/constants.ts",
+      'export const META_KEY = "fx/meta";\n',
+    );
+    write(
+      dir,
+      "packages/core/src/internal.ts",
+      'export { META_KEY } from "./constants";\n',
+    );
+    write(
+      dir,
+      "packages/core/src/index.ts",
+      "export const PUBLIC_ONLY = true;\n",
+    );
+
+    write(
+      dir,
+      "packages/consumer/package.json",
+      JSON.stringify({
+        name: "@fx/consumer",
+        version: "0.0.0",
+        dependencies: { "@fx/core": "workspace:*" },
+      }),
+    );
+    fs.mkdirSync(path.join(dir, "packages/consumer/node_modules/@fx"), {
+      recursive: true,
+    });
+    fs.symlinkSync(
+      "../../../core",
+      path.join(dir, "packages/consumer/node_modules/@fx/core"),
+      "dir",
+    );
+    write(
+      dir,
+      "packages/consumer/tsconfig.json",
+      JSON.stringify({
+        compilerOptions: {
+          strict: true,
+          module: "ESNext",
+          moduleResolution: "Bundler",
+          paths: {
+            "@fx/core/internal": ["./node_modules/@fx/core/src/internal.ts"],
+          },
+        },
+        include: ["src"],
+      }),
+    );
+    write(
+      dir,
+      "packages/consumer/src/reexport.ts",
+      'export { META_KEY } from "@fx/core/internal";\n',
+    );
+    write(
+      dir,
+      "packages/consumer/src/use.ts",
+      'import { META_KEY } from "./reexport";\nexport const header = { [META_KEY]: "1" };\n',
+    );
+
+    const out = runImpact({
+      root: dir,
+      target: { name: "META_KEY", file: "packages/core/src/constants.ts", line: 1 },
+    });
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    assert.ok(
+      out.references.some((r) => r.file === "packages/consumer/src/use.ts"),
+      `expected consumer caller in references, got: ${JSON.stringify(out.references)}`,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

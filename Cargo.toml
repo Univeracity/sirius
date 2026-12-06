@@ -13,7 +13,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 rust-version = "1.80"
 license = "Apache-2.0"
@@ -34,6 +34,6 @@ sha2 = "0.10"
 syn = { version = "2", features = ["full", "parsing", "extra-traits", "visit"] }
 thiserror = "2"
 walkdir = "2"
-sirius-core = { version = "0.3.0", path = "crates/sirius-core" }
-sirius-rust = { version = "0.3.0", path = "crates/sirius-rust" }
-sirius-go = { version = "0.3.0", path = "crates/sirius-go" }
+sirius-core = { version = "0.3.1", path = "crates/sirius-core" }
+sirius-rust = { version = "0.3.1", path = "crates/sirius-rust" }
+sirius-go = { version = "0.3.1", path = "crates/sirius-go" }

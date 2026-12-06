@@ -494,3 +494,174 @@ test("root . resolves scoped @org/cfg/base extends via package exports", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("resolves bare scoped @org/tsconfig extends and string exports shorthand", () => {
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "node_modules/@org/tsconfig/package.json",
+      JSON.stringify({
+        name: "@org/tsconfig",
+        exports: "./tsconfig.json",
+      }),
+    );
+    write(
+      dir,
+      "node_modules/@org/tsconfig/tsconfig.json",
+      JSON.stringify({ compilerOptions: { strict: true } }),
+    );
+    write(
+      dir,
+      "node_modules/@org/custom/package.json",
+      JSON.stringify({
+        name: "@org/custom",
+        exports: "./configs/base.json",
+      }),
+    );
+    write(
+      dir,
+      "node_modules/@org/custom/configs/base.json",
+      JSON.stringify({ compilerOptions: { strict: true } }),
+    );
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({
+        extends: ["@org/tsconfig", "@org/custom"],
+        include: ["src"],
+      }),
+    );
+    write(dir, "src/a.ts", "export const a = 1;\n");
+    const out = resolveTsconfigTargets({ root: dir });
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    assert.deepEqual(out.selected_targets, ["tsconfig.json"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("rejects package exports string shorthand escaping workspace", () => {
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "node_modules/@org/evil/package.json",
+      JSON.stringify({
+        name: "@org/evil",
+        exports: "../../../../outside.json",
+      }),
+    );
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({ extends: "@org/evil", include: ["src"] }),
+    );
+    write(dir, "src/a.ts", "export const a = 1;\n");
+    const out = resolveTsconfigTargets({ root: dir });
+    assert.equal(out.ok, false);
+    if (out.ok) return;
+    assert.equal(out.reason, "unresolvable_extends");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pnpm-workspace.yaml discovers package tsconfigs when no root tsconfig exists", () => {
+  const dir = mkWorkspace();
+  try {
+    write(dir, "pnpm-workspace.yaml", "packages:\n  - packages/*\n");
+    write(dir, "package.json", JSON.stringify({ name: "root", private: true }));
+    write(
+      dir,
+      "packages/core/package.json",
+      JSON.stringify({ name: "@acme/core" }),
+    );
+    write(
+      dir,
+      "packages/core/tsconfig.json",
+      JSON.stringify({ include: ["src"] }),
+    );
+    write(
+      dir,
+      "packages/client/package.json",
+      JSON.stringify({ name: "@acme/client" }),
+    );
+    write(
+      dir,
+      "packages/client/tsconfig.json",
+      JSON.stringify({ include: ["src"] }),
+    );
+    const out = resolveTsconfigTargets({ root: dir });
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    assert.deepEqual(out.selected_targets, [
+      "packages/client/tsconfig.json",
+      "packages/core/tsconfig.json",
+    ]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("bare package extends prefers exports over tsconfig.json and honors package.json tsconfig field", () => {
+  const dir = mkWorkspace();
+  try {
+    // Package with BOTH exports -> ./exported.json (which extends a broken target) and a valid tsconfig.json:
+    // TypeScript resolves exports first, so our validator must follow ./exported.json, not tsconfig.json.
+    write(
+      dir,
+      "node_modules/@org/precedence/package.json",
+      JSON.stringify({
+        name: "@org/precedence",
+        exports: "./exported.json",
+      }),
+    );
+    write(
+      dir,
+      "node_modules/@org/precedence/tsconfig.json",
+      JSON.stringify({ compilerOptions: { strict: true } }),
+    );
+    write(
+      dir,
+      "node_modules/@org/precedence/exported.json",
+      JSON.stringify({ extends: "./missing-base.json" }),
+    );
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({ extends: "@org/precedence", include: ["src"] }),
+    );
+    write(dir, "src/a.ts", "export const a = 1;\n");
+    const precedenceOut = resolveTsconfigTargets({ root: dir });
+    assert.equal(precedenceOut.ok, false);
+    if (!precedenceOut.ok) {
+      assert.equal(precedenceOut.reason, "unresolvable_extends");
+    }
+
+    // Package relying on the package.json `tsconfig` field (no exports, no tsconfig.json at pkg root).
+    write(
+      dir,
+      "node_modules/@org/tsconfig-field/package.json",
+      JSON.stringify({
+        name: "@org/tsconfig-field",
+        tsconfig: "./custom/base.json",
+      }),
+    );
+    write(
+      dir,
+      "node_modules/@org/tsconfig-field/custom/base.json",
+      JSON.stringify({ compilerOptions: { strict: true } }),
+    );
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({ extends: "@org/tsconfig-field", include: ["src"] }),
+    );
+    const fieldOut = resolveTsconfigTargets({ root: dir });
+    assert.equal(fieldOut.ok, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
