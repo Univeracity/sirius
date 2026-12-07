@@ -26,6 +26,7 @@ Official brand marks for **Sirius** (`1A · Instrument Cut`, **3D Glass & Facete
 | `favicon.ico` | 16/32/48 ICO | Multi-resolution browser favicon |
 | `sirius-lockup-dark.svg` | 640×128 SVG | Adaptive README wordmark lockup for dark mode (path-outlined) |
 | `sirius-lockup-light.svg` | 640×128 SVG | Adaptive README wordmark lockup for light mode (path-outlined) |
+| `badge-{license,version,mcp,status}.svg` | 20px-tall SVGs | Static README header badges (avoids external badge proxy timeouts) |
 | `github-social-preview.png` | 1280×640 PNG | GitHub repository social preview (168px bottom overlay safe zone) |
 
 ## Setting the GitHub Social Preview

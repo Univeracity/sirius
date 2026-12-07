@@ -12,11 +12,11 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img alt="Apache-2.0 license" src="https://img.shields.io/badge/license-Apache--2.0-0369A1?labelColor=0B1020"></a>
+  <a href="LICENSE"><img alt="Apache-2.0 license" src="assets/badge-license.svg"></a>
   <a href="https://github.com/Univeracity/sirius/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/Univeracity/sirius/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://crates.io/crates/sirius-cli"><img alt="Version 0.3.2" src="https://img.shields.io/badge/version-0.3.2-0369A1?labelColor=0B1020"></a>
-  <a href="#connect-a-coding-agent"><img alt="MCP 2026-07-28" src="https://img.shields.io/badge/MCP-2026--07--28-0369A1?labelColor=0B1020"></a>
-  <a href="CHANGELOG.md"><img alt="Status: Alpha" src="https://img.shields.io/badge/status-alpha-5CE1FF?labelColor=0B1020"></a>
+  <a href="https://crates.io/crates/sirius-cli"><img alt="Version 0.3.2" src="assets/badge-version.svg"></a>
+  <a href="#connect-a-coding-agent"><img alt="MCP 2026-07-28" src="assets/badge-mcp.svg"></a>
+  <a href="CHANGELOG.md"><img alt="Status: Alpha" src="assets/badge-status.svg"></a>
 </p>
 
 <p align="center">
