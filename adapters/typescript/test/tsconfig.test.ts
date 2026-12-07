@@ -665,3 +665,27 @@ test("bare package extends prefers exports over tsconfig.json and honors package
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+test("bare extends never resolves to a file beside the config, as TypeScript", () => {
+  const dir = mkWorkspace();
+  try {
+    // A sibling `base.json` must not satisfy `extends: "base"`: TypeScript resolves
+    // a bare specifier only as a package, so the adapter must fail closed here.
+    write(dir, "base.json", JSON.stringify({ compilerOptions: { strict: true } }));
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({ extends: "base", include: ["src"] }),
+    );
+    write(dir, "src/a.ts", "export const a = 1;\n");
+    const out = resolveTsconfigTargets({ root: dir });
+    assert.equal(out.ok, false);
+    if (out.ok) return;
+    assert.match(out.message, /cannot resolve base/);
+
+    write(dir, "tsconfig.json", JSON.stringify({ extends: "./base", include: ["src"] }));
+    const relative = resolveTsconfigTargets({ root: dir });
+    assert.equal(relative.ok, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

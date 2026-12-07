@@ -815,6 +815,92 @@ test("impact preserves package-relative pathsBasePath for pnpm workspace subpath
       out.references.some((r) => r.file === "packages/consumer/src/use.ts"),
       `expected consumer caller in references, got: ${JSON.stringify(out.references)}`,
     );
+    assert.equal(
+      out.references.some(
+        (r) => r.file === "packages/core/src/constants.ts" && r.line === 1,
+      ),
+      false,
+      `definition line must never leak across multi-program monorepo runs, got: ${JSON.stringify(out.references)}`,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("impact omits definition site across multi-tsconfig programs that both load the target file", () => {
+  const dir = mkWorkspace();
+  try {
+    write(dir, "pnpm-workspace.yaml", "packages:\n  - packages/*\n");
+    write(dir, "package.json", JSON.stringify({ name: "mono", private: true }));
+    write(
+      dir,
+      "packages/core/package.json",
+      JSON.stringify({ name: "@fx/core", version: "0.0.0", exports: "./src/index.ts" }),
+    );
+    write(
+      dir,
+      "packages/core/tsconfig.json",
+      JSON.stringify({
+        compilerOptions: {
+          strict: true,
+          module: "ESNext",
+          moduleResolution: "Bundler",
+        },
+        include: ["src"],
+      }),
+    );
+    write(
+      dir,
+      "packages/core/src/auth.ts",
+      "export function resourceUrl(input: string): string {\n  return input.trim();\n}\n",
+    );
+    write(
+      dir,
+      "packages/core/src/index.ts",
+      'export { resourceUrl } from "./auth";\n',
+    );
+
+    write(
+      dir,
+      "packages/client/package.json",
+      JSON.stringify({
+        name: "@fx/client",
+        version: "0.0.0",
+        dependencies: { "@fx/core": "workspace:*" },
+      }),
+    );
+    write(
+      dir,
+      "packages/client/tsconfig.json",
+      JSON.stringify({
+        compilerOptions: {
+          strict: true,
+          module: "ESNext",
+          moduleResolution: "Bundler",
+        },
+        include: ["src"],
+      }),
+    );
+    write(
+      dir,
+      "packages/client/src/call.ts",
+      'import { resourceUrl } from "@fx/core";\nexport const u = resourceUrl("https://example.com");\n',
+    );
+
+    const out = runImpact({
+      root: dir,
+      target: {
+        name: "resourceUrl",
+        file: "packages/core/src/auth.ts",
+        line: 1,
+      },
+    });
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    assert.deepEqual(
+      out.references.map((r) => `${r.file}:${r.line}`),
+      ["packages/client/src/call.ts:2", "packages/core/src/index.ts:1"],
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

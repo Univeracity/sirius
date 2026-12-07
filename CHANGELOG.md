@@ -2,6 +2,16 @@
 
 All notable changes to Sirius are documented in this file.
 
+## [0.3.2] - 2026-12-07
+
+### Fixed
+- **TypeScript adapter multi-program definition filtering (`impact`):** `isDeclarationNameIdentifier` now matches target declaration name spans by workspace-relative `(file, start)` position rather than AST node object identity, preventing a symbol's own definition site from leaking into `references` when multiple `tsconfig` programs in a monorepo load the same source file.
+- **TypeScript adapter bare `extends` resolution:** Bare `extends` specifiers (such as `"base"`) now resolve strictly as packages, matching TypeScript's own resolution rules instead of matching a sibling file beside the config.
+- **Go `impact --strict-provenance` structured error code:** `sirius-go-helper` now prefixes strict-provenance `go/types` failures with `workspace_unresolved: `, so Go surfaces `code: "workspace_unresolved"` on broken trees consistently with Rust and TypeScript instead of generic `impact_failed`.
+
+### Changed
+- **README header lockups:** Capitalized `Sirius` and updated the tagline in `assets/sirius-lockup-dark.svg` and `assets/sirius-lockup-light.svg` to reflect multi-language, token-bounded code intelligence.
+
 ## [0.3.1] - 2026-12-06
 
 ### Fixed

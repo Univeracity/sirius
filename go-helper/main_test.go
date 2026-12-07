@@ -1062,3 +1062,32 @@ func TestGoTrustReportsSkippedSymlinksExcludedDirsAndScansExtraFiles(t *testing.
 		t.Fatalf("expected process_exec finding from vendor/dep/dep.go with scanVendor=true, got %+v", vendorResp.Findings)
 	}
 }
+
+func TestCollectGoImpactStrictBrokenTreeReturnsWorkspaceUnresolvedPrefix(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustWrite("go.mod", "module example.com/brokentree\n\ngo 1.22\n")
+	mustWrite("good.go", "package brokentree\n\nfunc Target() int { return 1 }\n")
+	mustWrite("broken.go", "package brokentree\n\nfunc Broken() int { return undefinedIdent }\n")
+
+	resp, err := collectGoImpact(dir, "good.go", 3, "Target", true)
+	if err != nil {
+		t.Fatalf("collectGoImpact unexpected error: %v", err)
+	}
+	if resp.OK {
+		t.Fatalf("expected strict impact to fail closed on broken Go tree, got %+v", resp)
+	}
+	if !strings.HasPrefix(resp.Message, "workspace_unresolved: ") {
+		t.Fatalf("expected workspace_unresolved prefix in Message, got %q (warnings=%v)", resp.Message, resp.Warnings)
+	}
+}

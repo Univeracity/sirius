@@ -36,6 +36,7 @@ type ImpactResponse struct {
 	Provenance string      `json:"provenance"`
 	References []ImpactRef `json:"references"`
 	Warnings   []string    `json:"warnings,omitempty"`
+	Message    string      `json:"message,omitempty"`
 }
 
 type impactHooks struct {
@@ -88,11 +89,13 @@ func collectGoImpactWithHooks(
 	}
 
 	if strict {
+		strictWarnings := append(warnings, "strict provenance requested and go/types could not fully type-check module")
 		return ImpactResponse{
 			OK:         false,
 			Provenance: "ast_only",
 			References: []ImpactRef{},
-			Warnings:   append(warnings, "strict provenance requested and go/types could not fully type-check module"),
+			Warnings:   strictWarnings,
+			Message:    "workspace_unresolved: " + strings.Join(strictWarnings, "; "),
 		}, nil
 	}
 

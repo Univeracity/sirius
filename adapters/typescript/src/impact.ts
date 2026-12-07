@@ -537,20 +537,51 @@ function declarationMatchKeys(
   return keys;
 }
 
+function declarationNameKeys(
+  decls: ts.Declaration[] | undefined,
+  root: string,
+): Set<string> {
+  const keys = new Set<string>();
+  const addNode = (id: ts.Node | undefined): void => {
+    if (!id) {
+      return;
+    }
+    const sf = id.getSourceFile();
+    const absFile = sf.fileName;
+    const start = id.getStart(sf);
+    keys.add(`${absFile}:${start}`);
+    const rel = relPathFromAbs(root, absFile);
+    if (rel) {
+      keys.add(`${rel}:${start}`);
+    }
+  };
+  for (const decl of decls ?? []) {
+    if (ts.isExportSpecifier(decl) && decl.propertyName) {
+      addNode(decl.propertyName);
+    }
+    const nameNode = (decl as { name?: ts.Identifier }).name;
+    if (nameNode) {
+      addNode(nameNode);
+    }
+  }
+  return keys;
+}
+
 function isDeclarationNameIdentifier(
   node: ts.Identifier,
   targetCanon: ts.Symbol,
+  root: string,
+  precomputedKeys?: Set<string>,
 ): boolean {
-  for (const decl of targetCanon.declarations ?? []) {
-    if (ts.isExportSpecifier(decl) && decl.propertyName === node) {
-      return true;
-    }
-    const nameNode = (decl as { name?: ts.Identifier }).name;
-    if (nameNode && nameNode === node) {
-      return true;
-    }
+  const keys =
+    precomputedKeys ?? declarationNameKeys(targetCanon.declarations, root);
+  const sf = node.getSourceFile();
+  const start = node.getStart(sf);
+  if (keys.has(`${sf.fileName}:${start}`)) {
+    return true;
   }
-  return false;
+  const rel = relPathFromAbs(root, sf.fileName);
+  return rel !== null && keys.has(`${rel}:${start}`);
 }
 
 function isRenamedExportAliasIdentifier(node: ts.Identifier): boolean {
@@ -573,6 +604,8 @@ function shouldEmitUsageReference(
   program: ts.Program,
   ref: ts.ReferenceEntry,
   targetCanon: ts.Symbol | undefined,
+  root: string,
+  defNameKeys?: Set<string>,
 ): boolean {
   if (!targetCanon) {
     return true;
@@ -587,7 +620,7 @@ function shouldEmitUsageReference(
   if (!ts.isIdentifier(token)) {
     return true;
   }
-  if (isDeclarationNameIdentifier(token, targetCanon)) {
+  if (isDeclarationNameIdentifier(token, targetCanon, root, defNameKeys)) {
     return false;
   }
   if (isRenamedExportAliasIdentifier(token)) {
@@ -603,6 +636,7 @@ function collectUsageRefsForTargetSymbol(
 ): ts.ReferenceEntry[] {
   const checker = program.getTypeChecker();
   const defKeys = declarationMatchKeys(targetCanon.declarations, root);
+  const defNameKeys = declarationNameKeys(targetCanon.declarations, root);
   const out: ts.ReferenceEntry[] = [];
   for (const sf of program.getSourceFiles()) {
     if (sf.isDeclarationFile || pathHasNodeModulesSegment(sf.fileName)) {
@@ -638,7 +672,7 @@ function collectUsageRefsForTargetSymbol(
         if (
           decl &&
           (defKeys.has(declKey) || defKeys.has(declRelKey)) &&
-          !isDeclarationNameIdentifier(node, targetCanon) &&
+          !isDeclarationNameIdentifier(node, targetCanon, root, defNameKeys) &&
           !isRenamedExportAliasIdentifier(node)
         ) {
           out.push({
@@ -1095,6 +1129,9 @@ export function runImpact(options: RunImpactOptions): ImpactResult {
     primarySf,
     primaryIdent,
   );
+  const sharedDefNameKeys = sharedTargetCanon
+    ? declarationNameKeys(sharedTargetCanon.declarations, options.root)
+    : undefined;
 
   let searchedAny = false;
   for (const targetRel of orderedSearch) {
@@ -1140,6 +1177,8 @@ export function runImpact(options: RunImpactOptions): ImpactResult {
               built.program,
               ref,
               sharedTargetCanon,
+              options.root,
+              sharedDefNameKeys,
             ),
           ),
         );

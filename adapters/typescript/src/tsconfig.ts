@@ -248,12 +248,21 @@ function resolveExtendsRel(
   extendsField: string,
 ): string {
   const configDirRel = posixDir(configRel);
-  const resolvedBase = resolveRelFromDir(configDirRel, extendsField);
-  const foundLocal = firstExistingTsconfigRel(root, [resolvedBase]);
-  if (foundLocal) {
-    return foundLocal;
-  }
-  if (!extendsField.startsWith(".") && !extendsField.startsWith("/")) {
+  const normalizedField = extendsField.replace(/\\/g, "/");
+  // TypeScript treats only rooted, `./` and `../` specifiers as file paths; any
+  // other specifier is a package name and never matches a file beside the config.
+  const isPathSpecifier =
+    normalizedField.startsWith("/") ||
+    normalizedField.startsWith("./") ||
+    normalizedField.startsWith("../") ||
+    /^[A-Za-z]:\//.test(normalizedField);
+  if (isPathSpecifier) {
+    const resolvedBase = resolveRelFromDir(configDirRel, extendsField);
+    const foundLocal = firstExistingTsconfigRel(root, [resolvedBase]);
+    if (foundLocal) {
+      return foundLocal;
+    }
+  } else {
     let pkgName = extendsField;
     let subpath = "";
     if (extendsField.startsWith("@")) {
