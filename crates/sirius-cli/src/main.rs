@@ -785,7 +785,7 @@ fn print_help() {
          \x20 test                        Run deterministic tests (--affected, --scope, --since, Develish receipts)\n\
          \x20 profile [check|init]        Check or initialize the agent-friendly dialect profile\n\
          \x20 review                      PR governance summary: trust --diff + profile + holes (--format markdown)\n\
-         \x20 daemon [status|start|stop]  Manage the singleton multiplexed rust-analyzer broker daemon\n\
+         \x20 daemon [status|start|stop]  Warm analysis daemons (start: Rust; TypeScript auto-starts)\n\
          \x20 adapter-test <BINARY>       Verify a sirius.adapter.v1 external language adapter plugin\n\
          \x20 agent-connect <HOST>        Register sirius-mcp with claude, codex, antigravity, or cursor\n\
          \x20 agent-status [HOST]         Inspect sirius-mcp registration status\n\
@@ -805,7 +805,7 @@ fn print_help() {
          \x20 --with-impact               For `explain`, also attach semantic callers and affected tests\n\
          \x20 --strict-provenance         Fail closed instead of falling back from lsp/compiler to ast_only\n\
          \x20 --compact                   Group sigs by file or impact locations by declaration to reduce tokens\n\
-         \x20 --no-daemon                 Disable auto-warm rust-analyzer broker daemon (use one-shot LSP)\n\
+         \x20 --no-daemon                 Disable auto-warm Rust/TypeScript broker daemons (use one-shot cold analysis)\n\
          \x20 --trust-workspace-adapters  Authorize executing external adapters configured in workspace .sirius.toml\n\
          \x20 --session <ID>              Enable session delta cache & auto --since chaining (or $SIRIUS_SESSION)\n\
          \x20 --fresh                     Bypass session unchanged-elision/delta cache for full output\n\
@@ -1393,6 +1393,38 @@ fn run_profile(
     }
 }
 
+fn find_ts_adapter_on_path() -> Option<std::path::PathBuf> {
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        let candidate = dir.join("sirius-adapter-typescript");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn invoke_ts_daemon_flag(flag: &str) -> Option<serde_json::Value> {
+    let bin = find_ts_adapter_on_path()?;
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg(flag);
+    let output = sirius_core::policy::run_bounded_command(
+        &mut cmd,
+        None,
+        std::time::Duration::from_secs(8),
+        64 * 1024,
+        16 * 1024,
+        "sirius-adapter-typescript daemon control",
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout.lines().find(|l| !l.trim().is_empty())?;
+    serde_json::from_str::<serde_json::Value>(line).ok()
+}
+
 fn run_daemon(
     engine: &SiriusEngine,
     explicit_root: Option<&std::path::Path>,
@@ -1430,6 +1462,12 @@ fn run_daemon(
     match action {
         "status" => {
             let info = sirius_rust::daemon::daemon_status(&ws.root);
+            let ts_info = invoke_ts_daemon_flag("--daemon-status");
+            let ts_running = ts_info
+                .as_ref()
+                .and_then(|v| v.get("running"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
             if format == OutputFormat::Human {
                 let state = match (info.running, &info.connection_error) {
                     (true, _) => "running",
@@ -1438,7 +1476,7 @@ fn run_daemon(
                 };
                 let pid_str = info.pid.map(|p| format!(" pid={p}")).unwrap_or_default();
                 println!(
-                    "sirius daemon [{state}{pid_str}] socket={} workspaces={}/{}",
+                    "sirius daemon [rust={state}{pid_str}] socket={} workspaces={}/{}",
                     info.socket.display(),
                     info.active_workspaces.len(),
                     info.max_workspaces
@@ -1448,6 +1486,30 @@ fn run_daemon(
                 }
                 if let Some(err) = &info.connection_error {
                     println!("  - {err}");
+                }
+                if let Some(ts) = &ts_info {
+                    let ts_state = if ts_running { "running" } else { "stopped" };
+                    let ts_pid = ts
+                        .get("pid")
+                        .and_then(serde_json::Value::as_i64)
+                        .map(|p| format!(" pid={p}"))
+                        .unwrap_or_default();
+                    let ts_sock = ts
+                        .get("socket")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let ts_ws = ts
+                        .get("active_workspaces")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    let ts_max = ts
+                        .get("max_workspaces")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(2);
+                    println!(
+                        "sirius daemon [typescript={ts_state}{ts_pid}] socket={ts_sock} workspaces={ts_ws}/{ts_max}"
+                    );
                 }
             } else {
                 let mut report = serde_json::json!({
@@ -1463,6 +1525,9 @@ fn run_daemon(
                 if let Some(err) = &info.connection_error {
                     report["connection_error"] = serde_json::json!(err);
                 }
+                if let Some(ts) = ts_info {
+                    report["ts_daemon"] = ts;
+                }
                 println!("{report}");
             }
             ExitCode::SUCCESS
@@ -1477,13 +1542,21 @@ fn run_daemon(
             Err(e) => emit_error("daemon_failed", &e, None),
         },
         "stop" => {
-            let stopped = sirius_rust::daemon::stop_daemon(&ws.root);
+            let rust_stopped = sirius_rust::daemon::stop_daemon(&ws.root);
+            let ts_stopped = invoke_ts_daemon_flag("--daemon-stop")
+                .and_then(|v| v.get("stopped").and_then(serde_json::Value::as_bool))
+                .unwrap_or(false);
             if format == OutputFormat::Human {
-                println!("sirius daemon stop (stopped={stopped})");
+                println!("sirius daemon stop (rust={rust_stopped}, typescript={ts_stopped})");
             } else {
                 println!(
                     "{}",
-                    serde_json::json!({"ok": true, "action": "stop", "stopped": stopped})
+                    serde_json::json!({
+                        "ok": true,
+                        "action": "stop",
+                        "stopped": rust_stopped,
+                        "ts_stopped": ts_stopped
+                    })
                 );
             }
             ExitCode::SUCCESS

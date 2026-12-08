@@ -6,7 +6,11 @@ import test from "node:test";
 import { handle } from "../dist/cli.js";
 import { joinUnderRoot } from "../dist/fs.js";
 import { runCheck } from "../dist/check.js";
-import { runImpact } from "../dist/impact.js";
+import {
+  ImpactWorkspaceSession,
+  runImpact,
+  runImpactWithSession,
+} from "../dist/impact.js";
 
 function fixtureRoot(name: string): string {
   return path.join(import.meta.dirname, "..", "test", "fixtures", name);
@@ -901,6 +905,397 @@ test("impact omits definition site across multi-tsconfig programs that both load
       out.references.map((r) => `${r.file}:${r.line}`),
       ["packages/client/src/call.ts:2", "packages/core/src/index.ts:1"],
     );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("impact alias-closure pruning preserves chained renamed re-exports and default exports across packages", () => {
+  const dir = mkWorkspace();
+  try {
+    write(dir, "pnpm-workspace.yaml", "packages:\n  - packages/*\n");
+    write(dir, "package.json", JSON.stringify({ name: "mono", private: true }));
+    write(
+      dir,
+      "packages/core/package.json",
+      JSON.stringify({ name: "@fx/core", version: "0.0.0", exports: "./src/index.ts" }),
+    );
+    write(
+      dir,
+      "packages/core/tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { strict: true, module: "ESNext", moduleResolution: "Bundler" },
+        include: ["src"],
+      }),
+    );
+    write(
+      dir,
+      "packages/core/src/orig.ts",
+      "export function alphaCore(): number { return 1; }\nexport default function betaDefault(): number { return 2; }\n",
+    );
+    write(
+      dir,
+      "packages/core/src/mid.ts",
+      'export { alphaCore as midAlpha } from "./orig";\n',
+    );
+    write(
+      dir,
+      "packages/core/src/index.ts",
+      'export { midAlpha as finalAlpha } from "./mid";\nexport { default } from "./orig";\n',
+    );
+
+    write(
+      dir,
+      "packages/app/package.json",
+      JSON.stringify({ name: "@fx/app", version: "0.0.0", dependencies: { "@fx/core": "workspace:*" } }),
+    );
+    write(
+      dir,
+      "packages/app/tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { strict: true, module: "ESNext", moduleResolution: "Bundler" },
+        include: ["src"],
+      }),
+    );
+    write(
+      dir,
+      "packages/app/src/use.ts",
+      'import totallyDifferentName, { finalAlpha } from "@fx/core";\nexport const sum = finalAlpha() + totallyDifferentName();\n',
+    );
+
+    const outAlpha = runImpact({
+      root: dir,
+      target: { name: "alphaCore", file: "packages/core/src/orig.ts", line: 1 },
+    });
+    assert.equal(outAlpha.ok, true);
+    if (!outAlpha.ok) return;
+    assert.ok(
+      outAlpha.references.some((r) => r.file === "packages/app/src/use.ts" && r.line === 2),
+      `expected chained renamed re-export caller in app, got: ${JSON.stringify(outAlpha.references)}`,
+    );
+
+    const outBeta = runImpact({
+      root: dir,
+      target: { name: "betaDefault", file: "packages/core/src/orig.ts", line: 2 },
+    });
+    assert.equal(outBeta.ok, true);
+    if (!outBeta.ok) return;
+    assert.ok(
+      outBeta.references.some((r) => r.file === "packages/app/src/use.ts" && r.line === 2),
+      `expected default export caller under renamed import in app, got: ${JSON.stringify(outBeta.references)}`,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("impact still searches packages that use a name re-exported after an import rename", () => {
+  const dir = mkWorkspace();
+  try {
+    const tsconfig = JSON.stringify({
+      compilerOptions: { strict: true, module: "ESNext", moduleResolution: "Bundler" },
+      include: ["src"],
+    });
+    write(dir, "pnpm-workspace.yaml", "packages:\n  - packages/*\n");
+    write(dir, "package.json", JSON.stringify({ name: "mono", private: true }));
+    write(dir, "packages/core/package.json", JSON.stringify({ name: "@fx/core", version: "0.0.0", exports: "./src/index.ts" }));
+    write(dir, "packages/core/tsconfig.json", tsconfig);
+    write(dir, "packages/core/src/impl.ts", "export function alphaCore(): number { return 1; }\n");
+    write(dir, "packages/core/src/index.ts", 'import { alphaCore as renamed } from "./impl";\nexport { renamed };\n');
+    write(dir, "packages/app/package.json", JSON.stringify({ name: "@fx/app", version: "0.0.0", dependencies: { "@fx/core": "workspace:*" } }));
+    write(dir, "packages/app/tsconfig.json", tsconfig);
+    write(dir, "packages/app/src/use.ts", 'import { renamed } from "@fx/core";\nexport const v = renamed();\n');
+    write(dir, "packages/app/src/local.ts", 'import { v } from "./use";\nimport { renamed as again } from "@fx/core";\nexport const w = v + again();\n');
+
+    const out = runImpact({
+      root: dir,
+      target: { name: "alphaCore", file: "packages/core/src/impl.ts", line: 1 },
+    });
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    const refs = out.references.map((r) => `${r.file}:${r.line}`);
+    assert.ok(refs.includes("packages/app/src/use.ts:2"), JSON.stringify(refs));
+    assert.ok(refs.includes("packages/app/src/local.ts:3"), JSON.stringify(refs));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("impact falls back across intermediate packages on multi-hop default re-export", () => {
+  const dir = mkWorkspace();
+  try {
+    const tsconfig = JSON.stringify({
+      compilerOptions: { strict: true, module: "ESNext", moduleResolution: "Bundler" },
+      include: ["src"],
+    });
+    write(dir, "pnpm-workspace.yaml", "packages:\n  - packages/*\n");
+    write(dir, "package.json", JSON.stringify({ name: "mono", private: true }));
+    write(dir, "packages/core/package.json", JSON.stringify({ name: "@fx/core", version: "0.0.0", exports: "./src/index.ts" }));
+    write(dir, "packages/core/tsconfig.json", tsconfig);
+    write(dir, "packages/core/src/impl.ts", "export function alphaCore(): number { return 1; }\n");
+    write(dir, "packages/core/src/index.ts", 'export { alphaCore as default } from "./impl";\n');
+
+    write(dir, "packages/mid/package.json", JSON.stringify({ name: "@fx/mid", version: "0.0.0", exports: "./src/index.ts", dependencies: { "@fx/core": "workspace:*" } }));
+    write(dir, "packages/mid/tsconfig.json", tsconfig);
+    write(dir, "packages/mid/src/index.ts", 'export { default } from "@fx/core";\n');
+
+    // Note: app mentions neither "alphaCore", nor "impl", nor "@fx/core".
+    write(dir, "packages/app/package.json", JSON.stringify({ name: "@fx/app", version: "0.0.0", dependencies: { "@fx/mid": "workspace:*" } }));
+    write(dir, "packages/app/tsconfig.json", tsconfig);
+    write(dir, "packages/app/src/use.ts", 'import totallyUnrelated from "@fx/mid";\nexport const v = totallyUnrelated();\n');
+
+    const out = runImpact({
+      root: dir,
+      target: { name: "alphaCore", file: "packages/core/src/impl.ts", line: 1 },
+    });
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    const refs = out.references.map((r) => `${r.file}:${r.line}`);
+    assert.ok(refs.includes("packages/app/src/use.ts:2"), JSON.stringify(refs));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("impact AST alias closure handles string-literal aliases and import-equals aliases", () => {
+  const dir = mkWorkspace();
+  try {
+    const tsconfig = JSON.stringify({
+      compilerOptions: { strict: true, module: "ESNext", moduleResolution: "Bundler" },
+      include: ["src"],
+    });
+    write(dir, "pnpm-workspace.yaml", "packages:\n  - packages/*\n");
+    write(dir, "package.json", JSON.stringify({ name: "mono", private: true }));
+    write(dir, "packages/core/package.json", JSON.stringify({ name: "@fx/core", version: "0.0.0", exports: "./src/index.ts" }));
+    write(dir, "packages/core/tsconfig.json", tsconfig);
+    write(dir, "packages/core/src/impl.ts", "export function alphaCore(): number { return 1; }\nexport namespace Ns { export function innerFn(): number { return 2; } }\n");
+    write(dir, "packages/core/src/index.ts", 'export { alphaCore as "weird-alias" } from "./impl";\nimport { Ns } from "./impl";\nimport eqAlias = Ns.innerFn;\nexport { eqAlias };\n');
+
+    write(dir, "packages/app/package.json", JSON.stringify({ name: "@fx/app", version: "0.0.0", dependencies: { "@fx/core": "workspace:*" } }));
+    write(dir, "packages/app/tsconfig.json", tsconfig);
+    write(dir, "packages/app/src/use.ts", 'import { "weird-alias" as localAlpha, eqAlias } from "@fx/core";\nexport const a = localAlpha();\nexport const b = eqAlias();\n');
+
+    const outAlpha = runImpact({
+      root: dir,
+      target: { name: "alphaCore", file: "packages/core/src/impl.ts", line: 1 },
+    });
+    assert.equal(outAlpha.ok, true);
+    if (!outAlpha.ok) return;
+    assert.ok(
+      outAlpha.references.some((r) => r.file === "packages/app/src/use.ts" && r.line === 2),
+      JSON.stringify(outAlpha.references),
+    );
+
+    const outInner = runImpact({
+      root: dir,
+      target: { name: "innerFn", file: "packages/core/src/impl.ts", line: 2 },
+    });
+    assert.equal(outInner.ok, true);
+    if (!outInner.ok) return;
+    assert.ok(
+      outInner.references.some((r) => r.file === "packages/app/src/use.ts" && r.line === 3),
+      JSON.stringify(outInner.references),
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("impact expands alias closure for files imported outside explicit tsconfig files lists", () => {
+  const dir = mkWorkspace();
+  try {
+    write(dir, "pnpm-workspace.yaml", "packages:\n  - packages/*\n");
+    write(dir, "package.json", JSON.stringify({ name: "mono", private: true }));
+    write(dir, "packages/core/package.json", JSON.stringify({ name: "@fx/core", version: "0.0.0", exports: "./src/index.ts" }));
+    // Explicitly lists only impl.ts and index.ts — mid.ts is only pulled in via import.
+    write(
+      dir,
+      "packages/core/tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { strict: true, module: "ESNext", moduleResolution: "Bundler" },
+        files: ["src/impl.ts", "src/index.ts"],
+      }),
+    );
+    write(dir, "packages/core/src/impl.ts", "export function alphaCore(): number { return 1; }\n");
+    write(dir, "packages/core/src/mid.ts", 'import { alphaCore as hiddenAlias } from "./impl";\nexport { hiddenAlias };\n');
+    write(dir, "packages/core/src/index.ts", 'export * from "./mid";\n');
+
+    write(dir, "packages/app/package.json", JSON.stringify({ name: "@fx/app", version: "0.0.0", dependencies: { "@fx/core": "workspace:*" } }));
+    write(
+      dir,
+      "packages/app/tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { strict: true, module: "ESNext", moduleResolution: "Bundler" },
+        include: ["src"],
+      }),
+    );
+    write(dir, "packages/app/src/use.ts", 'import { hiddenAlias } from "@fx/core";\nexport const v = hiddenAlias();\n');
+
+    const out = runImpact({
+      root: dir,
+      target: { name: "alphaCore", file: "packages/core/src/impl.ts", line: 1 },
+    });
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    const refs = out.references.map((r) => `${r.file}:${r.line}`);
+    assert.ok(refs.includes("packages/app/src/use.ts:2"), JSON.stringify(refs));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("impact keeps calls through JS destructured-require and require-property aliases", () => {
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { allowJs: true, checkJs: true, module: "CommonJS", moduleResolution: "Node10" },
+        include: ["src"],
+      }),
+    );
+    write(dir, "src/impl.js", "function alphaCore() { return 1; }\nmodule.exports = { alphaCore };\n");
+    write(
+      dir,
+      "src/use.js",
+      'const { alphaCore: renamed } = require("./impl");\nrenamed();\n',
+    );
+    write(
+      dir,
+      "src/prop.js",
+      'const viaProp = require("./impl").alphaCore;\nviaProp();\n',
+    );
+    write(
+      dir,
+      "src/bracket.js",
+      'const viaBracket = require("./impl")["alphaCore"];\nviaBracket();\n',
+    );
+
+    const out = runImpact({
+      root: dir,
+      target: { name: "alphaCore", file: "src/impl.js", line: 1 },
+    });
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    const refs = out.references.map((r) => `${r.file}:${r.line}:${r.column}`);
+    assert.ok(refs.includes("src/use.js:2:1"), JSON.stringify(refs));
+    assert.ok(refs.includes("src/prop.js:2:1"), JSON.stringify(refs));
+    assert.ok(refs.includes("src/bracket.js:2:1"), JSON.stringify(refs));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("impact does not widen tsconfig pruning through plain TS variable assignments", () => {
+  const dir = mkWorkspace();
+  try {
+    const tsconfig = JSON.stringify({
+      compilerOptions: { strict: true, module: "ESNext", moduleResolution: "Bundler" },
+      include: ["src"],
+    });
+    write(dir, "pnpm-workspace.yaml", "packages:\n  - packages/*\n");
+    write(dir, "package.json", JSON.stringify({ name: "mono", private: true }));
+    write(dir, "packages/core/package.json", JSON.stringify({ name: "@fx/core", version: "0.0.0", exports: "./src/index.ts" }));
+    write(dir, "packages/core/tsconfig.json", tsconfig);
+    write(
+      dir,
+      "packages/core/src/impl.ts",
+      "export function alphaCore(): number { return 1; }\nexport function otherHelper(): number { return 2; }\n",
+    );
+    write(
+      dir,
+      "packages/core/src/index.ts",
+      [
+        'import { alphaCore, otherHelper } from "./impl";',
+        "export { otherHelper };",
+        "export const copyOne = alphaCore;",
+        "export const copyTwo = copyOne;",
+        "const obj = { alphaCore };",
+        "export const { alphaCore: destructuredCopy } = obj;",
+        "",
+      ].join("\n"),
+    );
+
+    // Sibling package mentions copyOne, copyTwo, destructuredCopy, and imports @fx/core,
+    // but never mentions alphaCore or any real TypeScript alias of it.
+    write(dir, "packages/other/package.json", JSON.stringify({ name: "@fx/other", version: "0.0.0", dependencies: { "@fx/core": "workspace:*" } }));
+    write(dir, "packages/other/tsconfig.json", tsconfig);
+    write(
+      dir,
+      "packages/other/src/other.ts",
+      'import { otherHelper, copyOne, copyTwo, destructuredCopy } from "@fx/core";\nexport const v = otherHelper() + copyOne() + copyTwo() + destructuredCopy();\n',
+    );
+
+    const session = new ImpactWorkspaceSession(dir);
+    try {
+      const out = runImpactWithSession(session, {
+        name: "alphaCore",
+        file: "packages/core/src/impl.ts",
+        line: 1,
+      });
+      assert.equal(out.ok, true);
+      if (!out.ok) return;
+      assert.deepEqual(session.loadedTargets(), ["packages/core/tsconfig.json"]);
+      assert.ok(
+        out.references.some((r) => r.file === "packages/core/src/index.ts" && r.line === 3),
+        JSON.stringify(out.references),
+      );
+    } finally {
+      session.dispose();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("impact falls back to searching all programs when a file mentioning the target has syntax errors", () => {
+  const dir = mkWorkspace();
+  try {
+    const tsconfig = JSON.stringify({
+      compilerOptions: { strict: true, module: "ESNext", moduleResolution: "Bundler" },
+      include: ["src"],
+    });
+    write(dir, "pnpm-workspace.yaml", "packages:\n  - packages/*\n");
+    write(dir, "package.json", JSON.stringify({ name: "mono", private: true }));
+    write(dir, "packages/core/package.json", JSON.stringify({ name: "@fx/core", version: "0.0.0", exports: "./src/index.ts" }));
+    write(dir, "packages/core/tsconfig.json", tsconfig);
+    write(dir, "packages/core/src/impl.ts", "export function alphaCore(): number { return 1; }\n");
+    // Malformed syntax in a file that mentions alphaCore triggers the parseDiagnostics fallback.
+    write(
+      dir,
+      "packages/core/src/index.ts",
+      'const broken = ;\nexport { alphaCore as renamedAfterSyntaxErr } from "./impl";\n',
+    );
+
+    write(dir, "packages/app/package.json", JSON.stringify({ name: "@fx/app", version: "0.0.0", dependencies: { "@fx/core": "workspace:*" } }));
+    write(dir, "packages/app/tsconfig.json", tsconfig);
+    write(
+      dir,
+      "packages/app/src/use.ts",
+      'import { renamedAfterSyntaxErr } from "@fx/core";\nexport const v = renamedAfterSyntaxErr();\n',
+    );
+
+    const session = new ImpactWorkspaceSession(dir);
+    try {
+      const out = runImpactWithSession(session, {
+        name: "alphaCore",
+        file: "packages/core/src/impl.ts",
+        line: 1,
+      });
+      assert.equal(out.ok, true);
+      if (!out.ok) return;
+      assert.deepEqual(session.loadedTargets(), [
+        "packages/app/tsconfig.json",
+        "packages/core/tsconfig.json",
+      ]);
+      assert.ok(
+        out.references.some((r) => r.file === "packages/app/src/use.ts" && r.line === 2),
+        JSON.stringify(out.references),
+      );
+    } finally {
+      session.dispose();
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -37,7 +37,7 @@ npm install -g .    # or: npm link
 ```bash
 cd adapters/typescript
 npm run build
-ln -sf "$(pwd)/dist/cli.js" /somewhere/on/path/sirius-adapter-typescript
+ln -sf "$(pwd)/dist/bin.js" /somewhere/on/path/sirius-adapter-typescript
 chmod +x /somewhere/on/path/sirius-adapter-typescript
 export PATH="/somewhere/on/path:$PATH"
 ```
@@ -46,11 +46,11 @@ Sirius resolves `--lang typescript` by executing `sirius-adapter-typescript` fro
 
 ## Adapter conformance
 
-From the repo root (use an **absolute** path to `dist/cli.js` when `--root` is a fixture tree):
+From the repo root (use an **absolute** path to `dist/bin.js` when `--root` is a fixture tree):
 
 ```bash
 cargo build -p sirius-cli --locked
-./target/debug/sirius adapter-test "$PWD/adapters/typescript/dist/cli.js" \
+./target/debug/sirius adapter-test "$PWD/adapters/typescript/dist/bin.js" \
   --root "$PWD/adapters/typescript/test/fixtures/sample-workspace" --text
 ```
 
@@ -72,7 +72,7 @@ Handshake advertises: `sigs`, `lookup`, `trust`, `holes`, `check`, `impact`.
 ### Phase 2 (compiler)
 
 - **check** — bundled `ts.createProgram` (`noEmit`) over resolved `tsconfig` target(s); emits `compiler_verified` diagnostics with deterministic fingerprints, `selected_targets`, and `invocation_errors` / `ts_invocation_error` when config resolution fails (never a false-clean pass).
-- **impact** — bundled `ts.createLanguageService` + `findReferences`; `compiler_verified` references with `enclosing_symbol` and optional `declaration` grouping for `--compact`; `cold_start_ms` on the adapter payload. On missing/broken config or a symbol outside every resolved program, returns `{ ok: false, message: "workspace_unresolved: …" }` (exact prefix) for Sirius `code: "workspace_unresolved"` under `--strict-provenance`.
+- **impact** — bundled `ts.createLanguageService` + `findReferences` with a shared `ts.DocumentRegistry`, and an auto-warm per-user Unix-socket daemon (`sirius daemon status|stop`; bypass with `--no-daemon` or `SIRIUS_TS_DAEMON=0`). Programs and files are pruned using a TypeScript AST fixed-point alias closure (`import { a as b }`, `export { a as b }`, `import alias = Ns.a`, string-literal module export names, CommonJS `exports` bindings, and JS `const { a: b } = require(...)` / `require(...).a` aliases), and automatically fall back to searching all workspace programs when the target (or an alias) is default-exported, `export =`'d, or hits syntax errors. On every warm query the daemon re-expands each `tsconfig`'s file list and checks the fingerprints of configs and of every workspace file its programs loaded, so edits, added or removed files and broken `tsconfig.json` changes take effect immediately (edits under `node_modules` do not; use `sirius daemon stop` after reinstalling dependencies). A daemon from another adapter build is replaced, and a daemon busy with another query is never replaced: the client runs cold instead. Emits `compiler_verified` references with `enclosing_symbol` and optional `declaration` grouping for `--compact`; `cold_start_ms` on the adapter payload. On missing/broken config or a symbol outside every resolved program, returns `{ ok: false, message: "workspace_unresolved: …" }` (exact prefix) for Sirius `code: "workspace_unresolved"` under `--strict-provenance`.
 
 Resolution notes:
 

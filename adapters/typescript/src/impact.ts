@@ -15,6 +15,7 @@ import {
   workspaceDisplayRelFromPath,
   withWorkspacePackagePaths,
   workspaceFsBase,
+  workspaceRootAbs,
   type ConfinedHostState,
 } from "./host.js";
 import {
@@ -116,20 +117,45 @@ function unresolved(message: string): ImpactFailure {
   return { ok: false, message: `workspace_unresolved: ${message}` };
 }
 
+type ParsedTargetResult = { parsed: ts.ParsedCommandLine } | { error: string };
+
+interface WarmTsProject {
+  targetRel: string;
+  rootNames: string[];
+  compilerHost: ts.CompilerHost;
+  languageService: ts.LanguageService;
+  scriptVersions: Map<string, number>;
+}
+
+interface TargetSearchPlan {
+  names: Set<string>;
+  needsFallback: boolean;
+  scannedFiles: Set<string>;
+  fileTexts: Map<string, string>;
+  parsedAsts: Map<string, ts.SourceFile>;
+}
+
 function parseConfigTarget(
   root: string,
   targetRel: string,
   state: ConfinedHostState,
-): { parsed: ts.ParsedCommandLine } | { error: string } {
+  parsedCache?: Map<string, ParsedTargetResult>,
+): ParsedTargetResult {
+  const cached = parsedCache?.get(targetRel);
+  if (cached) {
+    return cached;
+  }
   const configTsAbs = typescriptPathFromRel(root, targetRel);
   const stubOpts: ts.CompilerOptions = { noEmit: true };
   const readResult = ts.readConfigFile(configTsAbs, (p) =>
     readFileConfined(root, p, stubOpts, state),
   );
   if (readResult.error) {
-    return {
+    const errRes: ParsedTargetResult = {
       error: ts.flattenDiagnosticMessageText(readResult.error.messageText, "\n"),
     };
+    parsedCache?.set(targetRel, errRes);
+    return errRes;
   }
   const host = makeConfinedParseHost(root, state, stubOpts);
   const parsed = ts.parseJsonConfigFileContent(
@@ -137,7 +163,9 @@ function parseConfigTarget(
     host,
     path.dirname(configTsAbs),
   );
-  return { parsed };
+  const okRes: ParsedTargetResult = { parsed };
+  parsedCache?.set(targetRel, okRes);
+  return okRes;
 }
 
 function tsconfigRelFromProjectReference(
@@ -157,13 +185,14 @@ function workspaceReferencedSourceRootNames(
   root: string,
   ownerTsconfigRel: string,
   state: ConfinedHostState,
+  parsedCache?: Map<string, ParsedTargetResult>,
 ): string[] {
   const extra: string[] = [];
   const seen = new Set<string>([ownerTsconfigRel]);
   const stack: string[] = [ownerTsconfigRel];
   while (stack.length > 0) {
     const tsconfigRel = stack.pop()!;
-    const parsedOrErr = parseConfigTarget(root, tsconfigRel, state);
+    const parsedOrErr = parseConfigTarget(root, tsconfigRel, state, parsedCache);
     if ("error" in parsedOrErr) {
       continue;
     }
@@ -175,7 +204,7 @@ function workspaceReferencedSourceRootNames(
         continue;
       }
       seen.add(refRel);
-      const refParsed = parseConfigTarget(root, refRel, state);
+      const refParsed = parseConfigTarget(root, refRel, state, parsedCache);
       if ("error" in refParsed) {
         continue;
       }
@@ -190,12 +219,14 @@ function workspaceReferencedSourceRootNames(
   return extra;
 }
 
-function createProgramForConfig(
+function createLanguageServiceProject(
   root: string,
   targetRel: string,
   state: ConfinedHostState,
-): { program: ts.Program; compilerHost: ts.CompilerHost } | { error: string } {
-  const parsedOrErr = parseConfigTarget(root, targetRel, state);
+  documentRegistry: ts.DocumentRegistry,
+  parsedCache?: Map<string, ParsedTargetResult>,
+): { project: WarmTsProject } | { error: string } {
+  const parsedOrErr = parseConfigTarget(root, targetRel, state, parsedCache);
   if ("error" in parsedOrErr) {
     return { error: parsedOrErr.error };
   }
@@ -205,7 +236,7 @@ function createProgramForConfig(
     ...new Set([
       ...parsed.fileNames,
       ...(projectRefs.length > 0
-        ? workspaceReferencedSourceRootNames(root, targetRel, state)
+        ? workspaceReferencedSourceRootNames(root, targetRel, state, parsedCache)
         : []),
     ]),
   ];
@@ -222,45 +253,54 @@ function createProgramForConfig(
     state.workspaceResolutions,
   );
   const compilerHost = makeConfinedCompilerHost(root, compilerOptions, state);
-  const program = ts.createProgram({
-    rootNames,
-    options: compilerOptions,
-    host: compilerHost,
-    configFileParsingDiagnostics: parsed.errors,
-    ...(relaxCompositeForRefs
-      ? {}
-      : { projectReferences: parsed.projectReferences }),
-  });
-  return { program, compilerHost };
+  const scriptVersions = new Map<string, number>();
+  const rootAbs = workspaceRootAbs(root);
+
+  const lsHost: ts.LanguageServiceHost = {
+    getCompilationSettings: () => compilerOptions,
+    getScriptFileNames: () => rootNames,
+    getScriptVersion: (fileName) => String(scriptVersions.get(fileName) ?? 1),
+    getScriptSnapshot: (fileName) => {
+      const text = compilerHost.readFile(fileName);
+      return text !== undefined ? ts.ScriptSnapshot.fromString(text) : undefined;
+    },
+    getCurrentDirectory: () => rootAbs,
+    getDefaultLibFileName: (opts) => ts.getDefaultLibFilePath(opts),
+    fileExists: compilerHost.fileExists,
+    readFile: compilerHost.readFile,
+    readDirectory: compilerHost.readDirectory,
+    directoryExists: compilerHost.directoryExists,
+    getDirectories: compilerHost.getDirectories,
+    realpath: compilerHost.realpath,
+    resolveModuleNameLiterals: compilerHost.resolveModuleNameLiterals
+      ? (moduleLiterals, containingFile, redirectedReference, options, containingSourceFile, reusedNames) =>
+          compilerHost.resolveModuleNameLiterals!(
+            moduleLiterals,
+            containingFile,
+            redirectedReference,
+            options,
+            containingSourceFile,
+            reusedNames,
+          )
+      : undefined,
+  };
+
+  const languageService = ts.createLanguageService(lsHost, documentRegistry);
+  return {
+    project: {
+      targetRel,
+      rootNames,
+      compilerHost,
+      languageService,
+      scriptVersions,
+    },
+  };
 }
 
 function posixDir(rel: string): string {
   const norm = rel.replace(/\\/g, "/");
   const idx = norm.lastIndexOf("/");
   return idx < 0 ? "" : norm.slice(0, idx);
-}
-
-function packageNameForTsconfig(
-  root: string,
-  tsconfigRel: string,
-): string | undefined {
-  const dir = posixDir(tsconfigRel);
-  const pkgRel = dir ? `${dir}/package.json` : "package.json";
-  const text = readFileConfined(
-    root,
-    typescriptPathFromRel(root, pkgRel),
-    { noEmit: true },
-    { warnings: [] },
-  );
-  if (!text) {
-    return undefined;
-  }
-  try {
-    const data = JSON.parse(text) as { name?: unknown };
-    return typeof data.name === "string" ? data.name : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 function parsedIncludesTargetFile(
@@ -272,64 +312,436 @@ function parsedIncludesTargetFile(
   return parsed.fileNames.some((fn) => relPathFromAbs(root, fn) === want);
 }
 
-function owningPackageNameForTarget(
-  root: string,
-  targetFileRel: string,
+function moduleExportNameText(
+  node: ts.ModuleExportName | undefined,
 ): string | undefined {
-  const nearest = findNearestTsconfig(root, targetFileRel);
-  if (!nearest.ok) {
+  if (!node) {
     return undefined;
   }
-  return packageNameForTsconfig(root, nearest.tsconfigRel);
+  if (ts.isIdentifier(node) || ts.isStringLiteral(node)) {
+    return node.text;
+  }
+  return undefined;
 }
 
-function searchNeedles(
+function unwrapAliasExpression(expr: ts.Expression): ts.Expression {
+  let cur = expr;
+  while (true) {
+    if (
+      ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isTypeAssertionExpression(cur) ||
+      ts.isSatisfiesExpression(cur) ||
+      ts.isNonNullExpression(cur)
+    ) {
+      cur = cur.expression;
+      continue;
+    }
+    return cur;
+  }
+}
+
+function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
+  if (!ts.canHaveModifiers(node)) {
+    return false;
+  }
+  return (ts.getModifiers(node) ?? []).some((m) => m.kind === kind);
+}
+
+function entityNameRightmostText(name: ts.EntityName): string {
+  return ts.isQualifiedName(name) ? name.right.text : name.text;
+}
+
+function isModuleExportsExpr(expr: ts.Expression): boolean {
+  return (
+    ts.isPropertyAccessExpression(expr) &&
+    ts.isIdentifier(expr.expression) &&
+    expr.expression.text === "module" &&
+    expr.name.text === "exports"
+  );
+}
+
+function isRequireCall(expr: ts.Expression): boolean {
+  const unwrapped = unwrapAliasExpression(expr);
+  return (
+    ts.isCallExpression(unwrapped) &&
+    ts.isIdentifier(unwrapped.expression) &&
+    unwrapped.expression.text === "require"
+  );
+}
+
+function isRequireChain(expr: ts.Expression): boolean {
+  const unwrapped = unwrapAliasExpression(expr);
+  if (isRequireCall(unwrapped)) {
+    return true;
+  }
+  if (
+    ts.isPropertyAccessExpression(unwrapped) ||
+    ts.isElementAccessExpression(unwrapped)
+  ) {
+    return isRequireChain(unwrapped.expression);
+  }
+  return false;
+}
+
+function exprDirectlyReferencesAnyName(
+  expr: ts.Expression,
+  names: ReadonlySet<string>,
+): boolean {
+  const unwrapped = unwrapAliasExpression(expr);
+  if (ts.isIdentifier(unwrapped)) {
+    return names.has(unwrapped.text);
+  }
+  if (ts.isPropertyAccessExpression(unwrapped)) {
+    return names.has(unwrapped.name.text);
+  }
+  if (ts.isElementAccessExpression(unwrapped)) {
+    const arg = unwrapped.argumentExpression;
+    return !arg || !ts.isStringLiteral(arg) || names.has(arg.text);
+  }
+  return false;
+}
+
+function scanSourceFileForTargetAliases(
+  sf: ts.SourceFile,
+  names: Set<string>,
+): { changed: boolean; needsFallback: boolean } {
+  const parseDiags = (
+    sf as ts.SourceFile & { parseDiagnostics?: readonly ts.Diagnostic[] }
+  ).parseDiagnostics;
+  if (parseDiags && parseDiags.length > 0) {
+    return { changed: false, needsFallback: true };
+  }
+
+  let changed = false;
+  let needsFallback = false;
+  const addName = (n: string | undefined): void => {
+    if (n && !names.has(n)) {
+      names.add(n);
+      changed = true;
+    }
+  };
+
+  const visit = (node: ts.Node): void => {
+    if (needsFallback) {
+      return;
+    }
+    if (ts.isImportSpecifier(node)) {
+      const orig = moduleExportNameText(node.propertyName) ?? node.name.text;
+      if (names.has(orig)) {
+        addName(node.name.text);
+      }
+      return;
+    }
+    if (ts.isExportSpecifier(node)) {
+      const orig =
+        moduleExportNameText(node.propertyName) ??
+        moduleExportNameText(node.name);
+      const alias = moduleExportNameText(node.name);
+      if (orig && names.has(orig) && alias) {
+        if (alias === "default") {
+          needsFallback = true;
+        } else {
+          addName(alias);
+        }
+      }
+      return;
+    }
+    // In JS files, `const { a: b } = require(...)` and `const b = require(...).a`
+    // (or `require(...)["a"]`) bind `b` as a TypeScript Alias symbol. Scope strictly
+    // to `require(...)` initializers so ordinary TS/JS assignments cannot snowball
+    // unrelated local variable names across the workspace.
+    if (ts.isVariableDeclaration(node) && node.initializer) {
+      const init = unwrapAliasExpression(node.initializer);
+      if (ts.isObjectBindingPattern(node.name) && isRequireChain(init)) {
+        const visitBinding = (pattern: ts.ObjectBindingPattern): void => {
+          for (const el of pattern.elements) {
+            if (el.propertyName && ts.isIdentifier(el.name)) {
+              const prop = el.propertyName;
+              const orig =
+                ts.isIdentifier(prop) || ts.isStringLiteral(prop)
+                  ? prop.text
+                  : undefined;
+              if (orig && names.has(orig)) {
+                addName(el.name.text);
+              }
+            } else if (ts.isObjectBindingPattern(el.name)) {
+              visitBinding(el.name);
+            }
+          }
+        };
+        visitBinding(node.name);
+      } else if (ts.isIdentifier(node.name)) {
+        if (
+          ts.isPropertyAccessExpression(init) &&
+          isRequireChain(init.expression) &&
+          names.has(init.name.text)
+        ) {
+          addName(node.name.text);
+        } else if (
+          ts.isElementAccessExpression(init) &&
+          isRequireChain(init.expression) &&
+          init.argumentExpression &&
+          ts.isStringLiteral(init.argumentExpression) &&
+          names.has(init.argumentExpression.text)
+        ) {
+          addName(node.name.text);
+        }
+      }
+    }
+    if (ts.isImportEqualsDeclaration(node)) {
+      if (
+        ts.isEntityName(node.moduleReference) &&
+        names.has(entityNameRightmostText(node.moduleReference))
+      ) {
+        addName(node.name.text);
+      }
+      return;
+    }
+    if (ts.isExportAssignment(node)) {
+      if (exprDirectlyReferencesAnyName(node.expression, names)) {
+        needsFallback = true;
+      }
+      return;
+    }
+    if (
+      (ts.isFunctionDeclaration(node) ||
+        ts.isClassDeclaration(node) ||
+        ts.isInterfaceDeclaration(node)) &&
+      node.name &&
+      names.has(node.name.text) &&
+      hasModifier(node, ts.SyntaxKind.ExportKeyword) &&
+      hasModifier(node, ts.SyntaxKind.DefaultKeyword)
+    ) {
+      needsFallback = true;
+      return;
+    }
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    ) {
+      const lhs = unwrapAliasExpression(node.left);
+      const rhs = unwrapAliasExpression(node.right);
+      if (isModuleExportsExpr(lhs)) {
+        if (exprDirectlyReferencesAnyName(rhs, names)) {
+          needsFallback = true;
+          return;
+        }
+        if (ts.isObjectLiteralExpression(rhs)) {
+          for (const prop of rhs.properties) {
+            if (
+              ts.isPropertyAssignment(prop) &&
+              exprDirectlyReferencesAnyName(prop.initializer, names)
+            ) {
+              if (
+                ts.isIdentifier(prop.name) ||
+                ts.isStringLiteral(prop.name)
+              ) {
+                addName(prop.name.text);
+              } else {
+                needsFallback = true;
+                return;
+              }
+            }
+          }
+        }
+      } else if (ts.isPropertyAccessExpression(lhs)) {
+        const base = unwrapAliasExpression(lhs.expression);
+        if (
+          ((ts.isIdentifier(base) && base.text === "exports") ||
+            isModuleExportsExpr(base)) &&
+          exprDirectlyReferencesAnyName(rhs, names)
+        ) {
+          addName(lhs.name.text);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+
+  visit(sf);
+  return { changed, needsFallback };
+}
+
+function textMentionsAnyNameOrUnicodeEscape(
+  txt: string,
+  names: Iterable<string>,
+): boolean {
+  if (txt.includes("\\u")) {
+    return true;
+  }
+  for (const n of names) {
+    if (n && txt.includes(n)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const MAX_ALIAS_CLOSURE_PASSES = 32;
+
+function runAliasClosure(plan: TargetSearchPlan): boolean {
+  if (plan.needsFallback) {
+    return false;
+  }
+  const initialSize = plan.names.size;
+  let lastChanged = false;
+
+  for (let pass = 0; pass < MAX_ALIAS_CLOSURE_PASSES; pass++) {
+    let changed = false;
+    const currentNames = [...plan.names];
+    for (const [abs, txt] of plan.fileTexts) {
+      if (
+        !txt.includes("import") &&
+        !txt.includes("export") &&
+        !txt.includes("require")
+      ) {
+        continue;
+      }
+      if (!textMentionsAnyNameOrUnicodeEscape(txt, currentNames)) {
+        continue;
+      }
+      let sf = plan.parsedAsts.get(abs);
+      if (!sf) {
+        sf = ts.createSourceFile(abs, txt, ts.ScriptTarget.Latest, false);
+        plan.parsedAsts.set(abs, sf);
+      }
+      const res = scanSourceFileForTargetAliases(sf, plan.names);
+      if (res.needsFallback) {
+        plan.needsFallback = true;
+        return true;
+      }
+      if (res.changed) {
+        changed = true;
+      }
+    }
+    lastChanged = changed;
+    if (!changed) {
+      break;
+    }
+  }
+
+  if (lastChanged) {
+    // Fixed point did not converge within MAX_ALIAS_CLOSURE_PASSES: fail safe.
+    plan.needsFallback = true;
+    return true;
+  }
+  return plan.names.size > initialSize;
+}
+
+function buildTargetSearchPlan(
   root: string,
   target: ImpactTarget,
-  owningPkgName: string | undefined,
-  workspaceResolutions?: Map<string, string>,
-): string[] {
-  const needles = new Set<string>([target.name]);
-  const stem = path.basename(
-    target.file,
-    path.extname(target.file),
-  );
-  if (stem) {
-    needles.add(stem);
-  }
-  if (owningPkgName) {
-    needles.add(owningPkgName);
-  }
-  const targetWant = target.file.replace(/\\/g, "/");
-  if (workspaceResolutions) {
-    for (const [pkgName, abs] of workspaceResolutions) {
-      const rel = relPathFromAbs(root, abs);
-      if (rel === targetWant) {
-        needles.add(pkgName);
+  parsedByTarget: Map<string, ts.ParsedCommandLine>,
+  state: ConfinedHostState,
+  parsedCache?: Map<string, ParsedTargetResult>,
+): TargetSearchPlan {
+  const stubOpts: ts.CompilerOptions = { noEmit: true };
+  const fileTexts = new Map<string, string>();
+  const scannedFiles = new Set<string>();
+
+  const ingestFile = (abs: string): void => {
+    if (pathHasNodeModulesSegment(abs) || scannedFiles.has(abs)) {
+      return;
+    }
+    if (relPathFromAbs(root, abs) === null) {
+      return;
+    }
+    scannedFiles.add(abs);
+    const txt = readFileConfined(root, abs, stubOpts, state);
+    if (txt) {
+      fileTexts.set(abs, txt);
+    }
+  };
+
+  for (const [targetRel, parsed] of parsedByTarget) {
+    for (const abs of parsed.fileNames) {
+      ingestFile(abs);
+    }
+    if (parsed.projectReferences && parsed.projectReferences.length > 0) {
+      for (const abs of workspaceReferencedSourceRootNames(
+        root,
+        targetRel,
+        state,
+        parsedCache,
+      )) {
+        ingestFile(abs);
       }
     }
   }
-  return [...needles];
+
+  const plan: TargetSearchPlan = {
+    names: new Set<string>([target.name]),
+    needsFallback: false,
+    scannedFiles,
+    fileTexts,
+    parsedAsts: new Map<string, ts.SourceFile>(),
+  };
+  runAliasClosure(plan);
+  return plan;
+}
+
+function expandSearchPlanFromProgram(
+  plan: TargetSearchPlan,
+  program: ts.Program,
+  root: string,
+): boolean {
+  if (plan.needsFallback) {
+    return false;
+  }
+  let addedFiles = false;
+  for (const sf of program.getSourceFiles()) {
+    if (
+      pathHasNodeModulesSegment(sf.fileName) ||
+      plan.scannedFiles.has(sf.fileName)
+    ) {
+      continue;
+    }
+    if (relPathFromAbs(root, sf.fileName) === null) {
+      continue;
+    }
+    plan.scannedFiles.add(sf.fileName);
+    plan.fileTexts.set(sf.fileName, sf.text);
+    plan.parsedAsts.set(sf.fileName, sf);
+    addedFiles = true;
+  }
+  if (!addedFiles) {
+    return false;
+  }
+  return runAliasClosure(plan);
 }
 
 function programMightReferenceTarget(
   root: string,
+  targetRel: string,
   parsed: ts.ParsedCommandLine,
   target: ImpactTarget,
-  owningPkgName: string | undefined,
-  workspaceResolutions?: Map<string, string>,
+  plan: TargetSearchPlan,
+  state: ConfinedHostState,
+  parsedCache?: Map<string, ParsedTargetResult>,
 ): boolean {
+  if (plan.needsFallback) {
+    return true;
+  }
   if (parsedIncludesTargetFile(root, parsed, target.file)) {
     return true;
   }
-  const needles = searchNeedles(
-    root,
-    target,
-    owningPkgName,
-    workspaceResolutions,
-  );
-  const stub: ConfinedHostState = { warnings: [] };
-  for (const abs of parsed.fileNames) {
+  const stubOpts: ts.CompilerOptions = { noEmit: true };
+  const targetWant = target.file.replace(/\\/g, "/");
+  const candidateFiles =
+    parsed.projectReferences && parsed.projectReferences.length > 0
+      ? [
+          ...parsed.fileNames,
+          ...workspaceReferencedSourceRootNames(
+            root,
+            targetRel,
+            state,
+            parsedCache,
+          ),
+        ]
+      : parsed.fileNames;
+
+  for (const abs of candidateFiles) {
     if (pathHasNodeModulesSegment(abs)) {
       continue;
     }
@@ -337,42 +749,32 @@ function programMightReferenceTarget(
     if (rel === null) {
       continue;
     }
-    if (rel === target.file.replace(/\\/g, "/")) {
+    if (rel === targetWant) {
       return true;
     }
-    const text = readFileConfined(root, abs, { noEmit: true }, stub);
+    const text =
+      plan.fileTexts.get(abs) ?? readFileConfined(root, abs, stubOpts, state);
     if (!text) {
       continue;
     }
-    for (const n of needles) {
-      if (!n) {
-        continue;
-      }
-      if (text.includes(n)) {
-        return true;
-      }
-      if (
-        text.includes(`"${n}"`) ||
-        text.includes(`'${n}'`) ||
-        text.includes(`"${n}/`) ||
-        text.includes(`'${n}/`)
-      ) {
-        return true;
-      }
+    if (textMentionsAnyNameOrUnicodeEscape(text, plan.names)) {
+      return true;
     }
   }
   return false;
 }
 
-function validateAllSelectedTargets(
+function parseAndValidateSelectedTargets(
   root: string,
   selectedTargets: string[],
   state: ConfinedHostState,
-): string | null {
+  parsedCache: Map<string, ParsedTargetResult>,
+): { parsedByTarget: Map<string, ts.ParsedCommandLine> } | { error: string } {
+  const parsedByTarget = new Map<string, ts.ParsedCommandLine>();
   for (const targetRel of selectedTargets) {
-    const parsedOrErr = parseConfigTarget(root, targetRel, state);
+    const parsedOrErr = parseConfigTarget(root, targetRel, state, parsedCache);
     if ("error" in parsedOrErr) {
-      return `${targetRel}: ${parsedOrErr.error}`;
+      return { error: `${targetRel}: ${parsedOrErr.error}` };
     }
     for (const diag of parsedOrErr.parsed.errors) {
       const msg = ts.flattenDiagnosticMessageText(diag.messageText, "\n");
@@ -382,55 +784,11 @@ function validateAllSelectedTargets(
       ) {
         continue;
       }
-      return `${targetRel}: ${msg}`;
+      return { error: `${targetRel}: ${msg}` };
     }
+    parsedByTarget.set(targetRel, parsedOrErr.parsed);
   }
-  return null;
-}
-
-function buildProgramContainingFile(
-  root: string,
-  fileRel: string,
-  selectedTargets: string[],
-  state: ConfinedHostState,
-):
-  | { program: ts.Program; compilerHost: ts.CompilerHost; warnings: string[] }
-  | { error: string } {
-  const warnings: string[] = [];
-  const nearest = findNearestTsconfig(root, fileRel);
-  const ordered = [...selectedTargets].sort((a, b) => {
-    if (nearest.ok) {
-      if (a === nearest.tsconfigRel) return -1;
-      if (b === nearest.tsconfigRel) return 1;
-    }
-    return a.localeCompare(b);
-  });
-
-  for (const targetRel of ordered) {
-    const parsedOrErr = parseConfigTarget(root, targetRel, state);
-    if ("error" in parsedOrErr) {
-      return { error: `${targetRel}: ${parsedOrErr.error}` };
-    }
-    if (!parsedIncludesTargetFile(root, parsedOrErr.parsed, fileRel)) {
-      continue;
-    }
-    const built = createProgramForConfig(root, targetRel, state);
-    if ("error" in built) {
-      return { error: `${targetRel}: ${built.error}` };
-    }
-    const sf = sourceFileForRel(built.program, root, fileRel);
-    if (sf) {
-      return {
-        program: built.program,
-        compilerHost: built.compilerHost,
-        warnings,
-      };
-    }
-  }
-
-  return {
-    error: `target file is not part of any resolved TypeScript program: ${fileRel}`,
-  };
+  return { parsedByTarget };
 }
 
 function refsToImpact(
@@ -633,6 +991,7 @@ function collectUsageRefsForTargetSymbol(
   program: ts.Program,
   targetCanon: ts.Symbol,
   root: string,
+  filterNames?: ReadonlySet<string>,
 ): ts.ReferenceEntry[] {
   const checker = program.getTypeChecker();
   const defKeys = declarationMatchKeys(targetCanon.declarations, root);
@@ -645,8 +1004,18 @@ function collectUsageRefsForTargetSymbol(
     if (relPathFromAbs(root, sf.fileName) === null) {
       continue;
     }
+    if (
+      filterNames &&
+      !textMentionsAnyNameOrUnicodeEscape(sf.text, filterNames)
+    ) {
+      continue;
+    }
     const visit = (node: ts.Node): void => {
-      if (ts.isIdentifier(node) && !isImportReference(node)) {
+      if (
+        ts.isIdentifier(node) &&
+        (!filterNames || filterNames.has(node.text)) &&
+        !isImportReference(node)
+      ) {
         const sym = checker.getSymbolAtLocation(node);
         if (!sym) {
           ts.forEachChild(node, visit);
@@ -690,30 +1059,6 @@ function collectUsageRefsForTargetSymbol(
     visit(sf);
   }
   return out;
-}
-
-function createLanguageServiceFromProgram(
-  program: ts.Program,
-  compilerHost: ts.CompilerHost,
-): ts.LanguageService {
-  const host: ts.LanguageServiceHost = {
-    getCompilationSettings: () => program.getCompilerOptions(),
-    getScriptFileNames: () =>
-      program.getSourceFiles().map((sf) => sf.fileName),
-    getScriptVersion: () => "0",
-    getScriptSnapshot: (fileName) => {
-      const sf = program.getSourceFile(fileName);
-      return sf ? ts.ScriptSnapshot.fromString(sf.getFullText()) : undefined;
-    },
-    getCurrentDirectory: () => program.getCurrentDirectory(),
-    getDefaultLibFileName: (opts) => ts.getDefaultLibFileName(opts),
-    fileExists: compilerHost.fileExists,
-    readFile: compilerHost.readFile,
-    readDirectory: compilerHost.readDirectory,
-    directoryExists: compilerHost.directoryExists,
-    getDirectories: compilerHost.getDirectories,
-  };
-  return ts.createLanguageService(host, ts.createDocumentRegistry());
 }
 
 function declaredNameNode(node: ts.Node): ts.Identifier | undefined {
@@ -943,46 +1288,288 @@ function validateTargetFile(root: string, fileRel: string): string | null {
   return null;
 }
 
-export function runImpact(options: RunImpactOptions): ImpactResult {
-  const started = Date.now();
+export class ImpactWorkspaceSession {
+  readonly root: string;
+  readonly documentRegistry: ts.DocumentRegistry;
+  hostState: ConfinedHostState;
+  selectedTargets: string[] = [];
+  resolveWarnings: string[] = [];
+  parsedCache = new Map<string, ParsedTargetResult>();
+  parsedByTarget = new Map<string, ts.ParsedCommandLine>();
+  projects = new Map<string, WarmTsProject>();
+  private initialized = false;
+  private configFingerprints = new Map<string, string>();
+  private sourceFingerprints = new Map<string, string>();
 
-  const fileErr = validateTargetFile(options.root, options.target.file);
+  constructor(root: string) {
+    this.root = root;
+    this.documentRegistry = ts.createDocumentRegistry(
+      true,
+      workspaceRootAbs(root),
+    );
+    this.hostState = this.freshHostState();
+  }
+
+  private freshHostState(): ConfinedHostState {
+    return {
+      warnings: [],
+      workspaceResolutions: buildWorkspaceModuleResolutions(this.root),
+      sourceFileCache: new Map(),
+      fileTextCache: new Map(),
+      dirExistsCache: new Map(),
+      realpathCache: new Map(),
+    };
+  }
+
+  private statFingerprint(relPosix: string): string | null {
+    try {
+      const abs = joinUnderRoot(this.root, relPosix);
+      const st = fs.lstatSync(abs, { bigint: true });
+      if (st.isSymbolicLink() || !st.isFile()) {
+        return null;
+      }
+      return `${st.mtimeNs}:${st.size}:${st.ino}`;
+    } catch {
+      return null;
+    }
+  }
+
+  private snapshotFingerprints(): void {
+    this.configFingerprints.clear();
+    this.sourceFingerprints.clear();
+    for (const rel of this.selectedTargets) {
+      const fp = this.statFingerprint(rel);
+      if (fp !== null) {
+        this.configFingerprints.set(rel, fp);
+      }
+      const dir = posixDir(rel);
+      const pkgRel = dir ? `${dir}/package.json` : "package.json";
+      const pkgFp = this.statFingerprint(pkgRel);
+      if (pkgFp !== null) {
+        this.configFingerprints.set(pkgRel, pkgFp);
+      }
+    }
+    for (const topCfg of ["package.json", "tsconfig.json", "pnpm-workspace.yaml"]) {
+      const fp = this.statFingerprint(topCfg);
+      if (fp !== null) {
+        this.configFingerprints.set(topCfg, fp);
+      }
+    }
+    for (const parsed of this.parsedByTarget.values()) {
+      for (const fn of parsed.fileNames) {
+        if (pathHasNodeModulesSegment(fn)) {
+          continue;
+        }
+        const rel = relPathFromAbs(this.root, fn);
+        if (rel === null) {
+          continue;
+        }
+        const fp = this.statFingerprint(rel);
+        if (fp !== null) {
+          this.sourceFingerprints.set(fn, fp);
+        }
+      }
+    }
+  }
+
+  reset(): void {
+    for (const proj of this.projects.values()) {
+      proj.languageService.dispose();
+    }
+    this.projects.clear();
+    this.parsedCache.clear();
+    this.parsedByTarget.clear();
+    this.selectedTargets = [];
+    this.resolveWarnings = [];
+    this.configFingerprints.clear();
+    this.sourceFingerprints.clear();
+    this.membershipSignature = null;
+    this.hostState = this.freshHostState();
+    this.initialized = false;
+  }
+
+  dispose(): void {
+    this.reset();
+  }
+
+  /**
+   * Ensure workspace configs are loaded and incremental file versions reflect disk state.
+   * Any config/package change or added/removed source file resets the session cleanly;
+   * in-place edits to existing TS files bump only those files' scriptVersions.
+   */
+  ensureReady(): string | null {
+    if (this.initialized) {
+      let structuralChange = false;
+      for (const [rel, prevFp] of this.configFingerprints) {
+        if (this.statFingerprint(rel) !== prevFp) {
+          structuralChange = true;
+          break;
+        }
+      }
+      if (!structuralChange) {
+        // Re-check resolved target list and file membership quickly if any file disappeared
+        for (const [fn, prevFp] of this.sourceFingerprints) {
+          const rel = relPathFromAbs(this.root, fn);
+          if (rel === null) {
+            structuralChange = true;
+            break;
+          }
+          const curFp = this.statFingerprint(rel);
+          if (curFp === null) {
+            structuralChange = true;
+            break;
+          }
+          if (curFp !== prevFp) {
+            this.sourceFingerprints.set(fn, curFp);
+            this.hostState.fileTextCache?.delete(fn);
+            const tsAbs = typescriptPathFromRel(this.root, rel);
+            this.hostState.fileTextCache?.delete(tsAbs);
+            for (const proj of this.projects.values()) {
+              const prevVer = proj.scriptVersions.get(fn) ?? 1;
+              proj.scriptVersions.set(fn, prevVer + 1);
+              if (tsAbs !== fn) {
+                const prevTsVer = proj.scriptVersions.get(tsAbs) ?? 1;
+                proj.scriptVersions.set(tsAbs, prevTsVer + 1);
+              }
+            }
+          }
+        }
+      }
+      // Detect added or removed files by expanding each tsconfig's file list again.
+      if (
+        !structuralChange &&
+        this.computeMembershipSignature() !== this.membershipSignature
+      ) {
+        structuralChange = true;
+      }
+      if (!structuralChange) {
+        return null;
+      }
+      this.reset();
+    }
+
+    const resolved = resolveTsconfigTargets({ root: this.root });
+    if (!resolved.ok) {
+      return resolved.message;
+    }
+    this.selectedTargets = resolved.selected_targets;
+    this.resolveWarnings = resolved.warnings;
+
+    const validated = parseAndValidateSelectedTargets(
+      this.root,
+      this.selectedTargets,
+      this.hostState,
+      this.parsedCache,
+    );
+    if ("error" in validated) {
+      return validated.error;
+    }
+    this.parsedByTarget = validated.parsedByTarget;
+    this.snapshotFingerprints();
+    this.membershipSignature = this.computeMembershipSignature();
+    this.initialized = true;
+    return null;
+  }
+
+  private membershipSignature: string | null = null;
+
+  /**
+   * Expand every selected tsconfig's file list again, without the session caches, so
+   * files added anywhere an `include` glob reaches (including new directories) are
+   * noticed. Returns null if any config can no longer be parsed.
+   */
+  private computeMembershipSignature(): string | null {
+    const uncached: ConfinedHostState = {
+      warnings: [],
+      workspaceResolutions: this.hostState.workspaceResolutions,
+    };
+    const parts: string[] = [];
+    for (const rel of this.selectedTargets) {
+      const parsed = parseConfigTarget(this.root, rel, uncached);
+      if ("error" in parsed) {
+        return null;
+      }
+      const files = [...parsed.parsed.fileNames];
+      if ((parsed.parsed.projectReferences ?? []).length > 0) {
+        files.push(...workspaceReferencedSourceRootNames(this.root, rel, uncached));
+      }
+      parts.push(`${rel}\0${[...new Set(files)].sort().join("\0")}`);
+    }
+    return parts.join("\n");
+  }
+
+  /** Fingerprint every workspace source file a built program loaded, so edits to
+   * files reached only through imports also invalidate the warm program. */
+  trackProgramFiles(program: ts.Program): void {
+    for (const sf of program.getSourceFiles()) {
+      const fn = sf.fileName;
+      if (this.sourceFingerprints.has(fn) || pathHasNodeModulesSegment(fn)) {
+        continue;
+      }
+      const rel = relPathFromAbs(this.root, fn);
+      if (rel === null) {
+        continue;
+      }
+      const fp = this.statFingerprint(rel);
+      if (fp !== null) {
+        this.sourceFingerprints.set(fn, fp);
+      }
+    }
+  }
+
+  getOrCreateProject(
+    targetRel: string,
+  ): { project: WarmTsProject } | { error: string } {
+    const existing = this.projects.get(targetRel);
+    if (existing) {
+      return { project: existing };
+    }
+    const created = createLanguageServiceProject(
+      this.root,
+      targetRel,
+      this.hostState,
+      this.documentRegistry,
+      this.parsedCache,
+    );
+    if ("error" in created) {
+      return created;
+    }
+    this.projects.set(targetRel, created.project);
+    return created;
+  }
+
+  loadedTargets(): string[] {
+    return [...this.projects.keys()].sort();
+  }
+}
+
+export function runImpactWithSession(
+  session: ImpactWorkspaceSession,
+  target: ImpactTarget,
+): ImpactResult {
+  const started = Date.now();
+  const root = session.root;
+
+  const fileErr = validateTargetFile(root, target.file);
   if (fileErr) {
     return unresolved(fileErr);
   }
 
-  const resolved = resolveTsconfigTargets({ root: options.root });
-  if (!resolved.ok) {
-    return unresolved(resolved.message);
+  const readyErr = session.ensureReady();
+  if (readyErr) {
+    return unresolved(readyErr);
   }
 
-  const hostState: ConfinedHostState = {
-    warnings: [],
-    workspaceResolutions: buildWorkspaceModuleResolutions(options.root),
-    sourceFileCache: new Map(),
-  };
-
-  const validateErr = validateAllSelectedTargets(
-    options.root,
-    resolved.selected_targets,
-    hostState,
-  );
-  if (validateErr) {
-    return unresolved(validateErr);
-  }
-
-  const nearest = findNearestTsconfig(options.root, options.target.file);
+  const hostState = session.hostState;
+  const parsedByTarget = session.parsedByTarget;
+  const nearest = findNearestTsconfig(root, target.file);
   const owningTsconfig = nearest.ok ? nearest.tsconfigRel : undefined;
-  const owningPkgName = owningPackageNameForTarget(
-    options.root,
-    options.target.file,
-  );
 
   const owningTargets = new Set<string>();
   if (owningTsconfig) {
     let expandedOwning: string[];
     try {
-      expandedOwning = expandEntryTarget(options.root, owningTsconfig);
+      expandedOwning = expandEntryTarget(root, owningTsconfig);
     } catch (exc) {
       return unresolved(exc instanceof Error ? exc.message : String(exc));
     }
@@ -991,253 +1578,268 @@ export function runImpact(options: RunImpactOptions): ImpactResult {
     for (const candidateRel of expandedOwning) {
       owningTargets.add(candidateRel);
       const owningParsed = parseConfigTarget(
-        options.root,
+        root,
         candidateRel,
         hostState,
+        session.parsedCache,
       );
       if (!("error" in owningParsed)) {
         parsedAny = true;
-        if (
-          parsedIncludesTargetFile(
-            options.root,
-            owningParsed.parsed,
-            options.target.file,
-          )
-        ) {
+        if (parsedIncludesTargetFile(root, owningParsed.parsed, target.file)) {
           anyIncluded = true;
         }
       }
     }
     if (parsedAny && !anyIncluded) {
       return unresolved(
-        `target file is not part of any resolved TypeScript program: ${options.target.file}`,
+        `target file is not part of any resolved TypeScript program: ${target.file}`,
       );
     }
   }
 
-  const parsedByTarget = new Map<string, ts.ParsedCommandLine>();
+  const searchPlan = buildTargetSearchPlan(
+    root,
+    target,
+    parsedByTarget,
+    hostState,
+    session.parsedCache,
+  );
+
   const targetsToBuild: string[] = [];
-  for (const targetRel of resolved.selected_targets) {
-    const parsedOrErr = parseConfigTarget(
-      options.root,
-      targetRel,
-      hostState,
-    );
-    if ("error" in parsedOrErr) {
-      return unresolved(`${targetRel}: ${parsedOrErr.error}`);
+  for (const targetRel of session.selectedTargets) {
+    const parsed = parsedByTarget.get(targetRel);
+    if (!parsed) {
+      continue;
     }
-    parsedByTarget.set(targetRel, parsedOrErr.parsed);
     const isOwning =
       owningTargets.has(targetRel) &&
-      parsedIncludesTargetFile(
-        options.root,
-        parsedOrErr.parsed,
-        options.target.file,
-      );
+      parsedIncludesTargetFile(root, parsed, target.file);
     if (
       isOwning ||
       programMightReferenceTarget(
-        options.root,
-        parsedOrErr.parsed,
-        options.target,
-        owningPkgName,
-        hostState.workspaceResolutions,
+        root,
+        targetRel,
+        parsed,
+        target,
+        searchPlan,
+        hostState,
+        session.parsedCache,
       )
     ) {
       targetsToBuild.push(targetRel);
     }
   }
 
-  const primary = buildProgramContainingFile(
-    options.root,
-    options.target.file,
-    targetsToBuild.length > 0
-      ? targetsToBuild
-      : resolved.selected_targets,
-    hostState,
-  );
-  if ("error" in primary) {
-    return unresolved(primary.error);
-  }
-
-  const collectNonDefRefs = (
-    program: ts.Program,
-    compilerHost: ts.CompilerHost,
-    sf: ts.SourceFile,
-    symbol: ts.Identifier,
-  ): ts.ReferenceEntry[] | undefined => {
-    const languageService = createLanguageServiceFromProgram(
-      program,
-      compilerHost,
-    );
-    const groups = languageService.findReferences(
-      sf.fileName,
-      symbol.getStart(sf),
-    );
-    if (!groups) {
-      return undefined;
-    }
-    const out: ts.ReferenceEntry[] = [];
-    for (const group of groups) {
-      for (const ref of group.references) {
-        if (!ref.isDefinition) {
-          out.push(ref);
-        }
+  const searchQueue =
+    targetsToBuild.length > 0 ? [...targetsToBuild] : [...session.selectedTargets];
+  const queuedTargets = new Set<string>(searchQueue);
+  const enqueueNewlyMatchingTargets = (): void => {
+    for (const targetRel of session.selectedTargets) {
+      if (queuedTargets.has(targetRel)) {
+        continue;
+      }
+      const parsed = parsedByTarget.get(targetRel);
+      if (!parsed) {
+        continue;
+      }
+      if (
+        programMightReferenceTarget(
+          root,
+          targetRel,
+          parsed,
+          target,
+          searchPlan,
+          hostState,
+          session.parsedCache,
+        )
+      ) {
+        queuedTargets.add(targetRel);
+        searchQueue.push(targetRel);
       }
     }
-    return out;
   };
 
-  const mergeDedupe = new Map<string, ImpactReference>();
-  const extraWarnings: string[] = [...primary.warnings];
+  // Pick the primary tsconfig containing the target file (preferring nearest tsconfig).
+  const primaryCandidates = [...searchQueue].sort((a, b) => {
+    if (owningTsconfig) {
+      if (a === owningTsconfig) return -1;
+      if (b === owningTsconfig) return 1;
+    }
+    return a.localeCompare(b);
+  });
 
-  const orderedSearch =
-    targetsToBuild.length > 0
-      ? targetsToBuild
-      : resolved.selected_targets;
-  const primaryTsconfig =
-    orderedSearch.find((t) =>
-      parsedIncludesTargetFile(
-        options.root,
-        parsedByTarget.get(t)!,
-        options.target.file,
-      ),
-    ) ?? orderedSearch[0];
+  let primaryProject: WarmTsProject | undefined;
+  let primaryProgram: ts.Program | undefined;
+  let primarySf: ts.SourceFile | undefined;
+  for (const candRel of primaryCandidates) {
+    const parsed = parsedByTarget.get(candRel);
+    if (!parsed || !parsedIncludesTargetFile(root, parsed, target.file)) {
+      continue;
+    }
+    const res = session.getOrCreateProject(candRel);
+    if ("error" in res) {
+      return unresolved(`${candRel}: ${res.error}`);
+    }
+    const prog = res.project.languageService.getProgram();
+    if (!prog) {
+      return unresolved(`${candRel}: failed to build TypeScript program`);
+    }
+    session.trackProgramFiles(prog);
+    if (expandSearchPlanFromProgram(searchPlan, prog, root)) {
+      enqueueNewlyMatchingTargets();
+    }
+    const sf = sourceFileForRel(prog, root, target.file);
+    if (sf) {
+      primaryProject = res.project;
+      primaryProgram = prog;
+      primarySf = sf;
+      break;
+    }
+  }
 
-  const primarySf = sourceFileForRel(
-    primary.program,
-    options.root,
-    options.target.file,
-  );
-  if (!primarySf) {
+  if (!primaryProject || !primaryProgram || !primarySf) {
     return unresolved(
-      `target file is not part of any resolved TypeScript program: ${options.target.file}`,
+      `target file is not part of any resolved TypeScript program: ${target.file}`,
     );
   }
+
   const primaryIdent = locateIdentifierAtLine(
     primarySf,
-    options.target.line,
-    options.target.name,
+    target.line,
+    target.name,
   );
   if (!primaryIdent) {
     return unresolved(
-      `cannot locate symbol ${options.target.name} at ${options.target.file}:${options.target.line}`,
+      `cannot locate symbol ${target.name} at ${target.file}:${target.line}`,
     );
   }
   const sharedTargetCanon = targetExportSymbol(
-    primary.program,
+    primaryProgram,
     primarySf,
     primaryIdent,
   );
   const sharedDefNameKeys = sharedTargetCanon
-    ? declarationNameKeys(sharedTargetCanon.declarations, options.root)
+    ? declarationNameKeys(sharedTargetCanon.declarations, root)
     : undefined;
 
+  const mergeDedupe = new Map<string, ImpactReference>();
+  const visitedPrograms: Array<{
+    program: ts.Program;
+    targetCanon: ts.Symbol;
+  }> = [];
   let searchedAny = false;
-  for (const targetRel of orderedSearch) {
-    const usePrimary =
-      primaryTsconfig !== undefined && targetRel === primaryTsconfig;
-    const built = usePrimary
-      ? {
-          program: primary.program,
-          compilerHost: primary.compilerHost,
-        }
-      : createProgramForConfig(options.root, targetRel, hostState);
-    if ("error" in built) {
-      return unresolved(`${targetRel}: ${built.error}`);
+
+  for (let qi = 0; qi < searchQueue.length; qi++) {
+    const targetRel = searchQueue[qi]!;
+    const projRes =
+      targetRel === primaryProject.targetRel
+        ? { project: primaryProject }
+        : session.getOrCreateProject(targetRel);
+    if ("error" in projRes) {
+      return unresolved(`${targetRel}: ${projRes.error}`);
     }
-    const sf = sourceFileForRel(
-      built.program,
-      options.root,
-      options.target.file,
-    );
+    const proj = projRes.project;
+    const program =
+      proj === primaryProject
+        ? primaryProgram
+        : proj.languageService.getProgram();
+    if (!program) {
+      return unresolved(`${targetRel}: failed to build TypeScript program`);
+    }
+    session.trackProgramFiles(program);
+    if (expandSearchPlanFromProgram(searchPlan, program, root)) {
+      enqueueNewlyMatchingTargets();
+      // Re-scan previously visited programs if the alias set widened or fell back.
+      const expandedFilter = searchPlan.needsFallback
+        ? undefined
+        : searchPlan.names;
+      for (const prev of visitedPrograms) {
+        const extraRefs = collectUsageRefsForTargetSymbol(
+          prev.program,
+          prev.targetCanon,
+          root,
+          expandedFilter,
+        );
+        for (const ref of refsToImpact(root, prev.program, extraRefs)) {
+          mergeDedupe.set(`${ref.file}:${ref.line}:${ref.column}`, ref);
+        }
+      }
+    }
+    const filterNames = searchPlan.needsFallback
+      ? undefined
+      : searchPlan.names;
+    const sf = sourceFileForRel(program, root, target.file);
     const mergedRefs: ts.ReferenceEntry[] = [];
+    let collectedCanon: ts.Symbol | undefined;
     if (sf) {
-      const ident = locateIdentifierAtLine(
-        sf,
-        options.target.line,
-        options.target.name,
-      );
+      const ident = locateIdentifierAtLine(sf, target.line, target.name);
       if (ident) {
         searchedAny = true;
-        const nonDef = collectNonDefRefs(
-          built.program,
-          built.compilerHost,
-          sf,
-          ident,
+        const groups = proj.languageService.findReferences(
+          sf.fileName,
+          ident.getStart(sf),
         );
-        if (nonDef === undefined) {
+        if (!groups) {
           return unresolved(
-            `findReferences returned no result for ${options.target.name}`,
+            `findReferences returned no result for ${target.name}`,
           );
         }
-        mergedRefs.push(
-          ...nonDef.filter((ref) =>
-            shouldEmitUsageReference(
-              built.program,
-              ref,
-              sharedTargetCanon,
-              options.root,
-              sharedDefNameKeys,
-            ),
-          ),
-        );
-        const targetCanon = targetExportSymbol(built.program, sf, ident);
+        for (const group of groups) {
+          for (const ref of group.references) {
+            if (
+              !ref.isDefinition &&
+              shouldEmitUsageReference(
+                program,
+                ref,
+                sharedTargetCanon,
+                root,
+                sharedDefNameKeys,
+              )
+            ) {
+              mergedRefs.push(ref);
+            }
+          }
+        }
+        const targetCanon = targetExportSymbol(program, sf, ident);
         if (targetCanon) {
+          collectedCanon = targetCanon;
           mergedRefs.push(
             ...collectUsageRefsForTargetSymbol(
-              built.program,
+              program,
               targetCanon,
-              options.root,
+              root,
+              filterNames,
             ),
           );
         }
       }
     }
     if (mergedRefs.length === 0 && sharedTargetCanon) {
+      collectedCanon = sharedTargetCanon;
       mergedRefs.push(
         ...collectUsageRefsForTargetSymbol(
-          built.program,
+          program,
           sharedTargetCanon,
-          options.root,
+          root,
+          filterNames,
         ),
       );
+    }
+    if (collectedCanon) {
+      visitedPrograms.push({ program, targetCanon: collectedCanon });
     }
     if (mergedRefs.length === 0) {
       continue;
     }
-    for (const ref of refsToImpact(options.root, built.program, mergedRefs)) {
+    for (const ref of refsToImpact(root, program, mergedRefs)) {
       mergeDedupe.set(`${ref.file}:${ref.line}:${ref.column}`, ref);
     }
   }
 
   if (!searchedAny) {
     return unresolved(
-      `target file is not part of any resolved TypeScript program: ${options.target.file}`,
+      `target file is not part of any resolved TypeScript program: ${target.file}`,
     );
-  }
-
-  if (mergeDedupe.size === 0) {
-    const primarySf = sourceFileForRel(
-      primary.program,
-      options.root,
-      options.target.file,
-    );
-    if (!primarySf) {
-      return unresolved(
-        `target file is not part of any resolved TypeScript program: ${options.target.file}`,
-      );
-    }
-    const identCheck = locateIdentifierAtLine(
-      primarySf,
-      options.target.line,
-      options.target.name,
-    );
-    if (!identCheck) {
-      return unresolved(
-        `cannot locate symbol ${options.target.name} at ${options.target.file}:${options.target.line}`,
-      );
-    }
   }
 
   const references = [...mergeDedupe.values()].sort(sortReferences);
@@ -1248,6 +1850,15 @@ export function runImpact(options: RunImpactOptions): ImpactResult {
     provenance: "compiler_verified",
     cold_start_ms,
     references,
-    warnings: [...resolved.warnings, ...extraWarnings, ...hostState.warnings],
+    warnings: [...session.resolveWarnings, ...hostState.warnings],
   };
+}
+
+export function runImpact(options: RunImpactOptions): ImpactResult {
+  const session = new ImpactWorkspaceSession(options.root);
+  try {
+    return runImpactWithSession(session, options.target);
+  } finally {
+    session.dispose();
+  }
 }

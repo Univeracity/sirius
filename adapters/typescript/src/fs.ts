@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 export const PROTOCOL = "sirius.adapter.v1";
-export const ADAPTER_VERSION = "0.3.2";
+export const ADAPTER_VERSION = "0.3.3";
 
 export const DEFAULT_SKIP_DIRS = new Set([
   "node_modules",

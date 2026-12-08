@@ -13,6 +13,14 @@ export interface ConfinedHostState {
   workspaceResolutions?: Map<string, string>;
   /** Parsed SourceFile cache for lib + node_modules declaration files (per invocation). */
   sourceFileCache?: Map<string, ts.SourceFile>;
+  /** Per-invocation confined file text cache (undefined = missing/rejected). */
+  fileTextCache?: Map<string, string | undefined>;
+  /** Per-invocation confined directory existence cache. */
+  dirExistsCache?: Map<string, boolean>;
+  /** Per-invocation confined realpath cache. */
+  realpathCache?: Map<string, string>;
+  /** Per-invocation TypeScript module resolution cache keyed by tsconfig/options key. */
+  moduleResolutionCaches?: Map<string, ts.ModuleResolutionCache>;
 }
 
 export const SIRIUS_TYPESCRIPT_WS_ROOT = "/__sirius_ws__";
@@ -211,7 +219,7 @@ function joinUnderRootAbs(rootAbs: string, relPosix: string): string {
   return segs.length === 0 ? rootAbs : path.join(rootAbs, ...segs);
 }
 
-function resolveConfinedPath(
+export function resolveConfinedPath(
   root: string,
   p: string,
   options: ts.CompilerOptions,
@@ -220,20 +228,27 @@ function resolveConfinedPath(
   if (isUnderBundledLib(options, p)) {
     return p;
   }
+  const cached = state.realpathCache?.get(p);
+  if (cached !== undefined) {
+    return cached;
+  }
   const rootAbs = workspaceRootAbs(root);
   const absPath = path.isAbsolute(p) ? path.normalize(p) : path.join(rootAbs, p);
   const rel = relUnderWorkspaceRoot(rootAbs, absPath);
   if (rel === null) {
+    state.realpathCache?.set(p, p);
     return p;
   }
   const resolved = resolveWorkspaceAbsPath(root, absPath, state);
+  let out: string;
   if (resolved.kind === "ok") {
     const tsPath = typescriptPathFromFsAbs(root, resolved.absPath);
-    if (tsPath !== null) {
-      return tsPath;
-    }
+    out = tsPath !== null ? tsPath : typescriptPathFromRel(root, rel);
+  } else {
+    out = typescriptPathFromRel(root, rel);
   }
-  return typescriptPathFromRel(root, rel);
+  state.realpathCache?.set(p, out);
+  return out;
 }
 
 function hasNodeModulesSegment(relPosix: string): boolean {
@@ -500,21 +515,27 @@ export function confinedDirectoryExists(
   absPath: string,
   state: ConfinedHostState,
 ): boolean {
+  const cached = state.dirExistsCache?.get(absPath);
+  if (cached !== undefined) {
+    return cached;
+  }
+  let exists = false;
   try {
     assertInsideWorkspace(root, absPath);
+    const resolved = resolveWorkspaceAbsPath(root, absPath, state);
+    if (resolved.kind === "ok") {
+      try {
+        const st = fs.lstatSync(resolved.absPath);
+        exists = st.isDirectory();
+      } catch {
+        exists = false;
+      }
+    }
   } catch {
-    return false;
+    exists = false;
   }
-  const resolved = resolveWorkspaceAbsPath(root, absPath, state);
-  if (resolved.kind !== "ok") {
-    return false;
-  }
-  try {
-    const st = fs.lstatSync(resolved.absPath);
-    return st.isDirectory();
-  } catch {
-    return false;
-  }
+  state.dirExistsCache?.set(absPath, exists);
+  return exists;
 }
 
 export function confinedGetDirectories(
@@ -583,20 +604,27 @@ export function readFileConfined(
   options: ts.CompilerOptions,
   state: ConfinedHostState,
 ): string | undefined {
+  if (state.fileTextCache?.has(absPath)) {
+    return state.fileTextCache.get(absPath);
+  }
+  let result: string | undefined;
   if (isUnderBundledLib(options, absPath)) {
-    return ts.sys.readFile(absPath);
+    result = ts.sys.readFile(absPath);
+  } else {
+    const segs = workspaceRelSegmentsFromPath(root, absPath);
+    if (segs === null) {
+      result = undefined;
+    } else {
+      const rel = segs.join("/");
+      if (!hasNodeModulesSegment(rel)) {
+        result = readStrictWorkspaceFile(root, absPath, state);
+      } else {
+        result = readNodeModulesWorkspaceFile(root, absPath, state);
+      }
+    }
   }
-
-  const segs = workspaceRelSegmentsFromPath(root, absPath);
-  if (segs === null) {
-    return undefined;
-  }
-  const rel = segs.join("/");
-  if (!hasNodeModulesSegment(rel)) {
-    return readStrictWorkspaceFile(root, absPath, state);
-  }
-
-  return readNodeModulesWorkspaceFile(root, absPath, state);
+  state.fileTextCache?.set(absPath, result);
+  return result;
 }
 
 type TypeScriptMatchFilesFn = (
@@ -846,6 +874,11 @@ export function makeConfinedCompilerHost(
     options,
     resolutions.size > 0 ? resolutions : undefined,
   );
+  const modCache = ts.createModuleResolutionCache(
+    rootAbs,
+    (f) => f,
+    resolveOptions,
+  );
   host.resolveModuleNameLiterals = (moduleLiterals, containingFile) => {
     return moduleLiterals.map((literal) => {
       const res = ts.resolveModuleName(
@@ -853,6 +886,7 @@ export function makeConfinedCompilerHost(
         containingFile,
         resolveOptions,
         host,
+        modCache,
       );
       return { resolvedModule: res.resolvedModule };
     });

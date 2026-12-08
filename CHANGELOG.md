@@ -2,6 +2,14 @@
 
 All notable changes to Sirius are documented in this file.
 
+## [0.3.3] - 2026-12-08
+
+### Added
+- **Warm TypeScript `impact` daemon:** The TypeScript adapter keeps language services warm in a per-user Unix-socket daemon that starts on first `impact` and exits after 5 idle minutes. `sirius daemon status` and `stop` also report and stop it (JSON: `ts_daemon`, `ts_stopped`). `--no-daemon`, `SIRIUS_NO_DAEMON=1` or `SIRIUS_TS_DAEMON=0` run cold. Each warm query re-checks `tsconfig` file lists and file fingerprints, a daemon from another adapter build is replaced, and a busy daemon is never replaced. The package's executable is now `dist/bin.js`; `dist/cli.js` still runs the adapter without the daemon.
+
+### Changed
+- **TypeScript `impact` search pruning:** Uses a TypeScript AST fixed-point alias closure (`import { a as b }`, `export { a as b }`, `import alias = Ns.a`, string-literal export/import aliases, CommonJS `exports` bindings, and JS `const { a: b } = require(...)` / `require(...).a` aliases) to prune untouched programs and files, and automatically falls back to searching every program when the target (or an alias of it) is default-exported, `export =`'d, or touches a syntax-broken file.
+
 ## [0.3.2] - 2026-12-07
 
 ### Fixed

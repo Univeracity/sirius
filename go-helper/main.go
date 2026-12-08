@@ -12,7 +12,7 @@ import (
 
 const (
 	helperName      = "sirius-go-helper"
-	helperVersion   = "0.3.2"
+	helperVersion   = "0.3.3"
 	protocolVersion = "sirius.code.v1"
 )
 
