@@ -7,8 +7,11 @@
 </p>
 
 <p align="center">
-  <strong>Compact code intelligence for coding agents.</strong><br>
-  Bundled Rust and Go intelligence, a first-party TypeScript adapter, and an open language protocol—through one CLI and MCP contract.
+  <strong>Compact code intelligence for coding agents.</strong>
+</p>
+
+<p align="center">
+  Bundled Rust and Go intelligence, first-party TypeScript, Python (preview), and C++ (preview) adapters, and an open language protocol—through one CLI and MCP contract.
 </p>
 
 <p align="center">
@@ -33,7 +36,7 @@
 
 ---
 
-Sirius gives coding agents the API signatures, resolved callers, compiler diagnostics, and diff-scoped PR review signals they need without wading through whole-file reads or raw toolchain dumps. It compacts outputs to a hard token budget over one CLI and local stdio MCP contract—with bundled Rust (`syn`, `cargo`, `rust-analyzer`) and Go (`go/types`, `go vet`, `go test`) intelligence, a first-party TypeScript adapter (`adapters/typescript`), and the open [`sirius.adapter.v1`](docs/ADAPTER-SPEC.md) external language protocol.
+Sirius gives coding agents the API signatures, resolved callers, compiler diagnostics, and diff-scoped PR review signals they need without wading through whole-file reads or raw toolchain dumps. It compacts outputs to a hard token budget over one CLI and local stdio MCP contract—with bundled Rust (`syn`, `cargo`, `rust-analyzer`) and Go (`go/types`, `go vet`, `go test`) intelligence, first-party TypeScript (`adapters/typescript`), Python (`adapters/python`, preview), and C++ (`adapters/cpp`, preview) adapters, and the open [`sirius.adapter.v1`](docs/ADAPTER-SPEC.md) external language protocol.
 
 ## Try Sirius
 
