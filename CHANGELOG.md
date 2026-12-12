@@ -2,6 +2,14 @@
 
 All notable changes to Sirius are documented in this file.
 
+## [0.4.1] - 2026-12-12
+
+### Added
+- **Automated PyPI OIDC Trusted Publishing (`publish-pypi`):** Release tags now publish `sirius-python` and `sirius-cpp` with PyPI OIDC attestations alongside GitHub Releases, crates.io, and npm.
+
+### Changed
+- **README & repository metadata:** Highlighted first-party Python (preview) and C++ (preview) adapters alongside Rust, Go, and TypeScript.
+
 ## [0.4.0] - 2026-12-12
 
 ### Added

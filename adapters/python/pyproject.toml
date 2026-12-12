@@ -1,6 +1,6 @@
 [project]
 name = "sirius-python"
-version = "0.4.0"
+version = "0.4.1"
 description = "First-party Python language adapter (sirius.adapter.v1) for Sirius"
 requires-python = ">=3.11"
 readme = "README.md"
