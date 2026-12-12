@@ -12,13 +12,14 @@ pub mod sigs;
 pub mod test_runner;
 pub mod trust;
 
+use cargo_metadata::RustSrc;
 use sirius_core::adapter::{
     probe_version_line, CheckOptions, CollectedItems, HolesOptions, ImpactResult, LanguageAdapter,
-    ProfileOptions, RawCheckOutput, RawTestOutput, SigsOptions, TestOptions, TrustOptions,
+    ProfileOptions, RawCheckOutput, RawProfileOutput, RawTestOutput, SigsOptions, TestOptions,
+    TrustOptions,
 };
 use sirius_core::protocol::{
-    CheckStatus, DoctorCheck, HoleEntry, Language, ProfileFinding, Provenance, SymbolEntry,
-    TrustFinding,
+    CheckStatus, DoctorCheck, HoleEntry, Language, Provenance, SymbolEntry, TrustFinding,
 };
 use sirius_core::root::WorkspaceRoot;
 
@@ -130,7 +131,7 @@ impl LanguageAdapter for RustAdapter {
         &self,
         workspace: &WorkspaceRoot,
         opts: &ProfileOptions,
-    ) -> Result<Vec<ProfileFinding>, String> {
+    ) -> Result<RawProfileOutput, String> {
         profile::check_rust_profile(workspace, opts)
     }
 
@@ -177,55 +178,53 @@ impl LanguageAdapter for RustAdapter {
                 false,
                 "Run `rustup component add rust-analyzer rust-src` for lsp_resolved impact queries.",
             ),
-            rust_src_check(),
+            rust_src_check(workspace),
         ]
     }
 }
 
-fn has_rust_core_src(root: &std::path::Path) -> bool {
-    root.join("core/src/lib.rs").is_file() || root.join("library/core/src/lib.rs").is_file()
-}
-
-fn rust_src_check() -> DoctorCheck {
-    if let Some(env_src) = std::env::var_os("RUST_SRC_PATH").filter(|v| !v.is_empty()) {
-        let path = std::path::PathBuf::from(env_src);
-        if has_rust_core_src(&path) {
+fn rust_src_check(workspace: &WorkspaceRoot) -> DoctorCheck {
+    let located = cargo_metadata::locate_rust_src(workspace, std::time::Duration::from_secs(30));
+    let (summary, hint) = match located {
+        Ok(RustSrc::Found { path, from_env }) => {
+            let via = if from_env { " (via RUST_SRC_PATH)" } else { "" };
             return DoctorCheck {
                 id: "rust_src".to_string(),
                 status: CheckStatus::Pass,
-                summary: "rust-src sysroot sources are available (via RUST_SRC_PATH).".to_string(),
+                summary: format!("rust-src sysroot sources are available{via}."),
                 provenance: Provenance::CompilerVerified,
                 path: Some(path.display().to_string()),
                 version: None,
                 hint: None,
             };
         }
-    }
-    if let Some(sysroot) = probe_version_line("rustc", &["--print", "sysroot"]) {
-        let src_dir = std::path::PathBuf::from(sysroot.trim()).join("lib/rustlib/src/rust");
-        if has_rust_core_src(&src_dir) {
-            return DoctorCheck {
-                id: "rust_src".to_string(),
-                status: CheckStatus::Pass,
-                summary: "rust-src sysroot sources are available.".to_string(),
-                provenance: Provenance::CompilerVerified,
-                path: Some(src_dir.display().to_string()),
-                version: None,
-                hint: None,
-            };
-        }
-    }
+        Ok(RustSrc::InvalidEnv(path)) => (
+            format!(
+                "RUST_SRC_PATH is set to {}, which has no `core` sources; Rust impact queries cannot resolve the workspace.",
+                path.display()
+            ),
+            "Unset RUST_SRC_PATH or point it at the `library` directory of rust-src.",
+        ),
+        Ok(RustSrc::Missing {
+            rustup_managed: true,
+            ..
+        }) => (
+            "rust-src sysroot sources were not found; rust-analyzer will try to add them through rustup on the first Rust impact query.".to_string(),
+            "Run `rustup component add rust-src` in this workspace so rust-analyzer can resolve core/std types and callers.",
+        ),
+        Ok(RustSrc::Missing { .. }) | Err(_) => (
+            "rust-src sysroot sources were not found; Rust impact queries cannot resolve the workspace.".to_string(),
+            "Install your distribution's rust-src package, set RUST_SRC_PATH, or run `rustup component add rust-src`.",
+        ),
+    };
     DoctorCheck {
         id: "rust_src".to_string(),
         status: CheckStatus::Warn,
-        summary: "rust-src sysroot sources were not found; rust-analyzer may return incomplete Rust impact results.".to_string(),
+        summary,
         provenance: Provenance::Advisory,
         path: None,
         version: None,
-        hint: Some(
-            "Run `rustup component add rust-src` so rust-analyzer can resolve core/std types and callers."
-                .to_string(),
-        ),
+        hint: Some(hint.to_string()),
     }
 }
 
@@ -302,20 +301,5 @@ mod tests {
                 "rust_src"
             ]
         );
-    }
-
-    #[test]
-    fn has_rust_core_src_recognizes_standard_and_library_layouts() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("sirius-rust-src-check-{nanos}"));
-        std::fs::create_dir_all(dir.join("library/core/src")).unwrap();
-        assert!(!has_rust_core_src(&dir));
-        std::fs::write(dir.join("library/core/src/lib.rs"), "").unwrap();
-        assert!(has_rust_core_src(&dir));
-        assert!(has_rust_core_src(&dir.join("library")));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

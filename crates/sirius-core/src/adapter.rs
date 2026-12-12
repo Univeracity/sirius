@@ -63,6 +63,18 @@ impl Default for TestOptions {
 pub struct ProfileOptions {
     pub offline: bool,
     pub config: SiriusConfig,
+    pub scopes: Vec<String>,
+    /// Compile only the Cargo packages containing `scopes`.
+    pub package_only: bool,
+    /// Compile only these Cargo packages.
+    pub packages: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RawProfileOutput {
+    pub findings: Vec<ProfileFinding>,
+    /// Cargo targets the profile covered, such as `rust:--workspace` or `rust:my-cli`.
+    pub selected_targets: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -191,7 +203,7 @@ pub trait LanguageAdapter {
         &self,
         workspace: &WorkspaceRoot,
         opts: &ProfileOptions,
-    ) -> Result<Vec<ProfileFinding>, String>;
+    ) -> Result<RawProfileOutput, String>;
 }
 
 /// Runs a read-only version probe command and returns its first non-empty output line.

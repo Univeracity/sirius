@@ -1,17 +1,74 @@
 use crate::check::parse_cargo_json_lines;
-use sirius_core::adapter::ProfileOptions;
+use crate::test_runner::{load_workspace_crate_graph, match_path_to_crates};
+use sirius_core::adapter::{ProfileOptions, RawProfileOutput};
 use sirius_core::protocol::{Language, ProfileFinding, Provenance};
 use sirius_core::root::WorkspaceRoot;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
+
+/// Resolves `--package` and `--package-only` to workspace members (name to package ID), or `None` for the whole
+/// workspace. Unlike a workspace run, a selection that cannot be resolved is an error: falling
+/// back would compile what the caller asked to leave out.
+fn resolve_profile_packages(
+    workspace: &WorkspaceRoot,
+    opts: &ProfileOptions,
+) -> Result<Option<BTreeMap<String, String>>, String> {
+    if !opts.package_only && opts.packages.is_empty() {
+        return Ok(None);
+    }
+    let graph = load_workspace_crate_graph(workspace)
+        .map_err(|err| format!("cannot resolve the package selection: {err}"))?;
+    let mut selected = BTreeSet::new();
+    for package in opts.packages.iter().map(|p| p.trim()) {
+        if !graph.crates.iter().any(|(name, _)| name == package) {
+            return Err(format!(
+                "package `{package}` is not a member of this Cargo workspace"
+            ));
+        }
+        selected.insert(package.to_string());
+    }
+    if opts.package_only {
+        for scope in &opts.scopes {
+            selected.extend(match_path_to_crates(scope, &graph));
+        }
+    }
+    let mut ids = graph.package_ids;
+    ids.retain(|name, _| selected.contains(name));
+    Ok(Some(ids))
+}
+
+fn message_is_from(line: &str, package_ids: &BTreeSet<&str>) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Origin<'a> {
+        #[serde(borrow)]
+        package_id: std::borrow::Cow<'a, str>,
+    }
+    serde_json::from_str::<Origin>(line)
+        .is_ok_and(|origin| package_ids.contains(origin.package_id.as_ref()))
+}
 
 /// Checks Sirius's agent-friendly Rust dialect profile according to `.sirius.toml` (or strict defaults).
 pub fn check_rust_profile(
     workspace: &WorkspaceRoot,
     opts: &ProfileOptions,
-) -> Result<Vec<ProfileFinding>, String> {
+) -> Result<RawProfileOutput, String> {
     if workspace.rust_manifest.is_none() {
-        return Ok(Vec::new());
+        return Ok(RawProfileOutput::default());
     }
+    let packages = resolve_profile_packages(workspace, opts)?;
+    if packages.as_ref().is_some_and(BTreeMap::is_empty) {
+        return Ok(RawProfileOutput::default());
+    }
+    let select = |cmd: &mut Command, all: &str| match &packages {
+        Some(packages) => {
+            for package in packages.keys() {
+                cmd.args(["-p", package]);
+            }
+        }
+        None => {
+            cmd.arg(all);
+        }
+    };
 
     let mut findings = Vec::new();
     let cfg = &opts.config;
@@ -20,7 +77,9 @@ pub fn check_rust_profile(
     if cfg.canonical_format {
         let mut fmt_cmd = Command::new("cargo");
         workspace.prepare_command(&mut fmt_cmd)?;
-        fmt_cmd.args(["fmt", "--all", "--", "--check", "-l"]);
+        fmt_cmd.arg("fmt");
+        select(&mut fmt_cmd, "--all");
+        fmt_cmd.args(["--", "--check", "-l"]);
         let fmt_out = sirius_core::policy::capture_command_output(&mut fmt_cmd)
             .map_err(|e| format!("failed to run `cargo fmt`: {e}"))?;
         if !fmt_out.status.success() {
@@ -79,7 +138,9 @@ pub fn check_rust_profile(
     if !enabled_lints.is_empty() {
         let mut cmd = Command::new("cargo");
         workspace.prepare_command(&mut cmd)?;
-        cmd.args(["clippy", "--workspace", "--message-format=json"]);
+        cmd.arg("clippy");
+        select(&mut cmd, "--workspace");
+        cmd.arg("--message-format=json");
         if opts.offline {
             cmd.arg("--offline");
         }
@@ -113,7 +174,20 @@ pub fn check_rust_profile(
             };
             return Err(format!("cargo clippy failed: {detail}"));
         }
-        for diag in parsed_diags {
+        // Cargo also lints the workspace dependencies it compiles for a selection. `--no-deps` would
+        // silence them, but it caches them as lint-free, so selecting one later would look clean.
+        let diags = match &packages {
+            Some(packages) => {
+                let ids: BTreeSet<&str> = packages.values().map(String::as_str).collect();
+                let selected: Vec<&str> = stdout
+                    .lines()
+                    .filter(|line| message_is_from(line, &ids))
+                    .collect();
+                parse_cargo_json_lines(&selected.join("\n"))
+            }
+            None => parsed_diags,
+        };
+        for diag in diags {
             let code = diag.code.unwrap_or_else(|| "rust_clippy".to_string());
             if enabled_lints.contains(&code.as_str()) {
                 findings.push(ProfileFinding {
@@ -134,5 +208,12 @@ pub fn check_rust_profile(
             .then_with(|| a.line.cmp(&b.line))
             .then_with(|| a.rule.cmp(&b.rule))
     });
-    Ok(findings)
+    let selected_targets = match packages {
+        Some(packages) => packages.keys().map(|p| format!("rust:{p}")).collect(),
+        None => vec!["rust:--workspace".to_string()],
+    };
+    Ok(RawProfileOutput {
+        findings,
+        selected_targets,
+    })
 }

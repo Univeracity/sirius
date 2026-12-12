@@ -1,6 +1,6 @@
 {
   "name": "sirius-typescript",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "First-party TypeScript language adapter (sirius.adapter.v1) for Sirius compact code intelligence",
   "license": "Apache-2.0",
   "homepage": "https://univeracity.com/sirius/",

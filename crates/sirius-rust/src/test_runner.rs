@@ -11,6 +11,8 @@ use std::process::Command;
 pub(crate) struct WorkspaceCrateGraph {
     pub(crate) crates: Vec<(String, String)>, // (name, rel_dir)
     pub(crate) rev_deps: BTreeMap<String, Vec<String>>,
+    /// Cargo package ID of each member, by name.
+    pub(crate) package_ids: BTreeMap<String, String>,
 }
 
 pub fn run_rust_tests(
@@ -115,6 +117,7 @@ pub(crate) fn load_workspace_crate_graph(
 
     let mut crates = Vec::new();
     let mut member_names = BTreeSet::new();
+    let mut package_ids = BTreeMap::new();
     for pkg in &meta.packages {
         if !member_ids.is_empty() && !member_ids.contains(pkg.id.as_str()) {
             continue;
@@ -128,6 +131,7 @@ pub(crate) fn load_workspace_crate_graph(
             .map(|p| normalize_rel(&p.to_string_lossy()))
             .unwrap_or_default();
         member_names.insert(pkg.name.clone());
+        package_ids.insert(pkg.name.clone(), pkg.id.clone());
         crates.push((pkg.name.clone(), rel));
     }
 
@@ -146,7 +150,11 @@ pub(crate) fn load_workspace_crate_graph(
         }
     }
 
-    Ok(WorkspaceCrateGraph { crates, rev_deps })
+    Ok(WorkspaceCrateGraph {
+        crates,
+        rev_deps,
+        package_ids,
+    })
 }
 
 pub(crate) fn match_path_to_crates(raw: &str, graph: &WorkspaceCrateGraph) -> Vec<String> {

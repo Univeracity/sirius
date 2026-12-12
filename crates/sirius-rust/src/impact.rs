@@ -1,4 +1,4 @@
-use crate::cargo_metadata::{verify_dependency_resolution, WORKSPACE_UNRESOLVED};
+use crate::cargo_metadata::{verify_dependency_resolution, verify_rust_src, WORKSPACE_UNRESOLVED};
 use crate::reference_context::ReferenceSource;
 use serde_json::{json, Value};
 use sirius_core::adapter::ImpactResult;
@@ -181,6 +181,7 @@ fn query_rust_analyzer_references(
     }
 
     let budget = crate::daemon::resolve_timeout_budget(root);
+    verify_rust_src(workspace, budget.cold_quiescent)?;
     verify_dependency_resolution(workspace, budget.cold_quiescent)?;
     let ra_bin = resolve_rust_analyzer_bin(root, workspace.root_handle.as_ref());
     let mut ra_cmd = Command::new(&ra_bin);

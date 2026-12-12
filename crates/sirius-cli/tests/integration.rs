@@ -2156,6 +2156,152 @@ mod tests {
 }
 
 #[test]
+fn end_to_end_package_scoped_profile_and_review() {
+    let ws = temp_workspace("pkg_profile_review");
+    write_file(
+        &ws,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
+    );
+    let member = |name: &str, deps: &str, lib: &str| {
+        write_file(
+            &ws,
+            &format!("crates/{name}/Cargo.toml"),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{deps}"
+            ),
+        );
+        write_file(&ws, &format!("crates/{name}/src/lib.rs"), lib);
+    };
+    // `cli` is clean, `core` (its dependency) breaks a lint and formatting, `ui` does not compile.
+    member(
+        "cli",
+        "core-lib = { path = \"../core-lib\" }\n",
+        "pub fn run() -> i32 {\n    core_lib::first(Some(1))\n}\n",
+    );
+    member(
+        "core-lib",
+        "",
+        "pub fn first(x: Option<i32>) -> i32 {\n  x.unwrap()\n}\n",
+    );
+    member("ui", "", "pub fn render() -> i32 {\n    \"broken\"\n}\n");
+    write_file(&ws, "docs/guide.md", "# Guide\n");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&ws)
+            .args(["-c", "user.email=test@example.com", "-c", "user.name=Test"])
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "baseline"]);
+
+    let run = |args: &[&str]| -> (bool, Value) {
+        let out = run_sirius(&ws, args);
+        let raw = if out.stdout.is_empty() {
+            &out.stderr
+        } else {
+            &out.stdout
+        };
+        let json = serde_json::from_slice(raw)
+            .unwrap_or_else(|e| panic!("{args:?}: {e}: {}", String::from_utf8_lossy(raw)));
+        (out.status.success(), json)
+    };
+    let cli_only = serde_json::json!(["rust:cli"]);
+
+    // The default still compiles every member, so the broken sibling fails both commands.
+    for (cmd, code) in [
+        (
+            &["profile", "check", "--offline"][..],
+            "profile_check_failed",
+        ),
+        (&["review", "--offline"][..], "review_profile_failed"),
+    ] {
+        let (ok, v) = run(cmd);
+        assert!(!ok, "{v}");
+        assert_eq!(v["code"], code);
+    }
+
+    // Either selector compiles `cli` and its dependency, and lints only `cli`.
+    for select in [
+        &["-p", "cli"][..],
+        &["--scope", "crates/cli", "--package-only"][..],
+    ] {
+        let (ok, v) = run(&[&["profile", "check", "--offline"][..], select].concat());
+        assert!(ok, "{v}");
+        assert_eq!(v["status"], "passed");
+        assert_eq!(v["selected_targets"], cli_only);
+
+        let (ok, v) = run(&[&["review", "--offline"][..], select].concat());
+        assert!(ok, "{v}");
+        assert_eq!(v["profile_targets"], cli_only);
+    }
+
+    // Violations in a selected package are still reported, and both selectors combine.
+    let (ok, v) = run(&[
+        "profile",
+        "check",
+        "--offline",
+        "-p",
+        "core-lib",
+        "-p",
+        "cli",
+    ]);
+    assert!(!ok, "{v}");
+    assert_eq!(
+        v["selected_targets"],
+        serde_json::json!(["rust:cli", "rust:core-lib"])
+    );
+    assert_eq!(v["by_rule"]["clippy::unwrap_used"], 1);
+    assert_eq!(v["by_rule"]["rust_canonical_format"], 1);
+
+    // The narrowed coverage is disclosed in the text and Markdown reports.
+    for (format, expected) in [
+        ("--text", "profile_targets: rust:cli"),
+        ("--markdown", "| Profile packages | **1** |"),
+    ] {
+        let out = run_sirius(&ws, &["review", "--offline", "-p", "cli", format]);
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(text.contains(expected), "{text}");
+    }
+
+    // A selection that matches nothing is never a clean pass.
+    for cmd in [&["profile", "check"][..], &["review"][..]] {
+        let (ok, v) = run(&[cmd, &["--offline", "-p", "typo"][..]].concat());
+        assert!(!ok, "{v}");
+        assert!(v["message"].as_str().unwrap().contains("`typo`"), "{v}");
+
+        let (ok, v) = run(&[cmd, &["--offline", "--package-only"][..]].concat());
+        assert!(!ok, "{v}");
+        assert_eq!(v["code"], "invalid_arguments");
+    }
+    let docs = ["--offline", "--scope", "docs", "--package-only"];
+    let (ok, v) = run(&[&["profile", "check"][..], &docs[..]].concat());
+    assert!(!ok, "{v}");
+    assert_eq!(v["status"], "no_targets");
+    let (ok, v) = run(&[&["review"][..], &docs[..]].concat());
+    assert!(!ok, "{v}");
+    assert_eq!(v["status"], "incomplete");
+
+    // In a mixed workspace only a scope with another checked language's sources is exempt.
+    write_file(&ws, "tools/go.mod", "module example.com/tools\n\ngo 1.22\n");
+    write_file(&ws, "tools/main.go", "package main\n\nfunc main() {}\n");
+    let tools = ["--offline", "--scope", "tools", "--package-only"];
+    for cmd in [&["profile", "check"][..], &["review"][..]] {
+        let (ok, v) = run(&[cmd, &tools[..]].concat());
+        assert!(ok, "{v}");
+        let (ok, v) = run(&[cmd, &docs[..]].concat());
+        assert!(!ok, "{v}");
+        assert!(v["warnings"][0].as_str().unwrap().contains("zero Cargo"));
+    }
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
 fn end_to_end_go_package_only_check_and_credible_signature_attachment() {
     let ws = temp_workspace("go_pkg_check_and_enrich");
     write_file(&ws, "go.mod", "module example.com/godemo\n\ngo 1.22\n");

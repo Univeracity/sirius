@@ -808,6 +808,49 @@ target_compile_definitions(fractional PRIVATE EXPECTED=22)
                     "unsupported compile option", self.impact("cpp", "ping", success=False)["message"]
                 )
 
+    def test_cpp_warning_and_sanitizer_flags(self):
+        self.write(
+            "main.cpp",
+            """int ping(){return 1;}
+#if defined(__has_feature)
+#if __has_feature(undefined_behavior_sanitizer)
+int use(int unused){return ping();}
+#endif
+#endif
+""",
+        )
+
+        def impact(flags, **options):
+            args = ["clang++", *flags, "-c", "main.cpp"]
+            row = {"directory": ".", "file": "main.cpp", "arguments": args}
+            self.write("compile_commands.json", json.dumps([row]))
+            return self.impact("cpp", "ping", **options)
+
+        # -Werror must not reject a unit over a warning, including one only GCC knows.
+        warnings = ["-Wall", "-Wextra", "-Weffc++", "-Wsuggest-final-types", "-Wno-c++98-compat", "-pedantic"]
+        self.assertEqual(impact([*warnings, "-Werror"]), set())
+        # Sanitizers reach Clang, because they select preprocessor branches.
+        sanitizers = ["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer"]
+        self.assertEqual(impact([*warnings, *sanitizers]), {("main.cpp", 4, 28)})
+        for flag in ("-Wl,-z,now", "-Wp,-include,x.h", "-fsanitize-ignorelist=/etc/passwd", "-fsanitize=../x"):
+            with self.subTest(flag=flag):
+                self.assertIn("unsupported compile option", impact([flag], success=False)["message"])
+
+    def test_cpp_concurrent_units_keep_every_reference_and_error(self):
+        self.write("ping.hpp", "int ping();\n")
+        units = [f"unit{i}.cpp" for i in range(9)]
+        for i, unit in enumerate(units):
+            self.write(unit, f'#include "ping.hpp"\nint use{i}(){{return ping();}}\n')
+        self.write(
+            "compile_commands.json",
+            json.dumps(
+                [{"directory": ".", "file": u, "arguments": ["clang++", "-c", u]} for u in units]
+            ),
+        )
+        self.assertEqual(self.impact("cpp", "ping"), {(u, 2, 19) for u in units})
+        self.write("unit7.cpp", '#error "broken unit"\n')
+        self.assertIn("unit7.cpp", self.impact("cpp", "ping", success=False)["message"])
+
     def test_cpp_system_include_boundary_and_order(self):
         # Both directories provide version.h. The workspace version calls ping.
         self.write("local/version.h", "inline int caller(){return ping();}\n")
@@ -1085,6 +1128,13 @@ target_compile_definitions(fractional PRIVATE EXPECTED=22)
         names = {s["name"] for s in self.cli("sigs", "--lang", "python")["symbols"]}
         self.assertEqual(names, {"ping"})
         self.assertEqual(self.cli("trust", "--lang", "python")["excluded_dirs_with_sources"], 1)
+
+    def test_python_other_platform_import_names_the_platform_setting(self):
+        self.write("windows.py", 'import sys\nassert sys.platform == "win32"\ndef console(): ...\n')
+        self.write("app.py", "from windows import console\ndef ping(): ...\nping()\n")
+        self.assertIn("pythonPlatform", self.impact("python", "app.ping", success=False)["message"])
+        self.write("pyrightconfig.json", '{"pythonPlatform": "All"}')
+        self.assertEqual(self.impact("python", "app.ping"), {("app.py", 3, 1)})
 
     def test_python_unresolved_import_names_the_stub_setting(self):
         self.write("lib.py", "import missing_9017\ndef ping(): pass\n")

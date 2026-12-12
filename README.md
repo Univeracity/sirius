@@ -17,7 +17,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="Apache-2.0 license" src="assets/badge-license.svg"></a>
   <a href="https://github.com/Univeracity/sirius/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/Univeracity/sirius/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://crates.io/crates/sirius-cli"><img alt="Version 0.4.2" src="assets/badge-version.svg"></a>
+  <a href="https://crates.io/crates/sirius-cli"><img alt="Version 0.4.3" src="assets/badge-version.svg"></a>
   <a href="#connect-a-coding-agent"><img alt="MCP 2026-07-28" src="assets/badge-mcp.svg"></a>
   <a href="CHANGELOG.md"><img alt="Status: Alpha" src="assets/badge-status.svg"></a>
 </p>
@@ -155,7 +155,7 @@ Commands emit compact JSON by default with total-response token budgeting and a 
 - Semantic lookup accepts an exact symbol, an unambiguous qualified suffix, a symbol ID, or a workspace-relative `file:line`. With `impact --compact`, `reference_groups` contains one-based `[line, column]` positions by file and enclosing declaration (`sirius_impact` with `compact: true` over MCP). With `sigs --compact`, `files` groups signature lines by file (`sirius_sigs` with `compact: true` over MCP).
 - When you know the Rust definition location, use `file:line` to identify the declaration directly. Sirius still resolves references across the workspace.
 - For a Rust semantic lookup that misses the source index, Sirius can resolve Cargo-qualified library paths such as `grep::searcher::Searcher::search_path` through re-exports in the analyzer's active configuration. The definition must map back to a source declaration in the workspace.
-- Use repeatable workspace-relative `--scope` arguments to focus on paths. `check --package-only` narrows compiler invocations to the selected packages. Regular Rust `check` covers the workspace, and scoped `profile check` still runs workspace-level format and lint checks before filtering findings.
+- Use repeatable workspace-relative `--scope` arguments to focus on paths. `check --package-only` narrows compiler invocations to the selected packages. Regular Rust `check` covers the workspace, and scoped `profile check` and `review` still run workspace-level format and lint checks before filtering findings. Add `--package-only` or `-p <crate>` to limit those checks to the selected Cargo packages. The report lists the packages covered.
 - Run `sirius profile init` to create `.sirius.toml` and `sirius profile check` to check its rules. Rules cover formatting and patterns such as Rust panics and ignored Go call results. `sirius holes` finds markers such as `todo!()`, `unimplemented!()`, and `// sirius:hole`.
 - Use `--session ID` for CLI query deltas and `--fresh` to request the full report. Legacy MCP connections automatically use a per-connection query cache. With modern MCP, queries return full reports and `check` and `test` accept explicit `since` snapshot IDs.
 - Rust caller lookups reuse a warm `rust-analyzer` broker when available. The first lookup can wait for indexing. Use `sirius daemon status --text` to check it or `--no-daemon` for one-shot lookups.
@@ -213,7 +213,7 @@ Use [the GitHub Action](.github/actions/sirius-review/action.yml) to put finding
 <details>
 <summary>GitHub Actions example and trust boundaries</summary>
 
-In a `pull_request` workflow, check out enough history to resolve the PR base. Pin the action and CLI install to a release tag (such as `v0.4.2`) or commit SHA from `Univeracity/sirius`:
+In a `pull_request` workflow, check out enough history to resolve the PR base. Pin the action and CLI install to a release tag (such as `v0.4.3`) or commit SHA from `Univeracity/sirius`:
 
 ```yaml
 - uses: actions/checkout@v7
@@ -221,10 +221,10 @@ In a `pull_request` workflow, check out enough history to resolve the PR base. P
     fetch-depth: 0
 
 - name: Install Sirius
-  run: cargo install --locked --git https://github.com/Univeracity/sirius --tag v0.4.2 sirius-cli
+  run: cargo install --locked --git https://github.com/Univeracity/sirius --tag v0.4.3 sirius-cli
 
 - name: Review pull request
-  uses: Univeracity/sirius/.github/actions/sirius-review@v0.4.2
+  uses: Univeracity/sirius/.github/actions/sirius-review@v0.4.3
   with:
     base-ref: ${{ github.event.pull_request.base.sha }}
     fail-on-holes: "true"

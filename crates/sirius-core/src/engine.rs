@@ -357,6 +357,8 @@ pub struct ProfileRequest {
     pub budget: usize,
     pub lang: Option<Language>,
     pub offline: bool,
+    pub package_only: bool,
+    pub packages: Vec<String>,
 }
 
 impl Default for ProfileRequest {
@@ -368,6 +370,8 @@ impl Default for ProfileRequest {
             budget: DEFAULT_PROFILE_BUDGET,
             lang: None,
             offline: false,
+            package_only: false,
+            packages: Vec::new(),
         }
     }
 }
@@ -383,6 +387,80 @@ pub struct ReviewRequest {
     pub fail_on_holes: bool,
     pub strict_baseline: bool,
     pub scan_vendor: bool,
+    pub package_only: bool,
+    pub packages: Vec<String>,
+}
+
+fn validate_package_selection(
+    command: &str,
+    package_only: bool,
+    scopes: &[String],
+    packages: &[String],
+) -> Result<(), EngineError> {
+    if package_only && scopes.is_empty() && packages.is_empty() {
+        return Err(EngineError::new(
+            "invalid_arguments",
+            "--package-only requires at least one --scope <PATH> or --package <PKG>",
+            Some(format!(
+                "Example: `sirius {command} --scope crates/my-cli --package-only`"
+            )),
+        ));
+    }
+    Ok(())
+}
+
+/// Explains a `profile` package selection that covered no Cargo package, so that it is never
+/// reported as clean. A scope holding another checked language's sources is not a mismatch.
+fn unmatched_profile_selection(
+    ws: &WorkspaceRoot,
+    opts: &ProfileOptions,
+    targets: &[String],
+    languages: &[Language],
+    adapters: &[AdapterRef<'_>],
+) -> Option<String> {
+    if !targets.is_empty() || (opts.packages.is_empty() && !opts.package_only) {
+        return None;
+    }
+    if opts.packages.is_empty() {
+        let mut extensions: Vec<&str> = Vec::new();
+        for adapter in adapters {
+            match adapter.as_adapter().language() {
+                Language::Rust => {}
+                lang if !languages.contains(&lang) => {}
+                Language::Go => extensions.push(".go"),
+                _ => extensions.extend(adapter.extra_diff_extensions().iter().map(String::as_str)),
+            }
+        }
+        if scopes_contain_source(ws, &opts.scopes, &extensions) {
+            return None;
+        }
+    }
+    Some(
+        "targeted profile check (--package-only / --package) matched zero Cargo packages"
+            .to_string(),
+    )
+}
+
+fn scopes_contain_source(ws: &WorkspaceRoot, scopes: &[String], extensions: &[&str]) -> bool {
+    if extensions.is_empty() {
+        return false;
+    }
+    scopes.iter().any(|scope| {
+        walkdir::WalkDir::new(ws.root.join(scope))
+            .into_iter()
+            .filter_entry(|e| {
+                let name = e.file_name().to_string_lossy();
+                e.depth() == 0
+                    || !e.file_type().is_dir()
+                    || !(name.starts_with('.')
+                        || matches!(&*name, "target" | "vendor" | "node_modules"))
+            })
+            .flatten()
+            .any(|e| {
+                let name = e.file_name().to_string_lossy();
+                e.file_type().is_file() && extensions.iter().any(|ext| name.ends_with(ext))
+            })
+    })
 }
 
 fn collect_gitattributes_hazards(
@@ -1931,13 +2009,7 @@ impl SiriusEngine {
         req: CheckRequest,
         session: &SessionContext,
     ) -> Result<CheckReport, EngineError> {
-        if req.package_only && req.scopes.is_empty() && req.packages.is_empty() {
-            return Err(EngineError::new(
-                "invalid_arguments",
-                "--package-only requires at least one --scope <PATH> or --package <PKG>",
-                Some("Example: `sirius check --scope crates/my-cli --package-only`".into()),
-            ));
-        }
+        validate_package_selection("check", req.package_only, &req.scopes, &req.packages)?;
         let ws = self.resolve_workspace(explicit_root)?;
         let req_scopes = confine_scopes(&ws, &req.scopes)?;
         if let Some(since) = req.since.as_deref() {
@@ -2990,12 +3062,14 @@ impl SiriusEngine {
                 root: ws.root.display().to_string(),
                 action: "init".to_string(),
                 config_path: Some(".sirius.toml".to_string()),
+                selected_targets: Vec::new(),
                 violation_count: 0,
                 by_rule: BTreeMap::new(),
                 shown_findings: 0,
                 used_tokens: 0,
                 budget_tokens: req.budget,
                 findings: Vec::new(),
+                warnings: Vec::new(),
                 omissions: Vec::new(),
             };
             return Ok((report, 0));
@@ -3012,6 +3086,12 @@ impl SiriusEngine {
             ));
         }
 
+        validate_package_selection(
+            "profile check",
+            req.package_only,
+            &req.scopes,
+            &req.packages,
+        )?;
         let req_scopes = confine_scopes(&ws, &req.scopes)?;
         let config = self.load_config(&ws)?;
         let adapters = self.select_adapters(&ws, &config, req.lang.as_ref())?;
@@ -3020,8 +3100,12 @@ impl SiriusEngine {
         let opts = ProfileOptions {
             offline: req.offline,
             config: config.clone(),
+            scopes: req_scopes.clone(),
+            package_only: req.package_only,
+            packages: req.packages,
         };
         let mut findings = Vec::new();
+        let mut selected_targets = Vec::new();
         let mut checked_languages = Vec::new();
         for adapter in &adapters {
             let adapter_lang = adapter.as_adapter().language();
@@ -3036,13 +3120,23 @@ impl SiriusEngine {
             }
             Self::verify_workspace_integrity(&ws)?;
             checked_languages.push(adapter_lang);
-            let items = adapter
+            let out = adapter
                 .as_adapter()
                 .check_profile(&ws, &opts)
                 .map_err(|err| EngineError::new("profile_check_failed", err, None))?;
-            findings.extend(items);
+            findings.extend(out.findings);
+            selected_targets.extend(out.selected_targets);
         }
         Self::verify_workspace_integrity(&ws)?;
+        let warnings: Vec<String> = unmatched_profile_selection(
+            &ws,
+            &opts,
+            &selected_targets,
+            &checked_languages,
+            &adapters,
+        )
+        .into_iter()
+        .collect();
 
         if !req_scopes.is_empty() {
             findings.retain(|f| path_matches_scopes(&f.file, &req_scopes));
@@ -3059,7 +3153,7 @@ impl SiriusEngine {
             .unwrap_or(false)
             .then(|| ".sirius.toml".to_string());
 
-        let status = if checked_languages.is_empty() {
+        let status = if checked_languages.is_empty() || !warnings.is_empty() {
             "no_targets"
         } else if violation_count > 0 {
             "failed"
@@ -3074,12 +3168,14 @@ impl SiriusEngine {
             root: ws.root.display().to_string(),
             action: "check".to_string(),
             config_path: cfg_path,
+            selected_targets,
             violation_count,
             by_rule,
             shown_findings: 0,
             used_tokens: 0,
             budget_tokens: req.budget,
             findings: Vec::new(),
+            warnings,
             omissions: Vec::new(),
         };
         let envelope_tokens = estimate_json_tokens(&report);
@@ -3108,6 +3204,7 @@ impl SiriusEngine {
         explicit_root: Option<&Path>,
         req: ReviewRequest,
     ) -> Result<ReviewReport, EngineError> {
+        validate_package_selection("review", req.package_only, &req.scopes, &req.packages)?;
         let ws = self.resolve_workspace(explicit_root)?;
         let req_scopes = confine_scopes(&ws, &req.scopes)?;
         let config = self.load_config(&ws)?;
@@ -3165,6 +3262,9 @@ impl SiriusEngine {
         let profile_opts = ProfileOptions {
             offline: req.offline,
             config: config.clone(),
+            scopes: req_scopes.clone(),
+            package_only: req.package_only,
+            packages: req.packages,
         };
         let holes_opts = HolesOptions {
             scope: single_scope,
@@ -3173,6 +3273,7 @@ impl SiriusEngine {
 
         let mut trust_findings = Vec::new();
         let mut profile_findings = Vec::new();
+        let mut profile_targets = Vec::new();
         let mut holes = Vec::new();
         let mut warnings = Vec::new();
         let mut skipped_symlinks = 0usize;
@@ -3225,11 +3326,12 @@ impl SiriusEngine {
                 changed_unscanned_set.insert(f);
             }
 
-            let p_items = adapter
+            let profile_out = adapter
                 .as_adapter()
                 .check_profile(&ws, &profile_opts)
                 .map_err(|err| EngineError::new("review_profile_failed", err, None))?;
-            profile_findings.extend(p_items);
+            profile_findings.extend(profile_out.findings);
+            profile_targets.extend(profile_out.selected_targets);
 
             let h_collected = adapter
                 .as_adapter()
@@ -3243,6 +3345,13 @@ impl SiriusEngine {
             }
         }
         Self::verify_workspace_integrity(&ws)?;
+        warnings.extend(unmatched_profile_selection(
+            &ws,
+            &profile_opts,
+            &profile_targets,
+            &checked_languages,
+            &adapters,
+        ));
 
         if !req_scopes.is_empty() {
             trust_findings.retain(|f| path_matches_scopes(&f.file, &req_scopes));
@@ -3385,6 +3494,7 @@ impl SiriusEngine {
             existing_hazard_count,
             hazards_by_category,
             hazards: trust_findings,
+            profile_targets,
             profile_violation_count,
             existing_profile_violation_count,
             profile_by_rule,
@@ -3410,7 +3520,7 @@ impl SiriusEngine {
 mod tests {
     use super::*;
     use crate::adapter::{CollectedItems, ImpactResult, RawCheckOutput, RawTestOutput};
-    use crate::protocol::{DiagnosticEntry, HoleEntry, ProfileFinding, TrustFinding};
+    use crate::protocol::{DiagnosticEntry, HoleEntry, TrustFinding};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -3496,8 +3606,8 @@ mod tests {
             &self,
             _ws: &WorkspaceRoot,
             _opts: &ProfileOptions,
-        ) -> Result<Vec<ProfileFinding>, String> {
-            Ok(Vec::new())
+        ) -> Result<crate::adapter::RawProfileOutput, String> {
+            Ok(Default::default())
         }
     }
 

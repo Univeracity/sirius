@@ -78,6 +78,9 @@ fn print_review_human(report: &ReviewReport) {
         let langs: Vec<&str> = report.languages.iter().map(|l| l.as_str()).collect();
         println!("  languages: {}", langs.join(", "));
     }
+    if !report.profile_targets.is_empty() {
+        println!("  profile_targets: {}", report.profile_targets.join(", "));
+    }
     if !report.coverage_gaps.is_empty() {
         println!("  coverage_gaps: {}", report.coverage_gaps.join("; "));
     }
@@ -229,6 +232,18 @@ pub fn render_review_markdown(report: &ReviewReport) -> String {
         },
         report.existing_profile_violation_count
     ));
+    // The default covers every package. Say so only when the caller narrowed it.
+    if report
+        .profile_targets
+        .iter()
+        .any(|t| t != "rust:--workspace")
+    {
+        out.push_str(&format!(
+            "| Profile packages | **{}** | Other Cargo packages were not profiled: `{}` only |\n",
+            report.profile_targets.len(),
+            report.profile_targets.join("`, `")
+        ));
+    }
     out.push_str(&format!(
         "| Open typed holes (`holes`) | **{}** | `todo!`, `unimplemented!`, Go `sirius:hole` / `panic(\"todo\")` ({} baseline outside diff) |\n",
         report.hole_count, report.existing_hole_count

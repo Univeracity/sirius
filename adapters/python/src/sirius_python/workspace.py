@@ -16,7 +16,7 @@ SKIP = {
     "node_modules",
     "target",
 }
-MAX_FILE_BYTES = 4 * 1024 * 1024
+MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_FILES = 4096
 MAX_SCAN_BYTES = 64 * 1024 * 1024
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW

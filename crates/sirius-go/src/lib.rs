@@ -8,11 +8,12 @@ pub mod test_runner;
 use serde::{Deserialize, Serialize};
 use sirius_core::adapter::{
     probe_version_line, CheckOptions, CollectedItems, HolesOptions, ImpactResult, LanguageAdapter,
-    ProfileOptions, RawCheckOutput, RawTestOutput, SigsOptions, TestOptions, TrustOptions,
+    ProfileOptions, RawCheckOutput, RawProfileOutput, RawTestOutput, SigsOptions, TestOptions,
+    TrustOptions,
 };
 use sirius_core::protocol::{
-    CheckStatus, DoctorCheck, HoleEntry, ImpactRef, Language, ProfileFinding, Provenance,
-    SymbolEntry, TrustFinding, PROTOCOL_VERSION,
+    CheckStatus, DoctorCheck, HoleEntry, ImpactRef, Language, Provenance, SymbolEntry,
+    TrustFinding, PROTOCOL_VERSION,
 };
 use sirius_core::root::WorkspaceRoot;
 use std::path::{Path, PathBuf};
@@ -309,8 +310,12 @@ impl LanguageAdapter for GoAdapter {
         &self,
         workspace: &WorkspaceRoot,
         opts: &ProfileOptions,
-    ) -> Result<Vec<ProfileFinding>, String> {
-        profile::check_go_profile(workspace, opts)
+    ) -> Result<RawProfileOutput, String> {
+        // gofmt and the AST rules compile nothing, so they always cover each whole module.
+        Ok(RawProfileOutput {
+            findings: profile::check_go_profile(workspace, opts)?,
+            selected_targets: Vec::new(),
+        })
     }
 
     fn doctor_checks(&self, workspace: &WorkspaceRoot) -> Vec<DoctorCheck> {

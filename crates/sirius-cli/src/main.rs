@@ -98,6 +98,8 @@ enum Command {
         budget: usize,
         lang: Option<Language>,
         offline: bool,
+        package_only: bool,
+        packages: Vec<String>,
     },
     Review {
         base: Option<String>,
@@ -108,6 +110,8 @@ enum Command {
         fail_on_holes: bool,
         strict_baseline: bool,
         scan_vendor: bool,
+        package_only: bool,
+        packages: Vec<String>,
     },
     Daemon {
         action: String,
@@ -649,6 +653,8 @@ where
             budget: budget.unwrap_or(DEFAULT_PROFILE_BUDGET),
             lang,
             offline,
+            package_only,
+            packages,
         },
         Some("review") => Command::Review {
             base,
@@ -659,6 +665,8 @@ where
             fail_on_holes,
             strict_baseline,
             scan_vendor,
+            package_only,
+            packages,
         },
         Some("daemon") => Command::Daemon {
             action: positional
@@ -794,8 +802,10 @@ fn print_help() {
          OPTIONS:\n\
          \x20 -r, --root <PATH>           Explicit workspace root (overrides auto-discovery and $SIRIUS_ROOT)\n\
          \x20 --scope <PATH>              Repeatable lane/path prefix filter (or comma-separated $SIRIUS_SCOPE)\n\
-         \x20 --package-only              For `check`, resolve --scope paths to Cargo/Go packages (avoids full --workspace)\n\
-         \x20 -p, --package <PKG>         For `check`, repeatable Cargo crate or Go package selector (e.g. `my-cli`, `./pkg/api`)\n\
+         \x20 --package-only              For `check`, resolve --scope paths to Cargo/Go packages (avoids full --workspace);\n\
+         \x20                             for `profile check` and `review`, limit Rust profile compilation likewise\n\
+         \x20 -p, --package <PKG>         Repeatable package selector: Cargo crate or Go package for `check` (e.g. `my-cli`, `./pkg/api`),\n\
+         \x20                             Cargo crate for `profile check` and `review`\n\
          \x20 --budget <TOKENS>           Token budget for context-packed outputs\n\
          \x20 --lang <LANG>               Restrict query to a language (rust, go, or external adapter id)\n\
          \x20 --since <SNAPSHOT_ID>       Return only deltas since a prior check/test snapshot\n\
@@ -1373,12 +1383,18 @@ fn run_profile(
                 "sirius profile check [{status}] violations={} (~{}/{} tokens)",
                 report.violation_count, report.used_tokens, report.budget_tokens
             );
+            if !report.selected_targets.is_empty() {
+                println!("  targets: {}", report.selected_targets.join(", "));
+            }
             for f in &report.findings {
                 let loc = match f.line {
                     Some(l) => format!("{}:{l}", f.file),
                     None => f.file.clone(),
                 };
                 println!("  [{}] {} — {}", f.rule, loc, f.message);
+            }
+            for w in &report.warnings {
+                println!("  warning: {w}");
             }
         }
         OutputFormat::DevelishToolResult => {
@@ -2280,6 +2296,8 @@ fn main() -> ExitCode {
             budget,
             lang,
             offline,
+            package_only,
+            packages,
         } => run_profile(
             &engine,
             parsed.root.as_deref(),
@@ -2290,6 +2308,8 @@ fn main() -> ExitCode {
                 budget,
                 lang,
                 offline,
+                package_only,
+                packages,
             },
             parsed.format,
         ),
@@ -2302,6 +2322,8 @@ fn main() -> ExitCode {
             fail_on_holes,
             strict_baseline,
             scan_vendor,
+            package_only,
+            packages,
         } => review::run_review(
             &engine,
             parsed.root.as_deref(),
@@ -2315,6 +2337,8 @@ fn main() -> ExitCode {
                 fail_on_holes,
                 strict_baseline,
                 scan_vendor,
+                package_only,
+                packages,
             },
             parsed.format,
         ),

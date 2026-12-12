@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from sirius_python.lsp import WORK, isolated_snapshot, semantic_result, source_lines
@@ -22,6 +23,13 @@ SOURCE = UNITS + HEADERS
 # CMake emits this configure-time probe next to the compilation database.
 # Generated application sources under build/ still need their own commands.
 CMAKE_PROBE = re.compile(r"(?:^|/)CMakeFiles/\d+(?:\.\d+)+/CompilerIdCXX/CMakeCXXCompilerId\.cpp$")
+
+
+# Units parse independently. A few at once fit larger projects into the deadline.
+MAX_INDEXERS = 4
+# Sanitizers change feature-test macros, so Clang needs them. Options naming a file
+# (such as -fsanitize-ignorelist) stay unsupported.
+SANITIZER = re.compile(r"-f(?:no-)?sanitize(?:-recover|-trap)?(?:=[a-z][\w,-]*)?")
 
 
 def is_source(path):
@@ -227,6 +235,9 @@ def compile_database(raw, root, sources):
                 "-pipe",
                 "-fcolor-diagnostics",
                 "-fno-color-diagnostics",
+                "-pedantic",
+                "-pedantic-errors",
+                "-w",
             ) or re.fullmatch(r"-g(?:gdb)?[0-3]?|-fdiagnostics-color=(?:always|auto|never)", arg):
                 continue
             elif arg.startswith(("-I", "-iquote", "-isystem")):
@@ -251,7 +262,11 @@ def compile_database(raw, root, sources):
                 if not name:
                     raise ValueError(f"invalid macro option for {unit}")
                 normalized.extend([arg[:2], value])
-            elif re.fullmatch(r"-W[\w=-]+|-O[0-3szg]|-Ofast|-std=[\w+]+", arg) or arg in (
+            elif re.fullmatch(r"-W(?!no-)[\w=+-]+", arg):
+                # Warnings never affect name binding. Forwarding these could only reject a unit,
+                # through -Werror or a warning that Clang doesn't know.
+                continue
+            elif re.fullmatch(r"-Wno-[\w=+-]+|-O[0-3szg]|-Ofast|-std=[\w+]+", arg) or SANITIZER.fullmatch(arg) or arg in (
                 "-pthread",
                 "-fPIC",
                 "-fpic",
@@ -259,6 +274,8 @@ def compile_database(raw, root, sources):
                 "-fpie",
                 "-fno-exceptions",
                 "-fno-rtti",
+                "-fomit-frame-pointer",
+                "-fno-omit-frame-pointer",
                 "-fvisibility=default",
                 "-fvisibility=hidden",
                 "-fvisibility=protected",
@@ -315,6 +332,15 @@ def index_unit(prefix, deadline, command, name):
         yield kind, usr, (path[len(WORK) + 1 :], int(row), int(col))
 
 
+def index_units(prefix, deadline, commands, name):
+    """Index units concurrently and yield their records in command order."""
+    executor = ThreadPoolExecutor(max_workers=min(MAX_INDEXERS, len(commands), os.cpu_count() or 1))
+    try:
+        yield from executor.map(lambda c: list(index_unit(prefix, deadline, c, name)), commands)
+    finally:
+        executor.shutdown(cancel_futures=True)
+
+
 def resolve(commands, sources, entry, anchor, helper):
     """Join each active spelling to its compiler identity across all configurations."""
     declarations = defaultdict(set)
@@ -323,8 +349,8 @@ def resolve(commands, sources, entry, anchor, helper):
     sites = defaultdict(lambda: defaultdict(set))
     included = set()
     with isolated_snapshot(sources, [(helper, "/opt/sirius-cpp-index")]) as (prefix, deadline):
-        for number, command in enumerate(commands):
-            for kind, usr, site in index_unit(prefix, deadline, command, entry["name"]):
+        for number, records in enumerate(index_units(prefix, deadline, commands, entry["name"])):
+            for kind, usr, site in records:
                 if site[0] not in sources:
                     raise ValueError(f"compiler indexed an unknown file: {site[0]}")
                 if kind == b"I":

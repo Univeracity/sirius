@@ -2,6 +2,22 @@
 
 All notable changes to Sirius are documented in this file.
 
+## [0.4.3] - 2026-12-12
+
+### Added
+- **Package-scoped `profile check` and `review` (`#13`):** `-p, --package <PKG>` and `--package-only` with `--scope` now limit the Rust profile to the selected Cargo packages, so an unrelated workspace member that is slow or broken no longer blocks them. Cargo still compiles the selection's dependencies. Only the selected packages are formatted, linted and reported. The default still covers the whole workspace. Reports name what ran in `selected_targets` (`profile`) and `profile_targets` (`review`), and a selection that matches no package never passes. `sirius_profile` and `sirius_review` accept `package_only`, `package` and `packages` over MCP. These options were previously accepted on the command line and ignored.
+
+### Changed
+- C++ `impact` indexes up to four translation units at once, so larger projects finish within the time limit.
+- The Python and C++ adapters accept source files up to 8 MiB, up from 4 MiB.
+
+### Fixed
+- **Rust `impact` checks for standard library sources first (`#12`):** A `RUST_SRC_PATH` without `core` sources, or a toolchain without `rust-src` that rustup doesn't manage, now returns `workspace_unresolved` before rust-analyzer starts. When rustup manages the toolchain, rust-analyzer can still add the missing component itself.
+- `sirius doctor` checks `rust-src` for the toolchain the workspace selects (such as one pinned in `rust-toolchain.toml`), not the one for the current directory, and reports an invalid `RUST_SRC_PATH`.
+- C++ `impact` accepts sanitizer flags and any `-W` warning option, such as `-Weffc++`. Options that enable warnings or turn them into errors no longer reach Clang, so `-Werror` cannot reject a unit over a warning Clang alone reports.
+- Python `impact` errors for names defined only on another platform now point to Pyright's `pythonPlatform` setting.
+- `sirius daemon start` no longer fails with "already listening" when it runs while a previous daemon is still shutting down.
+
 ## [0.4.2] - 2026-12-12
 
 ### Security

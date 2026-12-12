@@ -52,7 +52,7 @@ sirius test --affected --text
 # 6. Diff-scoped advisory hazards, typed holes, and dialect profile
 sirius trust --diff --base origin/main --text
 sirius holes --text
-sirius profile check --text
+sirius profile check --text            # add -p my-cli to lint one Cargo package (also works with review)
 
 # 7. Single-command PR governance summary (trust --diff + profile + holes)
 sirius review --base origin/main --format markdown
@@ -61,7 +61,7 @@ sirius review --base origin/main --format markdown
 ## Multi-Turn Sessions & Parallel Swarm Lanes
 
 - **CLI session delta cache:** Set `SIRIUS_SESSION=<id>` (or pass `--session <ID>`) to elide unchanged outputs (`unchanged: true`) and auto-chain `check`/`test` `--since` snapshots. Pass `--fresh` whenever you need the full un-elided payload.
-- **Swarm lane isolation:** Pass repeatable workspace-relative `--scope <PATH>` (or `SIRIUS_SCOPE=crates/a,crates/b`) on `sigs`, `check`, `test`, `trust`, `holes`, `profile`, and `review` so findings and targets stay restricted to your lane (`check --package-only` and `test --scope` execute package-scoped Cargo/Go runs; `profile check --scope` filters reported findings).
+- **Swarm lane isolation:** Pass repeatable workspace-relative `--scope <PATH>` (or `SIRIUS_SCOPE=crates/a,crates/b`) on `sigs`, `check`, `test`, `trust`, `holes`, `profile`, and `review` so findings and targets stay restricted to your lane (`check --package-only` and `test --scope` execute package-scoped Cargo/Go runs; `profile check --scope` and `review --scope` filter reported findings after a workspace-wide Rust lint; add `--package-only` or `-p <crate>` to lint only those Cargo packages).
 - **Partial AST scans:** If `sigs`/`trust`/`holes`/`review` returns `incomplete: true`, some files could not be read or parsed—do **not** treat it as a complete clean pass; inspect `warnings`. For `check`/`test` statuses, see **Fail-closed statuses** below.
 - **Concurrent edits:** `explain` and `impact` emit `file_sha256` anchors—if a shared file changes mid-flight, re-read before patching.
 - **MCP sessions:** Legacy sessions can elide unchanged results per connection. Modern MCP returns full results and supports explicit `since` for `check` and `test`.

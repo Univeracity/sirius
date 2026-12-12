@@ -1,4 +1,4 @@
-use crate::cargo_metadata::verify_dependency_resolution;
+use crate::cargo_metadata::{verify_dependency_resolution, verify_rust_src};
 use crate::impact::{
     handle_server_request, parse_lsp_references_response, path_to_file_uri, read_lsp_message,
     refresh_workspace_error, resolve_rust_analyzer_bin, send_lsp,
@@ -787,7 +787,16 @@ pub(crate) fn query_qualified_definition(
 fn stop_broker_socket(sock_path: &Path, req: &DaemonQuery) -> bool {
     match send_broker_request(sock_path, req, Duration::from_secs(3)) {
         Ok(resp) => resp.ok,
-        Err(err) if err.kind() == ErrorKind::ConnectionRefused => {
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
+            ) =>
+        {
+            // Removes the file only if it is an owned socket that now refuses connections.
             let _ = prepare_daemon_socket(sock_path);
             false
         }
@@ -1596,35 +1605,59 @@ impl Broker {
 }
 
 fn prepare_daemon_socket(sock_path: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(sock_path) {
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(format!(
-                "inspect daemon socket {}: {err}",
-                sock_path.display()
-            ))
+    // A listener fd can briefly remain open in a dying daemon or a sibling thread's
+    // pre-exec forked child. Retry a few times before concluding a live daemon owns it.
+    const MAX_LIVE_RETRIES: usize = 8;
+    const LIVE_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+    for attempt in 0..MAX_LIVE_RETRIES {
+        match fs::symlink_metadata(sock_path) {
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                return Err(format!(
+                    "inspect daemon socket {}: {err}",
+                    sock_path.display()
+                ))
+            }
+            Ok(meta) if !is_owned_socket(&meta) => {
+                return Err(format!(
+                    "refusing unsafe daemon socket {}",
+                    sock_path.display()
+                ));
+            }
+            Ok(_) => {}
         }
-        Ok(meta) if !is_owned_socket(&meta) => {
-            return Err(format!(
-                "refusing unsafe daemon socket {}",
-                sock_path.display()
-            ));
+        match UnixStream::connect(sock_path) {
+            Ok(stream) => {
+                drop(stream);
+                if attempt + 1 == MAX_LIVE_RETRIES {
+                    return Err(format!(
+                        "sirius daemon already listening at {}",
+                        sock_path.display()
+                    ));
+                }
+                thread::sleep(LIVE_RETRY_DELAY);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.kind() == ErrorKind::ConnectionRefused => {
+                return match fs::remove_file(sock_path) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(format!(
+                        "remove stale daemon socket {}: {e}",
+                        sock_path.display()
+                    )),
+                };
+            }
+            Err(err) => {
+                return Err(format!(
+                    "connect to daemon socket {}: {err}",
+                    sock_path.display()
+                ));
+            }
         }
-        Ok(_) => {}
     }
-    match UnixStream::connect(sock_path) {
-        Ok(_) => Err(format!(
-            "sirius daemon already listening at {}",
-            sock_path.display()
-        )),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) if err.kind() == ErrorKind::ConnectionRefused => fs::remove_file(sock_path)
-            .map_err(|err| format!("remove stale daemon socket {}: {err}", sock_path.display())),
-        Err(err) => Err(format!(
-            "connect to daemon socket {}: {err}",
-            sock_path.display()
-        )),
-    }
+    unreachable!()
 }
 
 /// Runs the singular global `rust-analyzer` broker daemon listening on `ra-broker.sock`.
@@ -1723,9 +1756,12 @@ pub fn run_ra_daemon(
         }
     }
 
-    broker.clear_all();
-    let _ = fs::remove_file(&sock_path);
+    // Remove both files while still listening. Once the socket refuses connections, a
+    // replacement daemon may claim these paths, and they are no longer ours to delete.
     let _ = fs::remove_file(&lock_path);
+    let _ = fs::remove_file(&sock_path);
+    drop(listener);
+    broker.clear_all();
     Ok(())
 }
 
@@ -1855,6 +1891,7 @@ fn verify_workspace_cargo_graph(
     if workspace.root_identity != expected {
         return Err("workspace root identity changed before Cargo metadata".to_string());
     }
+    verify_rust_src(&workspace, timeout)?;
     verify_dependency_resolution(&workspace, timeout)
 }
 

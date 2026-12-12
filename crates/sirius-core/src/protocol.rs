@@ -657,12 +657,17 @@ pub struct ProfileReport {
     pub action: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_path: Option<String>,
+    /// Cargo targets the Rust profile covered, such as `rust:--workspace` or `rust:my-cli`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_targets: Vec<String>,
     pub violation_count: usize,
     pub by_rule: BTreeMap<String, usize>,
     pub shown_findings: usize,
     pub used_tokens: usize,
     pub budget_tokens: usize,
     pub findings: Vec<ProfileFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omissions: Vec<OmissionEntry>,
 }
@@ -685,6 +690,9 @@ pub struct ReviewReport {
     pub existing_hazard_count: usize,
     pub hazards_by_category: BTreeMap<String, usize>,
     pub hazards: Vec<TrustFinding>,
+    /// Cargo targets the Rust profile covered, such as `rust:--workspace` or `rust:my-cli`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profile_targets: Vec<String>,
     pub profile_violation_count: usize,
     #[serde(default)]
     pub existing_profile_violation_count: usize,

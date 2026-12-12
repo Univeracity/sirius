@@ -1,6 +1,6 @@
 use crate::adapter::{
     CheckOptions, CollectedItems, HolesOptions, ImpactResult, LanguageAdapter, ProfileOptions,
-    RawCheckOutput, RawTestOutput, SigsOptions, TestOptions, TrustOptions,
+    RawCheckOutput, RawProfileOutput, RawTestOutput, SigsOptions, TestOptions, TrustOptions,
 };
 use crate::config::SiriusConfig;
 use crate::protocol::{
@@ -1107,9 +1107,9 @@ impl LanguageAdapter for ExternalAdapter {
         &self,
         workspace: &WorkspaceRoot,
         opts: &ProfileOptions,
-    ) -> Result<Vec<ProfileFinding>, String> {
+    ) -> Result<RawProfileOutput, String> {
         if !self.supports("profile") {
-            return Ok(Vec::new());
+            return Ok(RawProfileOutput::default());
         }
         let resp: ProfileResp = invoke_adapter_in_workspace(
             workspace,
@@ -1127,7 +1127,10 @@ impl LanguageAdapter for ExternalAdapter {
                 .message
                 .unwrap_or_else(|| "external profile failed".into()));
         }
-        Ok(resp.findings)
+        Ok(RawProfileOutput {
+            findings: resp.findings,
+            selected_targets: Vec::new(),
+        })
     }
 }
 
@@ -1532,13 +1535,13 @@ pub fn run_adapter_conformance(command: &Path, workspace_root: &Path) -> Adapter
             &ws,
             &ProfileOptions {
                 offline: true,
-                config: SiriusConfig::default(),
+                ..ProfileOptions::default()
             },
         ) {
-            Ok(items) => checks.push(ConformanceCheck {
+            Ok(out) => checks.push(ConformanceCheck {
                 id: "op_profile".to_string(),
                 passed: true,
-                detail: format!("Returned {} profile finding(s).", items.len()),
+                detail: format!("Returned {} profile finding(s).", out.findings.len()),
             }),
             Err(e) => checks.push(ConformanceCheck {
                 id: "op_profile".to_string(),

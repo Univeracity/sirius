@@ -193,6 +193,9 @@ fn tool_definitions() -> Value {
                     "force": { "type": "boolean" },
                     "scope": { "type": "string", "description": "Optional workspace-relative lane/path prefix filter" },
                     "scopes": { "type": "array", "items": { "type": "string" } },
+                    "package_only": { "type": "boolean", "description": "Compile only the Cargo packages containing the scope paths for the Rust profile" },
+                    "package": { "type": "string", "description": "Cargo package to compile for the Rust profile (-p)" },
+                    "packages": { "type": "array", "items": { "type": "string" }, "description": "Cargo packages to compile for the Rust profile (-p)" },
                     "budget": { "type": "integer" },
                     "lang": { "type": "string", "description": "Language filter (e.g. rust, go, or external adapter id)" },
                     "offline": { "type": "boolean" }
@@ -210,6 +213,9 @@ fn tool_definitions() -> Value {
                     "root": { "type": "string" },
                     "scope": { "type": "string", "description": "Optional workspace-relative lane/path prefix filter" },
                     "scopes": { "type": "array", "items": { "type": "string" } },
+                    "package_only": { "type": "boolean", "description": "Compile only the Cargo packages containing the scope paths for the Rust profile" },
+                    "package": { "type": "string", "description": "Cargo package to compile for the Rust profile (-p)" },
+                    "packages": { "type": "array", "items": { "type": "string" }, "description": "Cargo packages to compile for the Rust profile (-p)" },
                     "base": { "type": "string", "description": "Optional Git base ref/SHA (default: HEAD)" },
                     "lang": { "type": "string", "description": "Language filter (e.g. rust, go, or external adapter id)" },
                     "offline": { "type": "boolean" },
@@ -355,6 +361,20 @@ fn get_usize(args: &Value, key: &str) -> Option<usize> {
     args.get(key)
         .and_then(Value::as_u64)
         .and_then(|v| usize::try_from(v).ok())
+}
+
+fn get_packages(args: &Value) -> Vec<String> {
+    let many = args.get("packages").and_then(Value::as_array);
+    get_str(args, "package")
+        .into_iter()
+        .chain(
+            many.into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string),
+        )
+        .collect()
 }
 
 fn get_scopes(args: &Value) -> Vec<String> {
@@ -554,19 +574,6 @@ fn execute_tool_call(
                 Ok(l) => l,
                 Err(e) => return serialize_error(&e),
             };
-            let mut packages = Vec::new();
-            if let Some(single) = get_str(args, "package") {
-                packages.push(single);
-            }
-            if let Some(arr) = args.get("packages").and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        if !s.trim().is_empty() {
-                            packages.push(s.to_string());
-                        }
-                    }
-                }
-            }
             let req = CheckRequest {
                 since: get_str(args, "since"),
                 scopes: get_scopes(args),
@@ -574,7 +581,7 @@ fn execute_tool_call(
                 lang,
                 offline: get_bool(args, "offline"),
                 package_only: get_bool(args, "package_only"),
-                packages,
+                packages: get_packages(args),
             };
             match engine.check(effective_root, req, &session) {
                 Ok(report) => serialize_report(&report, report.ok),
@@ -689,6 +696,8 @@ fn execute_tool_call(
                 budget: get_usize(args, "budget").unwrap_or(DEFAULT_PROFILE_BUDGET),
                 lang,
                 offline: get_bool(args, "offline"),
+                package_only: get_bool(args, "package_only"),
+                packages: get_packages(args),
             };
             match engine.profile(effective_root, req) {
                 Ok((report, _)) => serialize_report(&report, report.ok),
@@ -710,6 +719,8 @@ fn execute_tool_call(
                 fail_on_holes: get_bool(args, "fail_on_holes"),
                 strict_baseline: get_bool(args, "strict_baseline"),
                 scan_vendor: get_bool(args, "scan_vendor"),
+                package_only: get_bool(args, "package_only"),
+                packages: get_packages(args),
             };
             match engine.review(effective_root, req) {
                 Ok(report) => serialize_report(&report, report.ok),

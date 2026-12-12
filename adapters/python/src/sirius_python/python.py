@@ -358,6 +358,11 @@ def analyze(request):
                     ". If this is a third-party package, set SIRIUS_PYRIGHT_STUB_DIR to a directory"
                     " with its .pyi stubs; virtual environments are not searched"
                 )
+            elif item.get("rule") == "reportAttributeAccessIssue":
+                advice = (
+                    '. If the name exists only on another platform, set pythonPlatform to "All" in the'
+                    " project's Pyright configuration"
+                )
             raise ValueError(f"Pyright project validation failed: {where}{item['message']}{advice}")
         if result.returncode or report["summary"]["errorCount"]:
             raise ValueError("Pyright project validation failed: invalid configuration")
