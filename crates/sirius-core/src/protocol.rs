@@ -120,7 +120,12 @@ pub struct FirstPartyAdapter {
     pub language: String,
     pub protocol: String,
     pub command: String,
+    /// Empty for non-npm adapters. Keep the field for existing v1 decoders.
+    #[serde(default)]
     pub npm_package: String,
+    /// PyPI package name for Python-distributed adapters (e.g. `sirius-python`, `sirius-cpp`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pypi_package: String,
     pub operations: Vec<String>,
 }
 
@@ -131,22 +136,35 @@ pub const TYPESCRIPT_ADAPTER_OPERATIONS: &[&str] =
 
 impl CapabilitiesReport {
     pub fn current() -> Self {
+        let adapter = |lang: &str, npm: &str, pypi: &str, ops: &[&str]| FirstPartyAdapter {
+            language: lang.into(),
+            protocol: "sirius.adapter.v1".into(),
+            command: format!("sirius-adapter-{lang}"),
+            npm_package: npm.into(),
+            pypi_package: pypi.into(),
+            operations: ops.iter().map(|s| (*s).into()).collect(),
+        };
         Self {
             ok: true,
             contract: PROTOCOL_VERSION.to_string(),
             version: TOOL_VERSION.to_string(),
             mode: "mode_a_unified_tooling".to_string(),
             languages: vec![Language::Rust, Language::Go],
-            first_party_adapters: vec![FirstPartyAdapter {
-                language: "typescript".to_string(),
-                protocol: "sirius.adapter.v1".to_string(),
-                command: "sirius-adapter-typescript".to_string(),
-                npm_package: "sirius-typescript".to_string(),
-                operations: TYPESCRIPT_ADAPTER_OPERATIONS
-                    .iter()
-                    .map(|op| (*op).to_string())
-                    .collect(),
-            }],
+            first_party_adapters: vec![
+                adapter(
+                    "typescript",
+                    "sirius-typescript",
+                    "",
+                    TYPESCRIPT_ADAPTER_OPERATIONS,
+                ),
+                adapter(
+                    "python",
+                    "",
+                    "sirius-python",
+                    &["sigs", "lookup", "trust", "holes", "impact"],
+                ),
+                adapter("cpp", "", "sirius-cpp", &["sigs", "lookup", "impact"]),
+            ],
             implemented_commands: vec![
                 "capabilities".to_string(),
                 "doctor".to_string(),
@@ -464,6 +482,10 @@ pub struct TrustReport {
     pub excluded_dirs_with_sources: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_unscanned_files: Vec<String>,
+    /// Languages present in the workspace whose adapter does not provide an operation this
+    /// report would otherwise run, such as `"cpp: trust"`. Informational: does not set `incomplete`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coverage_gaps: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     pub advisory_note: String,
@@ -682,6 +704,10 @@ pub struct ReviewReport {
     pub excluded_dirs_with_sources: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_unscanned_files: Vec<String>,
+    /// Languages present in the workspace whose adapter does not provide an operation this
+    /// report would otherwise run, such as `"cpp: trust"`. Informational: does not set `incomplete`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coverage_gaps: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     pub advisory_note: String,

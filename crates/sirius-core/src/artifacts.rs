@@ -1599,6 +1599,7 @@ mod tests {
             skipped_symlinks: 0,
             excluded_dirs_with_sources: 0,
             changed_unscanned_files: Vec::new(),
+            coverage_gaps: Vec::new(),
             warnings: vec!["skipped src/broken.rs: parse error".to_string()],
             advisory_note: "advisory".to_string(),
         };

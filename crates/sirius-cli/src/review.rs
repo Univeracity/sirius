@@ -78,6 +78,9 @@ fn print_review_human(report: &ReviewReport) {
         let langs: Vec<&str> = report.languages.iter().map(|l| l.as_str()).collect();
         println!("  languages: {}", langs.join(", "));
     }
+    if !report.coverage_gaps.is_empty() {
+        println!("  coverage_gaps: {}", report.coverage_gaps.join("; "));
+    }
     if let Some(cov) = &report.diff_coverage {
         if cov.unsupported_source_files > 0 {
             let exts: Vec<String> = cov
@@ -230,6 +233,13 @@ pub fn render_review_markdown(report: &ReviewReport) -> String {
         "| Open typed holes (`holes`) | **{}** | `todo!`, `unimplemented!`, Go `sirius:hole` / `panic(\"todo\")` ({} baseline outside diff) |\n",
         report.hole_count, report.existing_hole_count
     ));
+    if !report.coverage_gaps.is_empty() {
+        out.push_str(&format!(
+            "| Coverage gaps | **{}** | Operations unavailable for present languages: {} |\n",
+            report.coverage_gaps.len(),
+            report.coverage_gaps.join("; ")
+        ));
+    }
     if let Some(cov) = &report.diff_coverage {
         if cov.unsupported_source_files > 0 {
             let exts: Vec<String> = cov

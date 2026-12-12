@@ -1,0 +1,12 @@
+#!/usr/bin/env -S python3 -I
+"""First-party C++ adapter checkout launcher."""
+
+import sys
+from pathlib import Path
+
+ADAPTERS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ADAPTERS / "python" / "src"))
+sys.path.insert(0, str(ADAPTERS / "cpp" / "src"))
+from sirius_cpp.cli import main
+
+main()

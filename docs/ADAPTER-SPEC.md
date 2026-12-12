@@ -56,6 +56,10 @@ Response:
 
 ### Optional Ops
 
+A navigation-only adapter contributes its source extensions to discovery. Hazard coverage in `trust --diff` and `review` is credited only to adapters providing `trust`. An explicit `trust --lang` request requires that capability, and `review --lang` requires at least one of `trust`, `profile` or `holes`. Without `--lang`, each operation an active adapter lacks is listed in the report's `coverage_gaps` (for example `"cpp: trust"`). Gaps are informational, except that a full `trust` in which no active language provides `trust` is `incomplete`.
+
+Standalone `holes --lang` returns `unsupported_operation` if the selected adapter lacks `holes`. Without a language filter, `holes` retains results from supported adapters and marks the report `incomplete` with a warning for each in-scope adapter lacking that capability.
+
 | Op | Request Fields | Response Fields |
 | :--- | :--- | :--- |
 | `sigs` | `root`, `scope` (`string\|null`), `include_tests` (`bool`) | `{"ok":true,"symbols":[SymbolEntry...],"warnings":[]}` (never `null`, use `[]`) |

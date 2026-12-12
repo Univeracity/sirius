@@ -32,6 +32,13 @@ fn temp_workspace(label: &str) -> PathBuf {
 fn run_sirius(root: &Path, args: &[&str]) -> Output {
     let mut cmd = Command::new(sirius_bin());
     cmd.arg("--root").arg(root).args(args);
+    // Use an empty operator config even when the developer has installed preview
+    // adapters. Unsetting the variable alone would fall back to the user's config.
+    cmd.env(
+        "SIRIUS_ADAPTERS_CONFIG",
+        if cfg!(windows) { "NUL" } else { "/dev/null" },
+    )
+    .env_remove("SIRIUS_TRUST_WORKSPACE_ADAPTERS");
     let helper = go_helper_bin();
     if helper.is_file() {
         cmd.env("SIRIUS_GO_HELPER", helper);

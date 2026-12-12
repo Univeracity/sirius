@@ -30,8 +30,10 @@ Usage:
 import ast
 import json
 import os
+import re
 import stat
 import sys
+from collections import Counter
 
 PROTOCOL = "sirius.adapter.v1"
 VERSION = "0.2.0"
@@ -71,7 +73,7 @@ def parse_rel_segments(raw: str | None, label: str = "scope") -> list[str]:
     trimmed = raw.strip()
     if not trimmed or trimmed == ".":
         return []
-    if os.path.isabs(trimmed) or trimmed.startswith("/") or trimmed.startswith("\\"):
+    if os.path.isabs(trimmed) or trimmed.startswith(("/", "\\")):
         raise ValueError(f"{label} path must be relative to workspace root: {raw!r}")
     norm = trimmed.replace("\\", "/")
     segs: list[str] = []
@@ -107,7 +109,7 @@ def read_regular_text_at(name: str, dir_fd: int | None = None) -> str:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise OSError("not a regular file")
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        with os.fdopen(fd, "r", encoding="utf-8-sig") as fh:
             fd = -1
             return fh.read()
     finally:
@@ -396,21 +398,58 @@ def first_doc_line(node) -> str | None:
     return None
 
 
-def format_args(args: ast.arguments) -> str:
-    parts = [a.arg for a in args.posonlyargs]
-    if args.posonlyargs:
-        parts.append("/")
-    for a in args.args:
-        ann = f": {ast.unparse(a.annotation)}" if a.annotation else ""
-        parts.append(f"{a.arg}{ann}")
-    if args.vararg:
-        parts.append(f"*{args.vararg.arg}")
-    for a in args.kwonlyargs:
-        ann = f": {ast.unparse(a.annotation)}" if a.annotation else ""
-        parts.append(f"{a.arg}{ann}")
-    if args.kwarg:
-        parts.append(f"**{args.kwarg.arg}")
-    return ", ".join(parts)
+def function_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+    params = ", ".join(ast.unparse(p) for p in getattr(node, "type_params", ()))
+    generics = f"[{params}]" if params else ""
+    ret = f" -> {ast.unparse(node.returns)}" if node.returns else ""
+    return f"{prefix} {node.name}{generics}({ast.unparse(node.args)}){ret}"
+
+
+FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def declarations(tree: ast.Module, *, nested: bool):
+    """Yield lexical names in source order. Control flow introduces no new scope."""
+
+    def walk(parent, prefix="", in_class=False, local=False):
+        for node in ast.iter_child_nodes(parent):
+            if isinstance(node, FUNCTIONS):
+                name, kind = node.name, "method" if in_class else "function"
+            elif isinstance(node, ast.ClassDef):
+                name, kind = node.name, "struct"
+            elif in_class and isinstance(node, ast.AnnAssign) and node.simple:
+                name, kind = node.target.id, "var"
+            else:
+                if nested and isinstance(node, (ast.stmt, ast.ExceptHandler, ast.match_case)):
+                    yield from walk(node, prefix, in_class, local)
+                continue
+            path = prefix + name
+            yield node, path, kind, local
+            if nested and kind != "var":
+                yield from walk(node, path + ".", kind == "struct", local or kind != "struct")
+
+    yield from walk(tree)
+
+
+def indexed_declarations(rel, tree, *, nested):
+    """Keep existing IDs for unique names and distinguish repeated declarations."""
+    items = list(declarations(tree, nested=nested))
+    counts = Counter(path for _, path, _, _ in items)
+    for node, path, kind, local in items:
+        ident = f"{rel}::{path}"
+        if counts[path] > 1:
+            ident += f"@{node.lineno}.{node.col_offset}"
+        yield node, path, kind, local, ident
+
+
+def declaration_signature(node) -> str:
+    if isinstance(node, ast.AnnAssign):
+        return f"{node.target.id}: {ast.unparse(node.annotation)}"
+    if isinstance(node, ast.ClassDef):
+        bases = ", ".join(ast.unparse(b) for b in node.bases)
+        return f"class {node.name}({bases})" if bases else f"class {node.name}"
+    return function_signature(node)
 
 
 def _extract_symbols_from_tree(
@@ -418,76 +457,27 @@ def _extract_symbols_from_tree(
 ) -> list[dict]:
     symbols = []
     mod = rel[:-3].replace("/", ".")
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            vis = "private" if node.name.startswith("_") else "public"
-            prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
-            ret = f" -> {ast.unparse(node.returns)}" if node.returns else ""
-            sig = f"{prefix} {node.name}({format_args(node.args)}){ret}"
-            symbols.append(
-                {
-                    "id": f"{rel}::{node.name}",
-                    "name": node.name,
-                    "qualified_name": f"{mod}.{node.name}",
-                    "language": "python",
-                    "kind": "function",
-                    "visibility": vis,
-                    "file": rel,
-                    "line": node.lineno,
-                    "signature": sig,
-                    "doc": first_doc_line(node),
-                    "members": [],
-                    "provenance": "ast_only",
-                }
-            )
-        elif isinstance(node, ast.ClassDef):
-            vis = "private" if node.name.startswith("_") else "public"
-            bases = ", ".join(ast.unparse(b) for b in node.bases)
-            sig = f"class {node.name}({bases})" if bases else f"class {node.name}"
-            members = [
-                f"def {item.name}({format_args(item.args)})"
-                for item in node.body
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
-            ]
-            symbols.append(
-                {
-                    "id": f"{rel}::{node.name}",
-                    "name": node.name,
-                    "qualified_name": f"{mod}.{node.name}",
-                    "language": "python",
-                    "kind": "struct",
-                    "visibility": vis,
-                    "file": rel,
-                    "line": node.lineno,
-                    "signature": sig,
-                    "doc": first_doc_line(node),
-                    "members": members,
-                    "provenance": "ast_only",
-                }
-            )
-            if include_methods:
-                for item in node.body:
-                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        mvis = "private" if item.name.startswith("_") else "public"
-                        mprefix = "async def" if isinstance(item, ast.AsyncFunctionDef) else "def"
-                        mret = f" -> {ast.unparse(item.returns)}" if item.returns else ""
-                        msig = f"{mprefix} {item.name}({format_args(item.args)}){mret}"
-                        symbols.append(
-                            {
-                                "id": f"{rel}::{node.name}.{item.name}",
-                                "name": item.name,
-                                "qualified_name": f"{mod}.{node.name}.{item.name}",
-                                "language": "python",
-                                "kind": "method",
-                                "visibility": mvis,
-                                "file": rel,
-                                "line": item.lineno,
-                                "signature": msig,
-                                "doc": first_doc_line(item),
-                                "members": [],
-                                "provenance": "ast_only",
-                            }
-                        )
+    for node, path, kind, local, ident in indexed_declarations(rel, tree, nested=include_methods):
+        name = path.rsplit(".", 1)[-1]
+        members = []
+        if isinstance(node, ast.ClassDef):
+            members = [function_signature(item) for item in node.body if isinstance(item, FUNCTIONS)]
+        symbols.append(
+            {
+                "id": ident,
+                "name": name,
+                "qualified_name": f"{mod}.{path}",
+                "language": "python",
+                "kind": kind,
+                "visibility": "private" if local or name.startswith("_") else "public",
+                "file": rel,
+                "line": node.lineno,
+                "signature": declaration_signature(node),
+                "doc": None if kind == "var" else first_doc_line(node),
+                "members": members,
+                "provenance": "ast_only",
+            }
+        )
     return symbols
 
 
@@ -531,6 +521,15 @@ def _resolve_dotted_call(func: ast.AST, aliases: dict[str, str]) -> str | None:
     return ".".join(parts)
 
 
+
+_LINE_BREAK = re.compile(r"\r\n|\r|\n")
+
+
+def source_lines(src: str) -> list[str]:
+    """Split only on CRLF, CR and LF, as Python's tokenizer does; splitlines() also splits on form feeds."""
+    return _LINE_BREAK.split(src)
+
+
 def collect_trust(
     root: str,
     scope: str | None,
@@ -543,7 +542,7 @@ def collect_trust(
         root, scope, include_tests, state, extra_files=extra_files
     ):
         try:
-            lines = src.splitlines()
+            lines = source_lines(src)
             tree = ast.parse(src, filename=rel)
         except SyntaxError as exc:
             state.warn(f"failed to parse {rel}: {exc.msg} (line {exc.lineno})")
@@ -609,22 +608,16 @@ def collect_trust(
                 reason = ""
                 if dotted in {"eval", "exec", "__import__", "builtins.eval", "builtins.exec"}:
                     cat, reason = "unsafe", f"dynamic code execution via {dotted}()"
-                elif dotted.startswith("pickle.load") or dotted.startswith("marshal.load"):
+                elif dotted.startswith(("pickle.load", "marshal.load")):
                     cat, reason = "unsafe", f"untrusted deserialization via {dotted}()"
                 elif (
-                    dotted.startswith("subprocess.")
+                    dotted.startswith(("subprocess.", "os.exec", "os.spawn"))
                     or dotted in {"os.system", "os.popen"}
-                    or dotted.startswith("os.exec")
-                    or dotted.startswith("os.spawn")
                 ):
                     cat, reason = "process_exec", f"process execution call `{dotted}()`"
-                elif dotted.startswith("ctypes.") or dotted.startswith("cffi."):
+                elif dotted.startswith(("ctypes.", "cffi.")):
                     cat, reason = "ffi", f"native FFI call `{dotted}()`"
-                elif (
-                    dotted.startswith("socket.")
-                    or dotted.startswith("urllib.request.")
-                    or dotted.startswith("http.client.")
-                ):
+                elif dotted.startswith(("socket.", "urllib.request.", "http.client.")):
                     cat, reason = "network", f"network call `{dotted}()`"
                 elif dotted in {
                     "shutil.rmtree",
@@ -683,7 +676,7 @@ def collect_holes(root: str, scope: str | None, include_tests: bool) -> tuple[li
     state = ScanState()
     holes: list[dict] = []
     for rel, src in iter_py_sources(root, scope, include_tests, state):
-        lines = src.splitlines()
+        lines = source_lines(src)
         for idx, raw_line in enumerate(lines, start=1):
             if "sirius:hole" in raw_line and "#" in raw_line:
                 comment_idx = raw_line.find("#")
@@ -787,7 +780,7 @@ def main():
         try:
             req = json.loads(line)
             resp = handle(req)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - isolate errors to one NDJSON request
             resp = {"ok": False, "message": str(exc)}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()

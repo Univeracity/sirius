@@ -1,6 +1,6 @@
 use crate::adapter::{
-    CheckOptions, CollectedItems, HolesOptions, LanguageAdapter, ProfileOptions, SigsOptions,
-    TestOptions, TrustOptions,
+    CheckOptions, HolesOptions, LanguageAdapter, ProfileOptions, SigsOptions, TestOptions,
+    TrustOptions,
 };
 use crate::artifacts::{
     bytes_short_sha256, compute_snapshot_delta_for_workspace, compute_snapshot_id_with_context,
@@ -15,8 +15,8 @@ use crate::diff::{
     git_show_file_at_commit_for_workspace, GitDiffSummary,
 };
 use crate::explain::{
-    attach_reference_counts_for_workspace, group_impact_references, match_lookup_symbols,
-    match_symbols, source_anchor,
+    attach_adapter_reference_counts, group_impact_references, match_lookup_symbols, match_symbols,
+    source_anchor,
 };
 use crate::external_adapter::{
     discover_external_adapters_for_workspace, untrusted_workspace_adapters, ExternalAdapter,
@@ -817,6 +817,12 @@ enum SymbolCollection<'a> {
     Lookup { file: Option<&'a str> },
 }
 
+struct CollectedSymbols {
+    items: Vec<SymbolEntry>,
+    warnings: Vec<String>,
+    extensions: BTreeMap<Language, Vec<String>>,
+}
+
 impl AdapterRef<'_> {
     fn as_adapter(&self) -> &dyn LanguageAdapter {
         match self {
@@ -842,9 +848,10 @@ impl AdapterRef<'_> {
     }
 }
 
-/// Returns an `unsupported_operation` error when the caller explicitly selected a
-/// language (`--lang`) whose external adapter does not advertise `op`. Without an
-/// explicit language the adapter is skipped instead, so it never reports a false clean.
+/// Operations `review` composes; an adapter missing some of them is reported in `coverage_gaps`.
+const REVIEW_OPS: [&str; 3] = ["trust", "profile", "holes"];
+
+/// The explicitly selected language's adapter does not advertise `op`.
 fn unsupported_operation_error(lang: &Language, op: &str) -> EngineError {
     EngineError::new(
         "unsupported_operation",
@@ -998,6 +1005,7 @@ fn compute_diff_language_coverage(
     adapters: &[AdapterRef<'_>],
 ) -> crate::protocol::DiffLanguageCoverage {
     let mut active_exts = BTreeSet::new();
+    let mut declared_exts = BTreeSet::new();
     if checked_languages.contains(&Language::Rust) {
         active_exts.insert(".rs".to_string());
     }
@@ -1006,13 +1014,13 @@ fn compute_diff_language_coverage(
     }
     for adapter in adapters {
         let lang = adapter.as_adapter().language();
-        if checked_languages.contains(&lang) {
-            for ext in adapter.extra_diff_extensions() {
-                let lower = ext.to_ascii_lowercase();
-                if lower.starts_with('.') {
-                    active_exts.insert(lower);
-                } else if !lower.is_empty() {
-                    active_exts.insert(format!(".{lower}"));
+        for ext in adapter.extra_diff_extensions() {
+            let ext = ext.trim_start_matches('.').to_ascii_lowercase();
+            if !ext.is_empty() {
+                let dotted = format!(".{ext}");
+                declared_exts.insert(dotted.clone());
+                if checked_languages.contains(&lang) && adapter.supports_op("trust") {
+                    active_exts.insert(dotted);
                 }
             }
         }
@@ -1044,7 +1052,7 @@ fn compute_diff_language_coverage(
         let dotted = format!(".{ext_lower}");
         if active_exts.contains(&dotted) {
             analyzed_source_files += 1;
-        } else if is_known_source_extension(&ext_lower) {
+        } else if is_known_source_extension(&ext_lower) || declared_exts.contains(&dotted) {
             unsupported_source_files += 1;
             *unsupported_by_extension.entry(dotted).or_insert(0) += 1;
         }
@@ -1267,7 +1275,7 @@ impl SiriusEngine {
         opts: &SigsOptions,
         lang: Option<&Language>,
         collection: SymbolCollection<'_>,
-    ) -> Result<CollectedItems<SymbolEntry>, EngineError> {
+    ) -> Result<CollectedSymbols, EngineError> {
         self.collect_all_symbols_for_scopes(ws, config, opts, &[], lang, collection)
     }
 
@@ -1279,9 +1287,10 @@ impl SiriusEngine {
         scopes: &[String],
         lang: Option<&Language>,
         collection: SymbolCollection<'_>,
-    ) -> Result<CollectedItems<SymbolEntry>, EngineError> {
+    ) -> Result<CollectedSymbols, EngineError> {
         let mut all = Vec::new();
         let mut warnings = Vec::new();
+        let mut extensions = BTreeMap::new();
         let adapters = self.select_adapters(ws, config, lang)?;
         let explicit_lang = lang.is_some();
         for adapter in &adapters {
@@ -1323,6 +1332,9 @@ impl SiriusEngine {
             if skip {
                 continue;
             }
+            if let AdapterRef::External(ext) = adapter {
+                extensions.insert(ext.language(), ext.manifest.detect_extensions.clone());
+            }
             Self::verify_workspace_integrity(ws)?;
             let adapter = adapter.as_adapter();
             let collected = match collection {
@@ -1343,10 +1355,10 @@ impl SiriusEngine {
                 .then_with(|| a.file.cmp(&b.file))
                 .then_with(|| a.line.cmp(&b.line))
         });
-        Ok(CollectedItems {
+        Ok(CollectedSymbols {
             items: all,
             warnings,
-            ..Default::default()
+            extensions,
         })
     }
 
@@ -1741,12 +1753,8 @@ impl SiriusEngine {
             scope: None,
             include_tests: req.include_tests,
         };
-        let file = if req.with_impact {
-            source_anchor(&req.query).map(|(file, _)| file)
-        } else {
-            None
-        };
-        let all = self
+        let file = source_anchor(&req.query).map(|(file, _)| file);
+        let collected = self
             .collect_all_symbols(
                 &ws,
                 &config,
@@ -1760,8 +1768,8 @@ impl SiriusEngine {
                 } else {
                     e
                 }
-            })?
-            .items;
+            })?;
+        let all = collected.items;
 
         let enriched = if req.with_impact {
             let symbol = select_lookup_symbol(&all, &req.query, || {
@@ -1779,7 +1787,11 @@ impl SiriusEngine {
                 file_sha256,
             }]
         } else {
-            attach_reference_counts_for_workspace(&ws, match_symbols(&all, &req.query))
+            attach_adapter_reference_counts(
+                &ws,
+                match_symbols(&all, &req.query),
+                &collected.extensions,
+            )
         };
         let total_matches = enriched.len();
         Self::verify_workspace_integrity(&ws)?;
@@ -2259,6 +2271,7 @@ impl SiriusEngine {
         let mut excluded_dirs_with_sources = 0usize;
         let mut changed_unscanned_set = BTreeSet::new();
         let mut checked_languages = Vec::new();
+        let mut coverage_gaps = Vec::new();
         for adapter in &adapters {
             let adapter_lang = adapter.as_adapter().language();
             if !Self::should_run_adapter(&ws, &adapter_lang, req.lang.is_some()) {
@@ -2281,6 +2294,14 @@ impl SiriusEngine {
                     &adapters,
                 ))
             {
+                continue;
+            }
+            if !adapter.supports_op("trust") {
+                if req.lang.is_some() {
+                    return Err(unsupported_operation_error(&adapter_lang, "trust"));
+                }
+                // Partial coverage is reported, not failed, matching `--diff` coverage.
+                coverage_gaps.push(format!("{}: trust", adapter_lang.as_str()));
                 continue;
             }
             checked_languages.push(adapter_lang);
@@ -2360,6 +2381,14 @@ impl SiriusEngine {
                 .or_insert(0) += 1;
         }
 
+        coverage_gaps.sort();
+        if !req.diff_only && checked_languages.is_empty() && !coverage_gaps.is_empty() {
+            // Nothing present could be hazard-scanned: an empty ledger here is not a clean pass.
+            warnings.push(format!(
+                "no hazard scan ran: {} adapter(s) present do not provide trust",
+                coverage_gaps.len()
+            ));
+        }
         let incomplete = !warnings.is_empty();
         let changed_unscanned_files: Vec<String> = changed_unscanned_set.into_iter().collect();
         let gate_failed = req.fail_on_hazards
@@ -2388,6 +2417,7 @@ impl SiriusEngine {
             skipped_symlinks,
             excluded_dirs_with_sources,
             changed_unscanned_files,
+            coverage_gaps,
             warnings,
             advisory_note:
                 "Trust findings are advisory authority/hazard signals for human review, not a formal safety proof."
@@ -2640,6 +2670,16 @@ impl SiriusEngine {
                 false,
                 &adapters,
             ) {
+                continue;
+            }
+            if !adapter.supports_op("holes") {
+                if req.lang.is_some() {
+                    return Err(unsupported_operation_error(&adapter_lang, "holes"));
+                }
+                warnings.push(format!(
+                    "{} adapter does not provide holes",
+                    adapter_lang.as_str()
+                ));
                 continue;
             }
             Self::verify_workspace_integrity(&ws)?;
@@ -3139,10 +3179,35 @@ impl SiriusEngine {
         let mut excluded_dirs_with_sources = 0usize;
         let mut changed_unscanned_set = BTreeSet::new();
         let mut checked_languages = Vec::new();
+        let mut coverage_gaps = Vec::new();
 
         for adapter in &adapters {
             let adapter_lang = adapter.as_adapter().language();
             if !Self::should_run_adapter(&ws, &adapter_lang, req.lang.is_some()) {
+                continue;
+            }
+            let missing: Vec<&str> = REVIEW_OPS
+                .iter()
+                .copied()
+                .filter(|op| !adapter.supports_op(op))
+                .collect();
+            if missing.len() == REVIEW_OPS.len() && req.lang.is_some() {
+                return Err(EngineError::new(
+                    "unsupported_operation",
+                    format!(
+                        "external adapter '{}' provides none of trust, profile, or holes, which review needs",
+                        adapter_lang.as_str()
+                    ),
+                    Some(format!(
+                        "Run `sirius capabilities` or the adapter handshake to see supported operations; review cannot verify {} code.",
+                        adapter_lang.as_str()
+                    )),
+                ));
+            }
+            if !missing.is_empty() {
+                coverage_gaps.push(format!("{}: {}", adapter_lang.as_str(), missing.join(", ")));
+            }
+            if missing.len() == REVIEW_OPS.len() {
                 continue;
             }
             Self::verify_workspace_integrity(&ws)?;
@@ -3304,6 +3369,7 @@ impl SiriusEngine {
         };
         let ok = status == "passed";
         let changed_unscanned_files: Vec<String> = changed_unscanned_set.into_iter().collect();
+        coverage_gaps.sort();
 
         Ok(ReviewReport {
             ok,
@@ -3331,6 +3397,7 @@ impl SiriusEngine {
             skipped_symlinks,
             excluded_dirs_with_sources,
             changed_unscanned_files,
+            coverage_gaps,
             warnings,
             advisory_note:
                 "Trust hazards are advisory authority signals for human review, not a formal safety proof."
@@ -3342,7 +3409,7 @@ impl SiriusEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapter::{ImpactResult, RawCheckOutput, RawTestOutput};
+    use crate::adapter::{CollectedItems, ImpactResult, RawCheckOutput, RawTestOutput};
     use crate::protocol::{DiagnosticEntry, HoleEntry, ProfileFinding, TrustFinding};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};

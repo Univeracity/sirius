@@ -101,6 +101,60 @@ jobs:
       - name: Verify reference external adapter conformance on macOS
         run: ./target/debug/sirius adapter-test ./examples/sirius-adapter-python --human
 
+  verify-python-cpp-adapters:
+    name: Python and C++ adapters (Pyright and libclang)
+    # ubuntu-22.04 allows unprivileged bubblewrap user namespaces without AppArmor userns overrides.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-ubuntu22-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-ubuntu22-cargo-
+      - name: Install semantic adapter dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap clang-14 libclang-14-dev cmake ninja-build
+          python -m pip install -r adapters/cpp/requirements.txt
+          adapters/cpp/build-index.sh /usr/lib/llvm-14 "$RUNNER_TEMP/sirius-cpp-index"
+          npm install --prefix "$RUNNER_TEMP/pyright" --ignore-scripts --no-audit --no-fund pyright@1.1.403
+      - name: Test through Sirius CLI
+        run: |
+          cargo build -p sirius-cli --locked
+          export SIRIUS_BIN="$PWD/target/debug/sirius"
+          export SIRIUS_PYRIGHT_DIR="$RUNNER_TEMP/pyright/node_modules/pyright"
+          export SIRIUS_CPP_INDEX="$RUNNER_TEMP/sirius-cpp-index"
+          python -m unittest discover -v -s adapters/tests
+      - name: Build and verify PyPI wheels (sirius-python and sirius-cpp)
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check build==1.3.0
+          mkdir -p "$RUNNER_TEMP/pypi-dist"
+          SOURCE_DATE_EPOCH=315532800 python -m build --outdir "$RUNNER_TEMP/pypi-dist" adapters/python
+          SOURCE_DATE_EPOCH=315532800 python -m build --outdir "$RUNNER_TEMP/pypi-dist" adapters/cpp
+          python -m venv "$RUNNER_TEMP/wheel-venv"
+          "$RUNNER_TEMP/wheel-venv/bin/pip" install --no-index --find-links "$RUNNER_TEMP/pypi-dist" sirius-python
+          "$RUNNER_TEMP/wheel-venv/bin/pip" install --find-links "$RUNNER_TEMP/pypi-dist" sirius-cpp
+          ./target/debug/sirius adapter-test "$RUNNER_TEMP/wheel-venv/bin/sirius-adapter-python" --text
+          ./target/debug/sirius adapter-test "$RUNNER_TEMP/wheel-venv/bin/sirius-adapter-cpp" --text
+          "$RUNNER_TEMP/wheel-venv/bin/sirius-cpp-build-index" /usr/lib/llvm-14 "$RUNNER_TEMP/wheel-cpp-index"
+          test -x "$RUNNER_TEMP/wheel-cpp-index"
+
   verify-typescript-adapter:
     name: TypeScript adapter (Node 20)
     runs-on: ubuntu-latest

@@ -19,7 +19,7 @@ use sirius_core::engine::{
 use sirius_core::external_adapter::run_adapter_conformance;
 use sirius_core::protocol::{
     CheckReport, CheckStatus, DoctorReport, ExplainReport, HolesReport, ImpactReport, Language,
-    SigsReport, SiriusErrorEnvelope, TrustReport, PROTOCOL_VERSION, TOOL_VERSION,
+    Provenance, SigsReport, SiriusErrorEnvelope, TrustReport, PROTOCOL_VERSION, TOOL_VERSION,
 };
 use sirius_core::session::DeltaKind;
 use sirius_go::GoAdapter;
@@ -1128,6 +1128,13 @@ fn render_trust_markdown(report: &TrustReport, base_ref: Option<&str>) -> String
             report.existing_count
         ));
     }
+    if !report.coverage_gaps.is_empty() {
+        out.push_str(&format!(
+            "| Coverage gaps | **{}** | Operations unavailable for present languages: {} |\n",
+            report.coverage_gaps.len(),
+            report.coverage_gaps.join("; ")
+        ));
+    }
     if let Some(cov) = &report.diff_coverage {
         if cov.unsupported_source_files > 0 {
             let exts: Vec<String> = cov
@@ -1811,8 +1818,12 @@ fn print_explain_human(report: &ExplainReport) {
         report.budget_tokens
     );
     for m in &report.matches {
+        let label = match m.reference_provenance {
+            Provenance::CompilerVerified | Provenance::LspResolved => "refs=",
+            _ => "name matches~",
+        };
         println!(
-            "\n{} [{:?}] {}:{} (refs~{})",
+            "\n{} [{:?}] {}:{} ({label}{})",
             m.symbol.qualified_name,
             m.symbol.kind,
             m.symbol.file,
@@ -1933,6 +1944,9 @@ fn print_trust_human(report: &TrustReport) {
     if !report.languages.is_empty() {
         let langs: Vec<&str> = report.languages.iter().map(|l| l.as_str()).collect();
         println!("  languages: {}", langs.join(", "));
+    }
+    if !report.coverage_gaps.is_empty() {
+        println!("  coverage_gaps: {}", report.coverage_gaps.join("; "));
     }
     if let Some(cov) = &report.diff_coverage {
         if cov.unsupported_source_files > 0 {
@@ -2092,11 +2106,18 @@ fn main() -> ExitCode {
                 );
                 println!("  languages: {:?}", cap.languages);
                 for a in &cap.first_party_adapters {
+                    let install = if !a.npm_package.is_empty() {
+                        format!("npm {}", a.npm_package)
+                    } else if !a.pypi_package.is_empty() {
+                        format!("PyPI {}", a.pypi_package)
+                    } else {
+                        "from checkout".to_string()
+                    };
                     println!(
-                        "  adapter: {} via `{}` (npm {}; separate install): {}",
+                        "  adapter: {} via `{}` ({}; separate install): {}",
                         a.language,
                         a.command,
-                        a.npm_package,
+                        install,
                         a.operations.join(", ")
                     );
                 }

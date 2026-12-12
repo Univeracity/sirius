@@ -1,0 +1,10 @@
+#!/usr/bin/env -S python3 -I
+"""First-party Python adapter checkout launcher."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+from sirius_python.cli import main
+
+main()

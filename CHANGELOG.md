@@ -2,6 +2,24 @@
 
 All notable changes to Sirius are documented in this file.
 
+## [0.4.0] - 2026-12-12
+
+### Added
+- **First-party Python and C++ adapters on PyPI (`sirius-python`, `sirius-cpp`):** Install via `pip install sirius-python` (zero-dependency Python adapter: `sigs`, `lookup`, `trust`, `holes`, `impact`) and `pip install sirius-cpp` (`sigs`, `lookup`, `impact`, plus `sirius-cpp-build-index` helper builder), or run directly from a checkout ([adapters/README.md](adapters/README.md)). Semantic `impact` runs Pyright (`lsp_resolved`) and the direct `libclang` helper (`compiler_verified`) on isolated read-only snapshots under Linux bubblewrap. `sirius capabilities` advertises `pypi_package` on `first_party_adapters`.
+- Python lookup supports nested declarations and annotated class fields. Compact impact reports separate same-named callers by scope and declaration line. C++ lookup now includes data members, enum values and type aliases. These symbols leave the default `sigs` listing unchanged.
+
+### Fixed
+- **Operation-specific diff hazard coverage (`trust --diff`, `review`):** Hazard coverage in `compute_diff_language_coverage` now credits only adapters that actually provide `trust`; navigation-only adapters (such as the C++ preview adapter) contribute extensions to discovery without marking changed files as hazard-scanned, and explicit `--lang` calls to `trust` / `review` on adapters lacking those capabilities fail closed with `unsupported_operation`.
+- **Coverage gaps instead of permanent failures (`trust`, `review`):** Operations an active adapter lacks are reported in a new informational `coverage_gaps` field (such as `"cpp: trust"` or `"python: profile"`) and in text/Markdown output, so a mixed Python/C++ workspace can pass `trust --fail-on-hazards`. A full `trust` in which no present language provides a hazard scan is `incomplete` rather than a clean pass.
+- **Python line numbers after form feeds:** The Python adapter (including `trust` and `holes` in the reference adapter under `examples/`) now splits source lines only on CRLF, CR and LF, matching Python and LSP. Form feeds and U+2028 previously shifted reported lines and reference positions.
+- Python `impact` checks the target against the Pyright project selection and validates all staged callers. Unresolved imports, syntax errors and shadowing stubs fail closed. Ordinary type errors no longer block queries.
+- C++ `impact` handles nested qualified definitions and callers sharing a line. Compilation database checks skip CMake's compiler probe and reject missing or duplicate source inputs.
+- Standalone `holes` reports incomplete coverage when a matching adapter lacks the operation. Explicitly selecting that adapter returns `unsupported_operation`.
+- Python resolves callers outside a `src/` package with Pyright's automatic search paths. Signatures retain defaults, positional and keyword restrictions, and async method return types.
+- Python `impact` validates imports even when diagnostic comments suppress errors. It supports JSONC project settings, workspace-local Pyright inheritance, relative execution environments and optional operator-supplied dependency stubs. Set `SIRIUS_PYRIGHT_PARALLEL=1` to overlap project validation and reference search when memory permits.
+- C++ `impact` indexes each distinct compile command and deduplicates reference locations across targets. Ambiguous declarations and compiler errors return `workspace_unresolved`.
+- Plain `explain` accepts `file:line` and estimates name matches using the selected language's source extensions. The CLI distinguishes these estimates from resolved references.
+
 ## [0.3.3] - 2026-12-08
 
 ### Added

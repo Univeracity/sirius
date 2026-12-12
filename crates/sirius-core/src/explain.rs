@@ -1,15 +1,22 @@
 use crate::artifacts::{bytes_short_sha256, file_short_sha256};
 use crate::protocol::{
-    ExplainMatch, ImpactRef, ImpactReferenceContext, ImpactReferenceGroup, Provenance, SymbolEntry,
+    ExplainMatch, ImpactRef, ImpactReferenceContext, ImpactReferenceGroup, Language, Provenance,
+    SymbolEntry,
 };
 use crate::root::WorkspaceRoot;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use walkdir::WalkDir;
 
 /// Ranks symbols against a user query (exact ID/name/qualified_name first, then suffix, then substring).
 pub fn match_symbols(symbols: &[SymbolEntry], query: &str) -> Vec<SymbolEntry> {
+    if source_anchor(query).is_some() {
+        return match_lookup_symbols(symbols, query)
+            .into_iter()
+            .cloned()
+            .collect();
+    }
     let q_lower = query.to_ascii_lowercase();
     let mut scored: Vec<(u8, SymbolEntry)> = symbols
         .iter()
@@ -129,47 +136,78 @@ pub fn attach_reference_counts_for_workspace(
     ws: &WorkspaceRoot,
     matches: Vec<SymbolEntry>,
 ) -> Vec<ExplainMatch> {
-    if matches.is_empty() {
-        return Vec::new();
-    }
+    attach_adapter_reference_counts(ws, matches, &BTreeMap::new())
+}
 
-    let collected = ws
-        .collect_source_files(
-            None,
-            &["rs", "go"],
-            |name| {
-                name.starts_with('.')
-                    || name == "target"
-                    || name == "vendor"
-                    || name == "node_modules"
-            },
-            |_| false,
-            0,
-        )
-        .unwrap_or_default();
-
-    let mut by_rel: BTreeMap<String, String> = BTreeMap::new();
-    let mut sources = Vec::with_capacity(collected.files.len());
-    for f in collected.files {
-        sources.push(f.content.clone());
-        by_rel.insert(f.rel_path, f.content);
+/// Plain explain uses spelling counts. Include caller-only files using the
+/// adapter handshake, and keep names in unrelated languages out of the estimate.
+pub(crate) fn attach_adapter_reference_counts(
+    ws: &WorkspaceRoot,
+    matches: Vec<SymbolEntry>,
+    extensions: &BTreeMap<Language, Vec<String>>,
+) -> Vec<ExplainMatch> {
+    let mut by_language = BTreeMap::<Language, Vec<String>>::new();
+    let mut hashes = BTreeMap::new();
+    let definitions: BTreeSet<_> = matches.iter().map(|sym| sym.file.as_str()).collect();
+    for sym in &matches {
+        if by_language.contains_key(&sym.language) {
+            continue;
+        }
+        let suffixes: Vec<&str> = match &sym.language {
+            Language::Rust => vec!["rs"],
+            Language::Go => vec!["go"],
+            Language::External(_) => extensions
+                .get(&sym.language)
+                .into_iter()
+                .flatten()
+                .map(|ext| ext.trim_start_matches('.'))
+                .chain(
+                    matches
+                        .iter()
+                        .filter(|other| other.language == sym.language)
+                        .filter_map(|other| Path::new(&other.file).extension()?.to_str()),
+                )
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+        };
+        let collected = ws
+            .collect_source_files(
+                None,
+                &suffixes,
+                |name| {
+                    name.starts_with('.')
+                        || matches!(
+                            name,
+                            "target" | "vendor" | "node_modules" | "venv" | "__pycache__"
+                        )
+                },
+                |_| false,
+                0,
+            )
+            .unwrap_or_default();
+        let sources = by_language.entry(sym.language.clone()).or_default();
+        for f in collected.files {
+            if definitions.contains(f.rel_path.as_str()) {
+                hashes.insert(f.rel_path, bytes_short_sha256(f.content.as_bytes()));
+            }
+            sources.push(f.content);
+        }
     }
 
     matches
         .into_iter()
         .map(|sym| {
             let leaf = short_leaf_name(&sym.name);
-            let total = count_identifier_occurrences(&sources, leaf);
-            let direct_reference_count = total.saturating_sub(1);
-            let file_sha256 = by_rel
-                .get(&sym.file)
-                .map(|c| bytes_short_sha256(c.as_bytes()))
-                .or_else(|| {
-                    ws.read_rel_file_to_string(Path::new(&sym.file))
-                        .ok()
-                        .flatten()
-                        .map(|c| bytes_short_sha256(c.as_bytes()))
-                });
+            let total = count_identifier_occurrences(&by_language[&sym.language], leaf);
+            let direct_reference_count =
+                total.saturating_sub(usize::from(hashes.contains_key(&sym.file)));
+            let file_sha256 = hashes.get(&sym.file).cloned().or_else(|| {
+                ws.read_rel_file_to_string(Path::new(&sym.file))
+                    .ok()
+                    .flatten()
+                    .map(|c| bytes_short_sha256(c.as_bytes()))
+            });
             ExplainMatch {
                 symbol: sym,
                 direct_reference_count,
