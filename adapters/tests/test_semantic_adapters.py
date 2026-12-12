@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -1007,7 +1008,6 @@ target_compile_definitions(fractional PRIVATE EXPECTED=22)
         self.assertEqual(json.loads(lines[0])["language"], "python")
 
         import io
-        import sys
         import time
 
         sys.path.insert(0, str(ADAPTERS / "python" / "src"))
@@ -1036,6 +1036,77 @@ target_compile_definitions(fractional PRIVATE EXPECTED=22)
         client = Client(DummyProc(frames), io.BytesIO(), {}, time.monotonic() + 5)
         self.assertEqual(client.request("ping", {}), {"ok": True})
         self.assertEqual(len(client.diagnostics), 200)
+
+    def test_workspace_modules_never_load_into_adapters(self):
+        marker = self.root.parent / "ran"
+        payload = f"open({str(marker)!r}, 'a').close()\n"
+        for module in ("re", "json", "shlex", "tomllib"):
+            self.write(f"{module}.py", payload)
+        self.write("lib.py", "def ping(): pass\n")
+        self.write("lib.cpp", "int ping() { return 1; }\n")
+        # Like pip's console scripts, these launchers do not pass -I to Python.
+        config = []
+        for lang in ("python", "cpp"):
+            launcher = self.root.parent / f"adapter-{lang}"
+            paths = [str(ADAPTERS / pkg / "src") for pkg in ("python", "cpp")]
+            launcher.write_text(
+                f"#!{sys.executable}\nimport re\nimport sys\nsys.path.extend({paths!r})\n"
+                f"from sirius_{lang}.cli import main\nsys.exit(main())\n"
+            )
+            launcher.chmod(0o755)
+            config.append(f"[adapters.{lang}]\ncommand = {json.dumps(str(launcher))}")
+        Path(self.env["SIRIUS_ADAPTERS_CONFIG"]).write_text("\n".join(config))
+        for value in (".", "/nonexistent:", str(self.root)):
+            self.env["PYTHONPATH"] = value
+            for lang in ("python", "cpp"):
+                with self.subTest(value=value, lang=lang):
+                    report = self.cli("sigs", "--lang", lang)
+                    self.assertIn("ping", {s["name"] for s in report["symbols"]})
+                    self.assertFalse(marker.exists(), "workspace code ran inside the adapter")
+
+    def test_python_virtualenv_detected_under_any_name(self):
+        self.write("lib.py", "def ping(): pass\n")
+        self.write("use.py", "from lib import ping\nping()\n")
+        self.write("env/pyvenv.cfg", "home = /usr/bin\n")
+        self.write("env/lib/python3.12/site-packages/dep.py", "import missing_9017\ndef dep(): pass\n")
+        # Without an interpreter the marker file alone must not hide sources.
+        self.assertIn("missing_9017", self.impact("python", "lib.ping", success=False)["message"])
+        # A symlinked bin/ directory must not be followed to spoof a virtualenv either.
+        spoof_bin = self.root.parent / "spoof-bin"
+        spoof_bin.mkdir(exist_ok=True)
+        (spoof_bin / "python").write_text("", encoding="utf-8")
+        (self.root / "env/bin").symlink_to(spoof_bin, target_is_directory=True)
+        self.assertIn("symlink", self.impact("python", "lib.ping", success=False)["message"])
+        self.assertIn("dep", {s["name"] for s in self.cli("sigs", "--lang", "python")["symbols"]})
+        (self.root / "env/bin").unlink()
+        (self.root / "env/bin").mkdir()
+        (self.root / "env/bin/python").symlink_to("/usr/bin/python3")
+        self.assertEqual(self.impact("python", "lib.ping"), {("use.py", 1, 17), ("use.py", 2, 1)})
+        names = {s["name"] for s in self.cli("sigs", "--lang", "python")["symbols"]}
+        self.assertEqual(names, {"ping"})
+        self.assertEqual(self.cli("trust", "--lang", "python")["excluded_dirs_with_sources"], 1)
+
+    def test_python_unresolved_import_names_the_stub_setting(self):
+        self.write("lib.py", "import missing_9017\ndef ping(): pass\n")
+        message = self.impact("python", "lib.ping", success=False)["message"]
+        self.assertIn("lib.py:1", message)
+        self.assertIn("SIRIUS_PYRIGHT_STUB_DIR", message)
+
+    def test_python_host_packages_are_hidden(self):
+        sys.path.insert(0, str(ADAPTERS / "python" / "src"))
+        from sirius_python.lsp import sandbox
+
+        script = (
+            "import glob\n"
+            "print([p for d in glob.glob('/usr/lib*/python3*/*-packages') for p in glob.glob(d + '/*')])"
+        )
+        run = subprocess.run(
+            sandbox(self.root, []) + ["/usr/bin/python3", "-I", "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual((run.returncode, run.stdout.strip()), (0, "[]"), run.stderr)
 
     def test_pypi_package_files_match_canonical_sources(self):
         repo = ADAPTERS.parent

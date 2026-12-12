@@ -103,11 +103,13 @@ jobs:
             release-assets/*.tar.gz
             release-assets/SHA256SUMS.txt
 
+  # Trusted publishing is configured only for the canonical repository, so the registry jobs
+  # below are skipped elsewhere.
   publish-crates:
     name: Publish Crates to crates.io
     needs: publish
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'Univeracity/sirius'
     environment: publish-crates
     permissions:
       contents: read
@@ -142,7 +144,7 @@ jobs:
     name: Publish sirius-typescript to npm
     needs: publish
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'Univeracity/sirius'
     environment:
       name: publish-npm
       url: https://www.npmjs.com/package/sirius-typescript
@@ -192,7 +194,7 @@ jobs:
     name: Publish sirius-python and sirius-cpp to PyPI
     needs: publish
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'Univeracity/sirius'
     environment:
       name: publish-pypi
       url: https://pypi.org/project/sirius-python/

@@ -48,6 +48,11 @@ def sandbox(snapshot, mounts):
         "--tmpfs",
         "/usr/local",
     ]
+    # Hide the host's installed Python packages so that imports resolve the same way on
+    # every machine. The standard library stays visible.
+    for packages in sorted(Path("/usr").glob("lib*/python3*/*-packages")):
+        if packages.is_dir() and packages.resolve() == packages:
+            args += ["--tmpfs", str(packages)]
     for name in ("lib", "lib64", "bin"):
         path = Path("/") / name
         if path.is_symlink():

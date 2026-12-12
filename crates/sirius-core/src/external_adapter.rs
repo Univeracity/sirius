@@ -12,6 +12,7 @@ use crate::root::WorkspaceRoot;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -43,7 +44,17 @@ pub struct ExternalAdapter {
 
 impl ExternalAdapter {
     pub fn probe(command: PathBuf, args: Vec<String>) -> Result<Self, String> {
-        Self::probe_inner(None, command, args)
+        Self::probe_inner(None, None, command, args)
+    }
+
+    /// Probes an operator-installed adapter from the current directory, keeping modules under
+    /// `root` out of it even when `--root` names a different directory.
+    fn probe_isolated_from(
+        root: &Path,
+        command: PathBuf,
+        args: Vec<String>,
+    ) -> Result<Self, String> {
+        Self::probe_inner(None, Some(root), command, args)
     }
 
     pub fn probe_in_workspace(
@@ -51,16 +62,18 @@ impl ExternalAdapter {
         command: PathBuf,
         args: Vec<String>,
     ) -> Result<Self, String> {
-        Self::probe_inner(Some(workspace), command, args)
+        Self::probe_inner(Some(workspace), Some(&workspace.root), command, args)
     }
 
     fn probe_inner(
         workspace: Option<&WorkspaceRoot>,
+        root: Option<&Path>,
         command: PathBuf,
         args: Vec<String>,
     ) -> Result<Self, String> {
         let manifest: AdapterHandshake = invoke_adapter_inner(
             workspace,
+            root,
             &command,
             &args,
             &json!({"op": "handshake"}),
@@ -420,7 +433,7 @@ pub fn discover_external_adapters_for_workspace(
         let probed = if bind_to_workspace {
             ExternalAdapter::probe_in_workspace(workspace, cmd, args)
         } else {
-            ExternalAdapter::probe(cmd, args)
+            ExternalAdapter::probe_isolated_from(&workspace.root, cmd, args)
         };
         if let Ok(adapter) = probed {
             adapters.push(adapter);
@@ -458,6 +471,7 @@ where
     let timeout = crate::policy::configured_subprocess_timeout(60);
     invoke_adapter_inner(
         Some(workspace),
+        Some(&workspace.root),
         command,
         args,
         req,
@@ -480,6 +494,7 @@ where
 {
     invoke_adapter_inner(
         None,
+        None,
         command,
         args,
         req,
@@ -488,8 +503,57 @@ where
     )
 }
 
+/// Returns the `PYTHONPATH` entries that cannot load modules from `root`.
+///
+/// Adapters run with the workspace as their working directory, so Python resolves empty and
+/// relative entries inside it. Absolute entries are dropped when they lie in the workspace or
+/// contain it: a repository directory can itself be imported as a package from its parent.
+fn python_path_outside(value: &OsStr, root: &Path) -> Vec<PathBuf> {
+    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let overlaps = |path: &Path| {
+        [root, canonical_root.as_path()]
+            .iter()
+            .any(|root| path.starts_with(root) || root.starts_with(path))
+    };
+    std::env::split_paths(value)
+        .filter(|entry| {
+            entry.is_absolute()
+                && !overlaps(entry)
+                && !fs::canonicalize(entry).is_ok_and(|resolved| overlaps(&resolved))
+        })
+        .collect()
+}
+
+/// Keeps workspace modules out of Python adapters whose launchers do not pass `-I`, such as the
+/// console scripts pip generates. These import before any adapter code could clean `sys.path`.
+/// `root` is the workspace, or the current directory when the caller has none.
+fn isolate_python_path(cmd: &mut Command, root: Option<&Path>) -> Result<(), String> {
+    let Some(value) = std::env::var_os("PYTHONPATH") else {
+        return Ok(());
+    };
+    let cwd;
+    let root = match root {
+        Some(root) => root,
+        None => {
+            cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+            &cwd
+        }
+    };
+    let kept = python_path_outside(&value, root);
+    if kept.is_empty() {
+        cmd.env_remove("PYTHONPATH");
+    } else {
+        cmd.env(
+            "PYTHONPATH",
+            std::env::join_paths(kept).map_err(|e| e.to_string())?,
+        );
+    }
+    Ok(())
+}
+
 fn invoke_adapter_inner<Req, Resp>(
     workspace: Option<&WorkspaceRoot>,
+    root: Option<&Path>,
     command: &Path,
     args: &[String],
     req: &Req,
@@ -509,6 +573,7 @@ where
         ws.prepare_command(&mut cmd)?;
     }
     cmd.args(args);
+    isolate_python_path(&mut cmd, root)?;
     let label = format!("external adapter {}", command.display());
     let output = crate::policy::run_bounded_command(
         &mut cmd,
@@ -1094,7 +1159,11 @@ pub fn run_adapter_conformance(command: &Path, workspace_root: &Path) -> Adapter
     let args: Vec<String> = Vec::new();
 
     // 1. Handshake conformance.
-    let adapter = match ExternalAdapter::probe(command.to_path_buf(), args.clone()) {
+    let adapter = match ExternalAdapter::probe_isolated_from(
+        workspace_root,
+        command.to_path_buf(),
+        args.clone(),
+    ) {
         Ok(a) => {
             checks.push(ConformanceCheck {
                 id: "handshake".to_string(),
@@ -1488,5 +1557,41 @@ pub fn run_adapter_conformance(command: &Path, workspace_root: &Path) -> Adapter
         version: Some(adapter.manifest.version),
         capabilities: adapter.manifest.capabilities,
         checks,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn python_path_keeps_only_entries_outside_the_workspace() {
+        let base = std::env::temp_dir().join(format!("sirius-pythonpath-{}", std::process::id()));
+        let root = base.join("work");
+        let outside = base.join("tools");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let link = outside.join("link");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(root.join("src"), &link).unwrap();
+        // A sibling sharing the workspace's name prefix is unrelated to it.
+        let sibling = base.join("work-tools");
+
+        let entries = [
+            PathBuf::new(),
+            PathBuf::from("."),
+            PathBuf::from("src"),
+            root.clone(),
+            root.join("src"),
+            outside.join("../work/src"),
+            base.clone(),
+            link,
+            outside.clone(),
+            sibling.clone(),
+        ];
+        let value = std::env::join_paths(entries).unwrap();
+        let kept = python_path_outside(&value, &root);
+        let _ = fs::remove_dir_all(&base);
+        assert_eq!(kept, vec![outside, sibling]);
     }
 }

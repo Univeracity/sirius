@@ -126,6 +126,38 @@ def is_test_py(rel: str, name: str) -> bool:
     )
 
 
+def is_virtualenv(name: str, dir_fd: int) -> bool:
+    """Recognize a virtual environment by its contents, whatever its directory is called.
+
+    Require a regular pyvenv.cfg and a real bin/Scripts directory containing an interpreter,
+    so neither a stray pyvenv.cfg nor a symlinked bin/ directory can exclude a source directory.
+    """
+    try:
+        fd = open_dir_fd(name, dir_fd=dir_fd, nofollow=True)
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.stat("pyvenv.cfg", dir_fd=fd, follow_symlinks=False).st_mode):
+            return False
+        for subdir, exe in (("bin", "python"), ("Scripts", "python.exe")):
+            try:
+                sub_fd = open_dir_fd(subdir, dir_fd=fd, nofollow=True)
+            except OSError:
+                continue
+            try:
+                os.stat(exe, dir_fd=sub_fd, follow_symlinks=False)
+                return True
+            except OSError:
+                continue
+            finally:
+                os.close(sub_fd)
+        return False
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def _dir_fd_contains_py(dir_fd: int, remaining_depth: int = 4) -> bool:
     if remaining_depth <= 0:
         return False
@@ -177,7 +209,7 @@ def _walk_py_dir_fd(dir_fd: int, rel_prefix: str, include_tests: bool, state: Sc
             state.record_symlink(rel, is_py=name.endswith(".py"))
             continue
         if stat.S_ISDIR(st.st_mode):
-            if name.startswith(".") or name in SKIP_DIRS:
+            if name.startswith(".") or name in SKIP_DIRS or is_virtualenv(name, dir_fd):
                 if name != ".git":
                     try:
                         excluded_fd = open_dir_fd(name, dir_fd=dir_fd, nofollow=True)

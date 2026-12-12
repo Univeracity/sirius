@@ -352,7 +352,13 @@ def analyze(request):
             if item.get("file") and item.get("range"):
                 path = Path(item["file"]).relative_to(WORK)
                 where = f"{path}:{item['range']['start']['line'] + 1}: "
-            raise ValueError(f"Pyright project validation failed: {where}{item['message']}")
+            advice = ""
+            if item.get("rule") == "reportMissingImports":
+                advice = (
+                    ". If this is a third-party package, set SIRIUS_PYRIGHT_STUB_DIR to a directory"
+                    " with its .pyi stubs; virtual environments are not searched"
+                )
+            raise ValueError(f"Pyright project validation failed: {where}{item['message']}{advice}")
         if result.returncode or report["summary"]["errorCount"]:
             raise ValueError("Pyright project validation failed: invalid configuration")
         if report["summary"]["filesAnalyzed"] < len(sources):

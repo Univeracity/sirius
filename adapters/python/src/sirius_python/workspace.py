@@ -40,6 +40,32 @@ def test_file(rel):
     )
 
 
+def is_virtualenv(fd):
+    """Recognize a virtual environment by its contents, whatever its directory is called.
+
+    Require a regular pyvenv.cfg and a real bin/Scripts directory containing an interpreter,
+    so neither a stray pyvenv.cfg nor a symlinked bin/ directory can hide callers.
+    """
+    try:
+        if not stat.S_ISREG(os.stat("pyvenv.cfg", dir_fd=fd, follow_symlinks=False).st_mode):
+            return False
+    except OSError:
+        return False
+    for subdir, exe in (("bin", "python"), ("Scripts", "python.exe")):
+        try:
+            sub_fd = os.open(subdir, DIR_FLAGS, dir_fd=fd)
+        except OSError:
+            continue
+        try:
+            os.stat(exe, dir_fd=sub_fd, follow_symlinks=False)
+            return True
+        except OSError:
+            continue
+        finally:
+            os.close(sub_fd)
+    return False
+
+
 def relative_target(rel, target):
     """Resolve a workspace-relative target from a known file's parent, without following links."""
     if target.startswith("/") or "\\" in target:
@@ -92,7 +118,7 @@ def collect(root, accepts, scope=None, *, allow_source_free_links=False, file_on
                 if stat.S_ISDIR(mode):
                     child = os.open(name, DIR_FLAGS, dir_fd=fd)
                     try:
-                        if not walk(child, rel):
+                        if is_virtualenv(child) or not walk(child, rel):
                             clean = False
                     finally:
                         os.close(child)

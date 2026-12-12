@@ -2,6 +2,16 @@
 
 All notable changes to Sirius are documented in this file.
 
+## [0.4.2] - 2026-12-12
+
+### Security
+- **Workspace modules no longer load into Python-based adapters:** Sirius now removes empty, relative and workspace-overlapping `PYTHONPATH` entries before starting an external adapter. With `PYTHONPATH=.` or a trailing colon, the launchers pip generates for `sirius-python` and `sirius-cpp` could import and run modules from the repository being scanned, even during read-only commands such as `sigs`. Checkout launchers were unaffected.
+
+### Fixed
+- The Python and C++ adapters recognize a virtual environment by its `pyvenv.cfg` and interpreter, whatever its directory is called. An environment named `env` previously blocked `impact` with a skipped-symlink error and added its packages to Python static results.
+- Python `impact` no longer resolves imports from Python packages installed on the host under `/usr`, so results don't depend on the machine. Supply stubs through `SIRIUS_PYRIGHT_STUB_DIR` instead.
+- Python `impact` errors for unresolved imports now point to `SIRIUS_PYRIGHT_STUB_DIR`.
+
 ## [0.4.1] - 2026-12-12
 
 ### Added

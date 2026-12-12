@@ -36,6 +36,7 @@ Sirius is a local developer and coding-agent tooling layer (`sirius.code.v1`) op
 - **Workspace-defined executables are untrusted by default:**
   - `sirius-go-helper` is resolved only from operator-trusted sources (`SIRIUS_GO_HELPER`, sibling binary, `$PATH`, or Sirius's embedded Go helper compiled into the user cache). Sirius never executes a `go-helper/sirius-go-helper` binary inside a target workspace.
   - External `sirius.adapter.v1` plugins are auto-discovered only from `$PATH` (`sirius-adapter-<lang>`) and `~/.config/sirius/adapters.toml` (`$SIRIUS_ADAPTERS_CONFIG`). Repository `.sirius.toml` `[adapters.<lang>]` entries remain inert unless explicitly authorized via `--trust-workspace-adapters` or `SIRIUS_TRUST_WORKSPACE_ADAPTERS=1` (and `.github/actions/sirius-review` sets `SIRIUS_TRUST_WORKSPACE_ADAPTERS=0`).
+  - Adapters start in the workspace directory, so Sirius removes `PYTHONPATH` entries that are empty, relative, inside the workspace, or a parent of it. Workspace modules therefore cannot shadow a Python adapter's imports through that variable.
 
 For low-level Unix implementation details (descriptor-confined traversal, `fchdir` subprocess binding, `rust-analyzer` LSP URI pinning, bounded subprocess `poll(2)` I/O, and `sirius-go-helper` manifest verification), see [docs/SECURITY-INTERNALS.md](docs/SECURITY-INTERNALS.md).
 
