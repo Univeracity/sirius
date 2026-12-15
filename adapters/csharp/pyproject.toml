@@ -1,0 +1,69 @@
+[project]
+name = "sirius-csharp"
+version = "0.5.0"
+description = "First-party C# language adapter (sirius.adapter.v1) for Sirius"
+requires-python = ">=3.11"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [
+  { name = "Jeremy Dixon" }
+]
+keywords = [
+  "sirius",
+  "csharp",
+  "dotnet",
+  "roslyn",
+  "code-intelligence",
+  "static-analysis",
+  "tree-sitter",
+  "mcp",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Code Generators",
+  "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = [
+  "sirius-python==0.5.0",
+  "tree-sitter==0.25.2",
+  "tree-sitter-c-sharp==0.24.0",
+]
+
+[project.scripts]
+sirius-adapter-csharp = "sirius_csharp.cli:main"
+sirius-csharp-build-index = "sirius_csharp.build_index:main"
+
+[project.urls]
+Homepage = "https://univeracity.com/sirius/"
+Repository = "https://github.com/Univeracity/sirius"
+Issues = "https://github.com/Univeracity/sirius/issues"
+Changelog = "https://github.com/Univeracity/sirius/blob/main/CHANGELOG.md"
+
+[build-system]
+requires = ["hatchling==1.32.4"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sirius_csharp"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"index.cs" = "sirius_csharp/data/index.cs"
+"build-index.sh" = "sirius_csharp/data/build-index.sh"
+"NOTICE" = "sirius_csharp/NOTICE"
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "LICENSE",
+  "NOTICE",
+  "README.md",
+  "pyproject.toml",
+  "index.cs",
+  "build-index.sh",
+  "src/sirius_csharp",
+]

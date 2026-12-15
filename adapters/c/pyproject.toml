@@ -1,0 +1,63 @@
+[project]
+name = "sirius-c"
+version = "0.5.0"
+description = "First-party C language adapter (sirius.adapter.v1) for Sirius"
+requires-python = ">=3.11"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [
+  { name = "Jeremy Dixon" }
+]
+keywords = [
+  "sirius",
+  "c",
+  "code-intelligence",
+  "static-analysis",
+  "libclang",
+  "tree-sitter",
+  "mcp",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Code Generators",
+  "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = [
+  "sirius-cpp==0.5.0",
+  "tree-sitter==0.25.2",
+  "tree-sitter-c==0.24.2",
+]
+
+[project.scripts]
+sirius-adapter-c = "sirius_c.cli:main"
+
+[project.urls]
+Homepage = "https://univeracity.com/sirius/"
+Repository = "https://github.com/Univeracity/sirius"
+Issues = "https://github.com/Univeracity/sirius/issues"
+Changelog = "https://github.com/Univeracity/sirius/blob/main/CHANGELOG.md"
+
+[build-system]
+requires = ["hatchling==1.32.4"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sirius_c"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"NOTICE" = "sirius_c/NOTICE"
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "LICENSE",
+  "NOTICE",
+  "README.md",
+  "pyproject.toml",
+  "src/sirius_c",
+]

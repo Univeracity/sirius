@@ -17,6 +17,8 @@ impl Language {
         match raw.trim().to_ascii_lowercase().as_str() {
             "rust" | "rs" => Self::Rust,
             "go" | "golang" => Self::Go,
+            "c#" => Self::External("csharp".to_string()),
+            "c++" => Self::External("cpp".to_string()),
             other => Self::External(other.to_string()),
         }
     }
@@ -164,6 +166,13 @@ impl CapabilitiesReport {
                     &["sigs", "lookup", "trust", "holes", "impact"],
                 ),
                 adapter("cpp", "", "sirius-cpp", &["sigs", "lookup", "impact"]),
+                adapter(
+                    "csharp",
+                    "",
+                    "sirius-csharp",
+                    &["sigs", "lookup", "trust", "holes", "impact"],
+                ),
+                adapter("c", "", "sirius-c", &["sigs", "lookup", "impact"]),
             ],
             implemented_commands: vec![
                 "capabilities".to_string(),

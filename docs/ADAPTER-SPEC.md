@@ -20,7 +20,9 @@ Sirius separates **operator-trusted** adapter registration from **repository-sup
    ```
    For security, `[adapters.<lang>]` entries inside a repository's `.sirius.toml` are **never executed** (not even for handshake) unless the operator explicitly opts in with `--trust-workspace-adapters` or `SIRIUS_TRUST_WORKSPACE_ADAPTERS=1`. When authorized, relative `command` paths are resolved against the workspace root descriptor first, then `$PATH`.
 
-Workspace matching (`detect_files` / `detect_extensions`) is descriptor-confined on Unix and skips symlinks (symlinked marker files or source directories do not trigger auto-matching).
+Workspace matching (`detect_files` / `detect_extensions`, or the optional narrower `activate_extensions` subset when an extension such as `.h` is shared between C and C++ adapters) is descriptor-confined on Unix and skips symlinks (symlinked marker files or source directories do not trigger auto-matching).
+
+When both C and C++ claim a header, automatic symbol collection merges matching IDs at the same `.h` anchor only when the kind and signature also agree. If neither language has an activation signal, a bare `.h` selects C++ when installed, otherwise C. An explicit `--lang` overrides discovery.
 
 When an invocation is scoped to one or more regular files without an explicit `--lang` (e.g. `sirius sigs src/lib.rs`, `sirius holes src/lib.rs`, anchored `file:line` lookups, or `sirius trust src/lib.rs`), Sirius skips external adapters whose `detect_extensions` and `detect_files` do not match any targeted file. For `trust`, manifest/config files whose extension is not claimed by another adapter (or listed in the optional `trust_files` handshake field, e.g. `["package.json"]`) are still forwarded to active workspace adapters. Directory scopes, unscoped runs, and `trust --diff` / `review` are unchanged. Adapters should still return an empty result (`[]`) rather than an error when asked to scan a valid non-matching regular file.
 

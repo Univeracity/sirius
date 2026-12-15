@@ -19,6 +19,10 @@ SKIP = {
 MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_FILES = 4096
 MAX_SCAN_BYTES = 64 * 1024 * 1024
+# Clang also needs to observe filenames for optional includes. Bound the
+# placeholder tree separately from inputs whose contents we actually read.
+MAX_INVENTORY_FILES = 32768
+MAX_INVENTORY_PATH_BYTES = 4 * 1024 * 1024
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
@@ -86,11 +90,23 @@ def relative_target(rel, target):
     return "/".join(parent + parts)
 
 
-def collect(root, accepts, scope=None, *, allow_source_free_links=False, file_only=False):
+def collect(
+    root,
+    accepts,
+    scope=None,
+    *,
+    allow_source_free_links=False,
+    file_only=False,
+    extra_skip=(),
+    inventory=None,
+    allow_non_input_files=False,
+):
     """Return a deterministic {relative path: UTF-8 text} snapshot and scan warnings."""
     files, warnings = {}, []
     links, source_free = [], set()
+    skip = SKIP | set(extra_skip) if extra_skip else SKIP
     size = 0
+    inventory_bytes = 0
 
     def read(fd, name, rel):
         nonlocal size
@@ -107,10 +123,11 @@ def collect(root, accepts, scope=None, *, allow_source_free_links=False, file_on
         files[rel] = data.decode("utf-8")
 
     def walk(fd, prefix):
+        nonlocal inventory_bytes
         clean = True
         for name in sorted(os.listdir(fd)):
             rel = f"{prefix}/{name}" if prefix else name
-            if name in SKIP:
+            if name in skip:
                 clean = False
                 continue
             try:
@@ -128,6 +145,21 @@ def collect(root, accepts, scope=None, *, allow_source_free_links=False, file_on
                         links.append((rel, os.readlink(name, dir_fd=fd)))
                     else:
                         warnings.append(f"skipped symlink: {rel}")
+                elif inventory is not None and not accepts(rel):
+                    # Preserve existence for Clang's __has_include without reading build artifacts.
+                    if not stat.S_ISREG(mode):
+                        warnings.append(f"skipped non-regular file: {rel}")
+                    else:
+                        inventory_bytes += len(os.fsencode(rel))
+                        if (
+                            len(inventory) >= MAX_INVENTORY_FILES
+                            or inventory_bytes > MAX_INVENTORY_PATH_BYTES
+                        ):
+                            raise ValueError(f"input inventory limit reached at {rel}")
+                        inventory.add(rel)
+                elif allow_non_input_files and stat.S_ISREG(mode) and not accepts(rel):
+                    # Independently inspected a non-input leaf, without opening a link.
+                    source_free.add(rel)
                 elif accepts(rel):
                     clean = False
                     if not stat.S_ISREG(mode):
@@ -158,7 +190,7 @@ def collect(root, accepts, scope=None, *, allow_source_free_links=False, file_on
             fd = os.open(parts[-1], DIR_FLAGS, dir_fd=fd)
             stack.callback(os.close, fd)
         walk(fd, "/".join(parts))
-    # Only directories fully inspected via their real paths qualify. Opaque
+    # Only non-input files or directories inspected via their real paths qualify. Opaque
     # subtrees, chained links and directories with any inputs stay unresolved.
     for rel, target in links:
         if relative_target(rel, target) not in source_free:

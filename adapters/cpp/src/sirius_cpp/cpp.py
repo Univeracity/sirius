@@ -1,39 +1,65 @@
 """Tree-sitter C++ declarations and compiler references in a compilation database."""
 
-import json
-import os
 import re
-import shlex
-import shutil
-import subprocess
-import time
-from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
-from sirius_python.lsp import WORK, isolated_snapshot, semantic_result, source_lines
+from sirius_python.lsp import semantic_result
 from sirius_python.workspace import collect, segments, test_file
 
 from . import __version__
+from .clang_db import (
+    BUILD_UNITS,
+    CMAKE_PROBE,
+    CPP_UNITS,
+    MAX_INDEXERS,
+    SANITIZER,
+    ClangProfile,
+    analyze_clang,
+    compile_database as _compile_database,
+    index_unit,
+    index_units,
+    resolve,
+)
 
-UNITS = (".cc", ".cpp", ".cxx")
-BUILD_UNITS = UNITS + (".c",)
+UNITS = CPP_UNITS
 HEADERS = (".h", ".hh", ".hpp", ".hxx", ".ipp", ".inl", ".tpp", ".tcc")
 SOURCE = UNITS + HEADERS
-# CMake emits this configure-time probe next to the compilation database.
-# Generated application sources under build/ still need their own commands.
-CMAKE_PROBE = re.compile(r"(?:^|/)CMakeFiles/\d+(?:\.\d+)+/CompilerIdCXX/CMakeCXXCompilerId\.cpp$")
+# Bare .h headers are shared with C workspaces; activate C++ only on unambiguous C++ files,
+# while still routing .h files to an active C++ adapter via detect_extensions.
+ACTIVATE_SOURCE = UNITS + tuple(h for h in HEADERS if h != ".h")
+CPP_PROFILE = ClangProfile(
+    language="cpp",
+    units=UNITS,
+    headers=HEADERS,
+    index_env_vars=("SIRIUS_CPP_INDEX",),
+    empty_units_label="no C++ units",
+)
 
-
-# Units parse independently. A few at once fit larger projects into the deadline.
-MAX_INDEXERS = 4
-# Sanitizers change feature-test macros, so Clang needs them. Options naming a file
-# (such as -fsanitize-ignorelist) stay unsupported.
-SANITIZER = re.compile(r"-f(?:no-)?sanitize(?:-recover|-trap)?(?:=[a-z][\w,-]*)?")
+__all__ = [
+    "BUILD_UNITS",
+    "CMAKE_PROBE",
+    "CPP_PROFILE",
+    "HEADERS",
+    "MAX_INDEXERS",
+    "SANITIZER",
+    "SOURCE",
+    "UNITS",
+    "analyze",
+    "compile_database",
+    "handle",
+    "index_unit",
+    "index_units",
+    "is_source",
+    "resolve",
+    "symbols",
+]
 
 
 def is_source(path):
-    return path.endswith(SOURCE) and not CMAKE_PROBE.search(path)
+    return CPP_PROFILE.is_source(path)
+
+
+def compile_database(raw, root, sources):
+    return _compile_database(raw, root, sources, CPP_PROFILE)
 
 
 def symbols(rel, source, *, include_data=True):
@@ -41,7 +67,17 @@ def symbols(rel, source, *, include_data=True):
     from tree_sitter import Language, Parser
 
     data = source.encode()
-    tree = Parser(Language(tree_sitter_cpp.language())).parse(data)
+    # In a dual-language header, a conditional extern "C" opening and closing
+    # brace live in separate directives. Hide just those wrappers from the AST.
+    parsed = data
+    if rel.endswith(".h"):
+        parsed = re.sub(
+            rb'(?m)^[ \t]*#[ \t]*ifdef[ \t]+__cplusplus[ \t]*\r?\n'
+            rb'[ \t]*(?:extern[ \t]+"C"[ \t]*\{|\})[ \t]*\r?\n[ \t]*#[ \t]*endif\b',
+            lambda m: re.sub(rb"[^\r\n]", b" ", m.group()),
+            data,
+        )
+    tree = Parser(Language(tree_sitter_cpp.language())).parse(parsed)
     entries = []
 
     def text(node):
@@ -178,285 +214,8 @@ def symbols(rel, source, *, include_data=True):
     return entries, warnings
 
 
-def compile_database(raw, root, sources):
-    # The host pathname is used only to translate absolute strings in the DB.
-    # All actual reads use the pinned root; Clang sees only /work and its toolchain.
-    label = os.path.abspath(root)
-
-    def mapped(path, base):
-        absolute = os.path.normpath(os.path.join(base, path))
-        if os.path.commonpath([label, absolute]) != label:
-            raise ValueError(f"compile database path outside workspace: {path}")
-        return os.path.relpath(absolute, label)
-
-    def operand(flags, flag):
-        value = next(flags, None)
-        if value is None:
-            raise ValueError(f"missing compilation database operand for {flag}")
-        return value
-
-    commands, covered = set(), set()
-    rows = json.loads(raw)
-    if not isinstance(rows, list):
-        raise TypeError("expected an array of compilation commands")
-    for row in rows:
-        directory = os.path.normpath(os.path.join(label, row["directory"]))
-        unit = mapped(row["file"], directory)
-        if unit not in sources or not unit.endswith(BUILD_UNITS):
-            raise ValueError(f"unsupported or absent compilation unit: {unit}")
-        if "arguments" in row:
-            args = row["arguments"]
-        elif isinstance(row.get("command"), str):
-            args = shlex.split(row["command"])
-        else:
-            raise TypeError(f"expected compiler arguments or a command string for {unit}")
-        if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
-            raise ValueError(f"expected a list of compiler arguments for {unit}")
-        driver = Path(args[0]).name if args else ""
-        if not re.fullmatch(r"(?:c\+\+|g\+\+|clang\+\+|clang|gcc|cc)(?:-[0-9.]+)?", driver):
-            raise ValueError(f"unsupported compiler driver for {unit}")
-        normalized = []
-        # The helper uses clang++ as its driver. C callers of shared declarations
-        # need C parsing and language linkage, even in a mostly C++ project.
-        if unit.endswith(".c") and "++" not in driver:
-            normalized.extend(["-x", "c"])
-        workspace_system_headers = False
-        flags = iter(args[1:])
-        inputs = 0
-
-        for arg in flags:
-            if arg in ("-o", "-MF", "-MT", "-MQ"):
-                operand(flags, arg)
-            elif arg in (
-                "-c",
-                "-MD",
-                "-MMD",
-                "-MP",
-                "-pipe",
-                "-fcolor-diagnostics",
-                "-fno-color-diagnostics",
-                "-pedantic",
-                "-pedantic-errors",
-                "-w",
-            ) or re.fullmatch(r"-g(?:gdb)?[0-3]?|-fdiagnostics-color=(?:always|auto|never)", arg):
-                continue
-            elif arg.startswith(("-I", "-iquote", "-isystem")):
-                option = next(key for key in ("-I", "-iquote", "-isystem") if arg.startswith(key))
-                value = arg[len(option) :] or operand(flags, arg)
-                if (
-                    option == "-isystem"
-                    and (value == "/usr/include" or value.startswith("/usr/include/"))
-                    and ".." not in value.split("/")
-                    and os.path.commonpath([label, value]) != label
-                ):
-                    # Only the existing read-only system tree. Never add a host mount.
-                    path = os.path.normpath(value)
-                else:
-                    path = os.path.normpath(os.path.join(WORK, mapped(value, directory)))
-                    if option == "-isystem":
-                        workspace_system_headers = True
-                normalized.extend([option, path])
-            elif arg.startswith(("-D", "-U")):
-                value = operand(flags, arg) if len(arg) == 2 else arg[2:]
-                name = re.match(r"\w+", value)
-                if not name:
-                    raise ValueError(f"invalid macro option for {unit}")
-                normalized.extend([arg[:2], value])
-            elif re.fullmatch(r"-W(?!no-)[\w=+-]+", arg):
-                # Warnings never affect name binding. Forwarding these could only reject a unit,
-                # through -Werror or a warning that Clang doesn't know.
-                continue
-            elif re.fullmatch(r"-Wno-[\w=+-]+|-O[0-3szg]|-Ofast|-std=[\w+]+", arg) or SANITIZER.fullmatch(arg) or arg in (
-                "-pthread",
-                "-fPIC",
-                "-fpic",
-                "-fPIE",
-                "-fpie",
-                "-fno-exceptions",
-                "-fno-rtti",
-                "-fomit-frame-pointer",
-                "-fno-omit-frame-pointer",
-                "-fvisibility=default",
-                "-fvisibility=hidden",
-                "-fvisibility=protected",
-                "-fvisibility-inlines-hidden",
-                "-ffunction-sections",
-                "-fdata-sections",
-            ):
-                normalized.append(arg)
-            elif not arg.startswith("-") and mapped(arg, directory) == unit:
-                inputs += 1
-            else:
-                raise ValueError(f"unsupported compile option for {unit}: {arg}")
-        if inputs != 1:
-            raise ValueError(f"expected exactly one compiler input matching {unit}")
-        if workspace_system_headers:
-            # libclang skips references in system headers. Override classification
-            # for this unit without changing search order or Clang's de-duplication
-            # of built-in include paths. The helper only reports workspace sites.
-            normalized.append("--no-system-header-prefix=")
-        commands.add((unit, tuple(normalized)))
-        covered.add(unit)
-    missing = sorted(p for p in sources if p.endswith(UNITS) and p not in covered)
-    if not any(p.endswith(UNITS) for p in covered) or missing:
-        raise ValueError("incomplete compilation database: " + (", ".join(missing[:3]) or "no C++ units"))
-    return sorted(commands)
-
-
-def index_unit(prefix, deadline, command, name):
-    unit, flags = command
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise ValueError(f"C++ indexing timed out before {unit}")
-    result = subprocess.run(
-        prefix + ["/opt/sirius-cpp-index", name, *flags, "-c", f"{WORK}/{unit}"],
-        capture_output=True,
-        timeout=remaining,
-        check=False,
-    )
-    # libclang can report a recoverable parse error and still emit a partial
-    # index. Only accept a complete stream from a successful invocation.
-    if result.returncode or not result.stdout.endswith(b"OK\0"):
-        error = result.stderr.decode(errors="replace").strip()[:500]
-        raise ValueError(f"could not index {unit}: {error or 'incomplete compiler index'}")
-    fields = result.stdout.split(b"\0")[:-2]
-    if len(fields) % 5:
-        raise ValueError(f"invalid compiler index for {unit}")
-    for i in range(0, len(fields), 5):
-        kind, usr, path, row, col = fields[i : i + 5]
-        path = os.path.normpath(path.decode())
-        if not path.startswith(WORK + "/") or (
-            kind != b"I" and (kind not in (b"D", b"F", b"R") or not usr)
-        ):
-            raise ValueError(f"invalid compiler record for {unit}")
-        yield kind, usr, (path[len(WORK) + 1 :], int(row), int(col))
-
-
-def index_units(prefix, deadline, commands, name):
-    """Index units concurrently and yield their records in command order."""
-    executor = ThreadPoolExecutor(max_workers=min(MAX_INDEXERS, len(commands), os.cpu_count() or 1))
-    try:
-        yield from executor.map(lambda c: list(index_unit(prefix, deadline, c, name)), commands)
-    finally:
-        executor.shutdown(cancel_futures=True)
-
-
-def resolve(commands, sources, entry, anchor, helper):
-    """Join each active spelling to its compiler identity across all configurations."""
-    declarations = defaultdict(set)
-    definitions = defaultdict(set)
-    references = defaultdict(set)
-    sites = defaultdict(lambda: defaultdict(set))
-    included = set()
-    with isolated_snapshot(sources, [(helper, "/opt/sirius-cpp-index")]) as (prefix, deadline):
-        for number, records in enumerate(index_units(prefix, deadline, commands, entry["name"])):
-            for kind, usr, site in records:
-                if site[0] not in sources:
-                    raise ValueError(f"compiler indexed an unknown file: {site[0]}")
-                if kind == b"I":
-                    included.add(site[0])
-                elif kind == b"R":
-                    references[usr].add(site)
-                    # Keep a reference-only unit visible to the connectivity check.
-                    sites[usr].setdefault(number, set())
-                else:
-                    declarations[site].add(usr)
-                    sites[usr][number].add(site)
-                    if kind == b"F":
-                        definitions[usr].add(site)
-
-    identities = declarations[anchor]
-    if not identities:
-        raise ValueError("no compile command activates the selected declaration")
-    if len(identities) != 1:
-        raise ValueError("the selected declaration has different compiler identities across build targets")
-    usr = next(iter(identities))
-    if anchor in definitions[usr] and len(definitions[usr]) > 1:
-        raise ValueError("multiple definitions across build targets. Select the shared declaration instead")
-
-    # Two unrelated targets can reuse a qualified name and signature. Require
-    # shared physical declarations to connect their translation units.
-    reachable = {anchor}
-    units = defaultdict(list)
-    for number, group in sites[usr].items():
-        for site in group:
-            units[site].append(number)
-    pending = [anchor]
-    while pending:
-        for number in units[pending.pop()]:
-            for site in sites[usr].pop(number, ()):
-                if site not in reachable:
-                    reachable.add(site)
-                    pending.append(site)
-    if sites[usr]:
-        raise ValueError("disconnected declarations share a compiler identity across build targets")
-
-    return references[usr] - reachable, included
-
-
 def analyze(request):
-    root = request.get("root", ".")
-    files, warnings = collect(
-        root,
-        lambda p: (
-            is_source(p)
-            or p.endswith(".c")
-            or Path(p).name in {"compile_commands.json", ".clangd", "compile_flags.txt"}
-        ),
-    )
-    if warnings:
-        raise ValueError(warnings[0])
-    sources = {p: text for p, text in files.items() if p.endswith(SOURCE + (".c",))}
-    dbs = [p for p in files if Path(p).name == "compile_commands.json"]
-    if len(dbs) != 1 or any(Path(p).name in {".clangd", "compile_flags.txt"} for p in files):
-        raise ValueError("expected one compile_commands.json and no additional clangd configuration")
-    commands = compile_database(files[dbs[0]], root, sources)
-    target = request["target"]
-    rel = target["file"]
-    entries, _ = symbols(rel, sources[rel])
-    matches = [(entry, col) for entry, col, _ in entries if entry["id"] == target["id"]]
-    if len(matches) != 1:
-        raise ValueError("target declaration no longer matches its source anchor")
-    entry, column = matches[0]
-    # Tree-sitter and the compiler both use byte columns. Convert to one-based
-    # Unicode character columns only when building the protocol response.
-    anchor = (rel, entry["line"], column + 1)
-    binary = os.environ.get("SIRIUS_CPP_INDEX") or shutil.which("sirius-cpp-index")
-    if not binary or not os.path.isabs(binary) or not os.access(binary, os.X_OK):
-        raise ValueError("build sirius-cpp-index and set SIRIUS_CPP_INDEX to its absolute path")
-    locations, included = resolve(commands, sources, entry, anchor, Path(binary).resolve())
-    unused = sorted(p for p in sources if p.endswith(HEADERS) and p not in included)
-    if unused:
-        warnings.append(f"{len(unused)} header(s) outside the compilation graph: " + ", ".join(unused[:3]))
-    contexts = {rel: entries}
-    lines = {}
-    refs = []
-    for path, row, col in sorted(locations):
-        if path not in lines:
-            lines[path] = source_lines(sources[path])
-        if not 1 <= row <= len(lines[path]):
-            raise ValueError(f"invalid compiler reference line in {path}")
-        line = lines[path][row - 1]
-        if not 1 <= col <= len(line.encode()) + 1:
-            raise ValueError(f"invalid compiler reference column in {path}")
-        ref = {
-            "file": path,
-            "line": row,
-            "column": len(line.encode()[: col - 1].decode()) + 1,
-            "is_test": test_file(path),
-            "snippet": line.strip()[:240],
-            "provenance": "compiler_verified",
-        }
-        if path not in contexts:
-            contexts[path], _ = symbols(path, sources[path])
-        point = (row - 1, col - 1)
-        for symbol, _, (start, end) in reversed(contexts[path]):
-            if symbol["kind"] in {"method", "function", "struct", "enum"} and start <= point < end:
-                ref["enclosing_symbol"] = symbol["qualified_name"]
-                ref["declaration"] = {"line": symbol["line"], "signature": symbol["signature"]}
-                break
-        refs.append(ref)
-    return {"ok": True, "references": refs, "provenance": "compiler_verified", "warnings": warnings}
+    return analyze_clang(request, CPP_PROFILE, symbols, language_label="C++")
 
 
 def handle(request):
@@ -468,6 +227,7 @@ def handle(request):
             "version": __version__,
             "protocol": "sirius.adapter.v1",
             "detect_extensions": list(SOURCE),
+            "activate_extensions": list(ACTIVATE_SOURCE),
             "capabilities": ["sigs", "lookup", "impact"],
         }
     if op == "impact":

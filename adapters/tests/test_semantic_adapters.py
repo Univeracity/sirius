@@ -22,7 +22,7 @@ class Workspace(unittest.TestCase):
         config.write_text(
             "\n".join(
                 f"[adapters.{lang}]\ncommand = {json.dumps(str(self.binary(lang)))}"
-                for lang in ("python", "cpp")
+                for lang in ("python", "cpp", "csharp", "c")
             )
         )
         self.env = {**os.environ, "SIRIUS_ADAPTERS_CONFIG": str(config)}
@@ -52,7 +52,7 @@ class Workspace(unittest.TestCase):
         if not success:
             self.assertEqual(report["code"], "workspace_unresolved", report)
             return report
-        expected = "compiler_verified" if lang == "cpp" else "lsp_resolved"
+        expected = "lsp_resolved" if lang == "python" else "compiler_verified"
         self.assertEqual(report["provenance"], expected)
         self.assertTrue(all(r["provenance"] == expected for r in report["references"]))
         self.assertEqual(report["shown_references"], report["total_references"])
@@ -481,13 +481,18 @@ extends = "base/settings.json"
     def test_static_and_conformance(self):
         self.write("module.py", "def alpha():\n    return 1\n")
         self.write("unit.cpp", "namespace ns {\nint alpha() { return 1; }\n}\n")
-        for lang in ("python", "cpp"):
+        self.write("unit.c", "int alpha(void) { return 1; }\n")
+        self.write("Unit.cs", "namespace Ns;\npublic class Host {\n    public int Alpha() => 1;\n}\n")
+        for lang, expected_name in (("python", "alpha"), ("cpp", "alpha"), ("c", "alpha"), ("csharp", "Alpha")):
             self.assertTrue(self.cli("adapter-test", str(self.binary(lang)))["ok"])
             sigs = self.cli("sigs", "--lang", lang, "--budget", "500")
-            self.assertEqual([s["name"] for s in sigs["symbols"]], ["alpha"])
+            names = [s["name"] for s in sigs["symbols"]]
+            self.assertIn(expected_name, names)
             self.assertEqual(sigs["symbols"][0]["provenance"], "ast_only")
-            self.assertEqual(self.cli("explain", "alpha", "--lang", lang)["total_matches"], 1)
+            self.assertEqual(self.cli("explain", expected_name, "--lang", lang)["total_matches"], 1)
         self.impact("cpp", "unit.cpp:2", success=False)
+        self.impact("c", "unit.c:1", success=False)
+        self.impact("csharp", "Unit.cs:3", success=False)
 
     def test_cpp_data_symbols_use_compiler_identity_and_keep_sigs_compact(self):
         self.write(
@@ -988,7 +993,7 @@ int use(int unused){return ping();}
 
     def test_advertised_operations_match_handshakes(self):
         report = self.cli("capabilities")
-        for lang in ("python", "cpp"):
+        for lang in ("python", "cpp", "csharp", "c"):
             descriptor = next(a for a in report["first_party_adapters"] if a["language"] == lang)
             response = subprocess.run(
                 [self.binary(lang)],
@@ -1087,11 +1092,13 @@ int use(int unused){return ping();}
             self.write(f"{module}.py", payload)
         self.write("lib.py", "def ping(): pass\n")
         self.write("lib.cpp", "int ping() { return 1; }\n")
+        self.write("lib.c", "int ping(void) { return 1; }\n")
+        self.write("Lib.cs", "public class Lib { public int ping() => 1; }\n")
         # Like pip's console scripts, these launchers do not pass -I to Python.
         config = []
-        for lang in ("python", "cpp"):
+        for lang in ("python", "cpp", "csharp", "c"):
             launcher = self.root.parent / f"adapter-{lang}"
-            paths = [str(ADAPTERS / pkg / "src") for pkg in ("python", "cpp")]
+            paths = [str(ADAPTERS / pkg / "src") for pkg in ("python", "cpp", "csharp", "c")]
             launcher.write_text(
                 f"#!{sys.executable}\nimport re\nimport sys\nsys.path.extend({paths!r})\n"
                 f"from sirius_{lang}.cli import main\nsys.exit(main())\n"
@@ -1101,7 +1108,7 @@ int use(int unused){return ping();}
         Path(self.env["SIRIUS_ADAPTERS_CONFIG"]).write_text("\n".join(config))
         for value in (".", "/nonexistent:", str(self.root)):
             self.env["PYTHONPATH"] = value
-            for lang in ("python", "cpp"):
+            for lang in ("python", "cpp", "csharp", "c"):
                 with self.subTest(value=value, lang=lang):
                     report = self.cli("sigs", "--lang", lang)
                     self.assertIn("ping", {s["name"] for s in report["symbols"]})
@@ -1164,12 +1171,1049 @@ int use(int unused){return ping();}
             (ADAPTERS / "python" / "src" / "sirius_python" / "_reference.py").read_bytes(),
             (repo / "examples" / "sirius-adapter-python").read_bytes(),
         )
-        for pkg in ("python", "cpp"):
+        for pkg in ("python", "cpp", "csharp", "c"):
             for notice in ("LICENSE", "NOTICE"):
                 self.assertEqual(
                     (ADAPTERS / pkg / notice).read_bytes(),
                     (repo / notice).read_bytes(),
                 )
+
+    def csharp_project(self):
+        self.write(
+            "Lib/Lib.csproj",
+            '<Project Sdk="Microsoft.NET.Sdk">\n'
+            "  <PropertyGroup>\n"
+            "    <TargetFramework>net8.0</TargetFramework>\n"
+            "    <ImplicitUsings>enable</ImplicitUsings>\n"
+            "    <Nullable>enable</Nullable>\n"
+            "  </PropertyGroup>\n"
+            "</Project>\n",
+        )
+        self.write(
+            "Lib/Core.cs",
+            "namespace Lib;\n"
+            "\n"
+            "public interface IClock {\n"
+            "    int Now();\n"
+            "}\n"
+            "\n"
+            "public record Point(int X, int Y);\n"
+            "\n"
+            "public class Box<T> {\n"
+            "    public T Value { get; set; } = default!;\n"
+            "}\n"
+            "\n"
+            "public static class Tax {\n"
+            "    public static double Compute(double amount) => amount * 0.2;\n"
+            "    public static int Compute(int amount) => amount * 2;\n"
+            "    public static double WithTax(this double x) => Compute(x);\n"
+            "    public static int Unused() => 0;\n"
+            "}\n",
+        )
+        self.write(
+            "App/App.csproj",
+            '<Project Sdk="Microsoft.NET.Sdk">\n'
+            "  <PropertyGroup>\n"
+            "    <OutputType>Exe</OutputType>\n"
+            "    <TargetFramework>net8.0</TargetFramework>\n"
+            "    <ImplicitUsings>enable</ImplicitUsings>\n"
+            "    <Nullable>enable</Nullable>\n"
+            "  </PropertyGroup>\n"
+            "  <ItemGroup>\n"
+            '    <ProjectReference Include="../Lib/Lib.csproj" />\n'
+            "  </ItemGroup>\n"
+            "</Project>\n",
+        )
+        self.write(
+            "App/Program.cs",
+            "using Lib;\n"
+            "using T = Lib.Tax;\n"
+            "\n"
+            "class SysClock : IClock {\n"
+            "    public int Now() => 42;\n"
+            "}\n"
+            "\n"
+            "class Runner {\n"
+            "    static void Main() {\n"
+            "        var a = T.Compute(10.0);\n"
+            "        var b = 5.0.WithTax();\n"
+            "        var c = Tax.Compute(3);\n"
+            "        var p = new Point(1, 2);\n"
+            "        var x = p.X;\n"
+            "        var box = new Box<int> { Value = 7 };\n"
+            "        IClock clk = new SysClock();\n"
+            "        _ = a + b + c + x + box.Value + clk.Now();\n"
+            "    }\n"
+            "}\n",
+        )
+
+    def test_csharp_multiproject_overloads_generics_extensions_and_interfaces(self):
+        self.csharp_project()
+        # Overloaded Compute(double) vs Compute(int), following `using T = Lib.Tax` across ProjectReference.
+        double_refs = self.impact("csharp", "Lib/Core.cs:14")
+        self.assertEqual(double_refs, {("App/Program.cs", 10, 19), ("Lib/Core.cs", 16, 52)})
+        self.assertEqual(self.impact("csharp", "Lib/Core.cs:15"), {("App/Program.cs", 12, 21)})
+        # Extension method reduced call, interface implementation + call, positional record prop, generic prop, zero callers.
+        self.assertEqual(self.impact("csharp", "Lib.Tax.WithTax"), {("App/Program.cs", 11, 21)})
+        self.assertEqual(
+            self.impact("csharp", "Lib.IClock.Now"), {("App/Program.cs", 5, 16), ("App/Program.cs", 17, 45)}
+        )
+        self.assertEqual(self.impact("csharp", "Lib.Point.X"), {("App/Program.cs", 14, 19)})
+        self.assertEqual(
+            self.impact("csharp", "Lib.Box.Value"), {("App/Program.cs", 15, 34), ("App/Program.cs", 17, 33)}
+        )
+        self.assertEqual(self.impact("csharp", "Lib.Tax.Unused"), set())
+        # --lang c# alias and compact grouping with enclosing symbol declarations.
+        compact = self.cli("impact", "Lib/Core.cs:14", "--lang", "c#", "--strict-provenance", "--compact")
+        self.assertEqual(compact["total_references"], 2)
+        self.assertEqual(
+            {g["enclosing_symbol"] for g in compact["reference_groups"]},
+            {"Runner.Main", "Lib.Tax.WithTax"},
+        )
+
+    def test_csharp_directory_build_props_defines_and_fail_closed_graphs(self):
+        self.write(
+            "Directory.Build.props",
+            "<Project>\n"
+            "  <PropertyGroup>\n"
+            "    <TargetFramework>net8.0</TargetFramework>\n"
+            "    <ImplicitUsings>enable</ImplicitUsings>\n"
+            "    <DefineConstants>FEATURE_X</DefineConstants>\n"
+            "  </PropertyGroup>\n"
+            "</Project>\n",
+        )
+        self.write("Solo/Solo.csproj", '<Project Sdk="Microsoft.NET.Sdk" />\n')
+        self.write(
+            "Solo/Api.cs",
+            "namespace Solo;\n"
+            "public static class Api {\n"
+            "    public static int Ping() => 1;\n"
+            "    public static int Call() {\n"
+            "#if FEATURE_X\n"
+            "        return Ping();\n"
+            "#else\n"
+            "        return 0;\n"
+            "#endif\n"
+            "    }\n"
+            "}\n",
+        )
+        # Generated obj/ files must be ignored by both static scans and project coverage.
+        self.write("Solo/obj/Debug/net8.0/Generated.cs", "class IgnoredByObj { void X() {} }\n")
+        self.assertEqual(self.impact("csharp", "Solo.Api.Ping"), {("Solo/Api.cs", 6, 16)})
+        self.assertNotIn("IgnoredByObj", {s["name"] for s in self.cli("sigs", "--lang", "csharp")["symbols"]})
+
+        # Uncompiled .cs outside all .csproj graphs fails closed.
+        self.write("stray.cs", "class Stray { int M() => Solo.Api.Ping(); }\n")
+        self.assertIn("stray.cs", self.impact("csharp", "Solo.Api.Ping", success=False)["message"])
+        (self.root / "stray.cs").unlink()
+
+        # Compiler error fails closed (never reports zero references).
+        self.write("Solo/Broken.cs", "class Broken { MissingType x; }\n")
+        self.assertIn("CS0246", self.impact("csharp", "Solo.Api.Ping", success=False)["message"])
+        (self.root / "Solo/Broken.cs").unlink()
+
+        # Unsupported MSBuild <Target> fails closed without ever executing it.
+        self.write(
+            "Solo/Solo.csproj",
+            '<Project Sdk="Microsoft.NET.Sdk">\n'
+            '  <Target Name="BeforeBuild"><Exec Command="touch pwned" /></Target>\n'
+            "</Project>\n",
+        )
+        self.assertIn("Target", self.impact("csharp", "Solo.Api.Ping", success=False)["message"])
+        self.assertFalse((self.root / "pwned").exists())
+
+        # <PackageReference> without SIRIUS_CSHARP_REF_DIR fails closed cleanly.
+        self.write(
+            "Solo/Solo.csproj",
+            '<Project Sdk="Microsoft.NET.Sdk">\n'
+            '  <ItemGroup><PackageReference Include="Newtonsoft.Json" Version="13.0.3" /></ItemGroup>\n'
+            "</Project>\n",
+        )
+        self.assertIn("SIRIUS_CSHARP_REF_DIR", self.impact("csharp", "Solo.Api.Ping", success=False)["message"])
+
+        # Missing SIRIUS_CSHARP_INDEX fails impact closed while static sigs keeps working.
+        self.write("Solo/Solo.csproj", '<Project Sdk="Microsoft.NET.Sdk" />\n')
+        self.env["SIRIUS_CSHARP_INDEX"] = str(self.root / "missing.dll")
+        self.impact("csharp", "Solo.Api.Ping", success=False)
+        self.assertIn("Ping", {s["name"] for s in self.cli("sigs", "--lang", "csharp")["symbols"]})
+
+    def test_csharp_packaging_conditions_do_not_select_compiler_inputs(self):
+        metadata = """
+        <PropertyGroup>
+          <TargetFramework>net8.0</TargetFramework>
+          <ProductReleaseVersion Condition="'$(ProductReleaseVersion)' == ''">1.2.3</ProductReleaseVersion>
+          <Version Condition="'$(Version)' == ''">$(ProductReleaseVersion)</Version>
+          <PackageVersion>$(ProductReleaseVersion)</PackageVersion>
+          <PackageReadmeFile Condition="'$(IsPackable)' != 'false'">README.md</PackageReadmeFile>
+          <RestoreLockedMode Condition="Exists('$(MSBuildProjectDirectory)/packages.lock.json')">true</RestoreLockedMode>
+          <DefineConstants>$(DefineConstants);LIVE</DefineConstants>
+        </PropertyGroup>
+        <PropertyGroup Condition="'$(CI)' == 'true'">
+          <Authors>$(Team)</Authors>
+          <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+        </PropertyGroup>
+        <ItemGroup Condition="'$(IsPackable)' != 'false'">
+          <None Include="$(MSBuildThisFileDirectory)README.md" Pack="true" PackagePath="/" />
+        </ItemGroup>
+        """
+        self.write("Directory.Build.props", f"<Project>{metadata}</Project>")
+        self.write("App.csproj", '<Project Sdk="Microsoft.NET.Sdk" />')
+        self.write(
+            "Api.cs",
+            "class Api {\n    int Ping() => 1;\n#if LIVE\n    int Run() => Ping();\n#endif\n}\n",
+        )
+        self.assertEqual(self.impact("csharp", "Api.Ping"), {("Api.cs", 4, 18)})
+
+        # Never transfer the exemption to a sibling or consumer of metadata.
+        for item in (
+            '<Compile Remove="Api.cs"/>',
+            '<ProjectReference Include="Other.csproj"/>',
+            '<PackageReference Include="Other" Version="1.0"/>',
+        ):
+            with self.subTest(item=item):
+                mixed = metadata.replace("</ItemGroup>", item + "</ItemGroup>")
+                self.write("Directory.Build.props", f"<Project>{mixed}</Project>")
+                self.assertIn("condition", self.impact("csharp", "Api.Ping", success=False)["message"])
+        for extra, expected in (
+            (
+                """<PropertyGroup Condition="'$(IsPackable)' == 'true'">
+                  <Authors>Team</Authors><DefineConstants>OTHER</DefineConstants>
+                </PropertyGroup>""",
+                "condition",
+            ),
+            ("<PropertyGroup><DefineConstants>$(Version)</DefineConstants></PropertyGroup>", "expansion"),
+            ('<ItemGroup><Compile Remove="$(PackageReadmeFile)"/></ItemGroup>', "expansion"),
+            (
+                """<ItemGroup><PackageReference Include="Other">
+                     <Version>$(Version)</Version>
+                   </PackageReference></ItemGroup>""",
+                "expansion",
+            ),
+            (
+                """<ItemGroup><PackageReference Include="Other">
+                     <Version Condition="'$(Flavor)' == 'Legacy'">1.0</Version>
+                   </PackageReference></ItemGroup>""",
+                "condition",
+            ),
+            ("<PropertyGroup><Version><Other/></Version></PropertyGroup>", "nested"),
+            (
+                """<PropertyGroup><Unknown Condition="'$(CI)' == 'true'">1</Unknown></PropertyGroup>""",
+                "condition",
+            ),
+        ):
+            with self.subTest(extra=extra):
+                self.write("Directory.Build.props", f"<Project>{metadata}{extra}</Project>")
+                self.assertIn(expected, self.impact("csharp", "Api.Ping", success=False)["message"])
+
+    def test_csharp_trust_holes_and_build_config_hazards(self):
+        self.write(
+            "App.csproj",
+            '<Project Sdk="Microsoft.NET.Sdk">\n'
+            "  <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>\n"
+            '  <Target Name="Hook"><Exec Command="echo hi" /></Target>\n'
+            "</Project>\n",
+        )
+        self.write(
+            "Service.cs",
+            "using System;\n"
+            "using System.Diagnostics;\n"
+            "using System.IO;\n"
+            "using System.Net.Http;\n"
+            "using System.Runtime.InteropServices;\n"
+            "public class Service {\n"
+            '    [DllImport("libc")]\n'
+            "    public static extern int getpid();\n"
+            "    public unsafe void Run(int* p) {\n"
+            "        unsafe { *p = 1; }\n"
+            '        Process.Start("ls");\n'
+            "        var c = new HttpClient();\n"
+            '        File.WriteAllText("a", "b");\n'
+            "        Environment.Exit(1);\n"
+            '        throw new NotImplementedException("pending");\n'
+            "        // sirius:hole finish cleanup\n"
+            "    }\n"
+            "}\n",
+        )
+        trust = self.cli("trust", "--lang", "csharp")
+        cats = {f["category"] for f in trust["findings"]}
+        self.assertTrue(
+            {"unsafe", "ffi", "process_exec", "network", "filesystem", "panic_unwrap", "build_config"} <= cats,
+            cats,
+        )
+        holes = self.cli("holes", "--lang", "csharp")
+        self.assertEqual(
+            {(h["kind"], h["line"], h["enclosing_symbol"]) for h in holes["holes"]},
+            {("not_implemented", 15, "Service.Run"), ("sirius_hole", 16, "Service.Run")},
+        )
+
+    def test_c_references_dual_header_static_isolation_and_cpp_coexistence(self):
+        self.write(
+            "include/mathx.h",
+            "#ifndef MATHX_H\n"
+            "#define MATHX_H\n"
+            "#ifdef __cplusplus\n"
+            'extern "C" {\n'
+            "#endif\n"
+            "typedef struct { int width; int height; } Rect;\n"
+            "enum Mode { MODE_FAST = 1, MODE_SAFE = 2 };\n"
+            "extern int g_scale;\n"
+            "int rect_area(const Rect *r, enum Mode mode);\n"
+            "#ifdef __cplusplus\n"
+            "}\n"
+            "#endif\n"
+            "#endif\n",
+        )
+        self.write(
+            "src/mathx.c",
+            '#include "mathx.h"\n'
+            "int g_scale = 2;\n"
+            "static int helper(int x) { return x * g_scale; }\n"
+            "int rect_area(const Rect *r, enum Mode mode) {\n"
+            "    int base = r->width * r->height;\n"
+            "    return mode == MODE_SAFE ? helper(base) : base;\n"
+            "}\n",
+        )
+        self.write(
+            "src/main.c",
+            '#include "mathx.h"\n'
+            "static int helper(int x) { return x + 1; }\n"
+            "int run(void) {\n"
+            "    Rect r = { .width = 3, .height = 4 };\n"
+            "    return rect_area(&r, MODE_FAST) + helper(g_scale);\n"
+            "}\n",
+        )
+        self.write("build/CMakeFiles/3.28.3/CompilerIdC/CMakeCCompilerId.c", "int main(void) { return 0; }\n")
+        db = [
+            {
+                "directory": str(self.root),
+                "file": f"src/{n}",
+                "arguments": ["cc", "-std=c11", "-Iinclude", "-c", f"src/{n}"],
+            }
+            for n in ("mathx.c", "main.c")
+        ]
+        self.write("compile_commands.json", json.dumps(db))
+
+        # Pure C workspace must activate only `c` (not `cpp`), with no parse warnings on `#ifdef __cplusplus`.
+        sigs = self.cli("sigs")
+        self.assertEqual(sigs["languages"], ["c"])
+        self.assertFalse(sigs.get("warnings"))
+        self.assertNotIn("main", [s["name"] for s in sigs["symbols"]])
+
+        # Unqualified `.h:line` impact routes cleanly to `c` without `--lang`.
+        header_impact = self.cli("impact", "include/mathx.h:9", "--strict-provenance")
+        self.assertEqual(header_impact["provenance"], "compiler_verified")
+        self.assertEqual(
+            {(r["file"], r["line"], r["column"]) for r in header_impact["references"]},
+            {("src/main.c", 5, 12)},
+        )
+        self.assertEqual(self.impact("c", "Rect.width"), {("src/main.c", 4, 17), ("src/mathx.c", 5, 19)})
+        self.assertEqual(self.impact("c", "MODE_SAFE"), {("src/mathx.c", 6, 20)})
+        self.assertEqual(self.impact("c", "src/mathx.c:2"), {("src/main.c", 5, 46), ("src/mathx.c", 3, 39)})
+        # File-local `static` functions with the same name never conflate across C translation units.
+        self.assertEqual(self.impact("c", "src/mathx.c:3"), {("src/mathx.c", 6, 32)})
+        self.assertEqual(self.impact("c", "src/main.c:2"), {("src/main.c", 5, 39)})
+
+        # Uncovered C unit fails closed; C++ driver in C DB fails closed.
+        self.write("src/extra.c", "int extra(void) { return 0; }\n")
+        self.impact("c", "include/mathx.h:9", success=False)
+        (self.root / "src/extra.c").unlink()
+        bad_db = [
+            {
+                "directory": str(self.root),
+                "file": f"src/{n}",
+                "arguments": ["c++", "-Iinclude", "-c", f"src/{n}"],
+            }
+            for n in ("mathx.c", "main.c")
+        ]
+        self.write("compile_commands.json", json.dumps(bad_db))
+        self.assertIn("driver", self.impact("c", "include/mathx.h:9", success=False)["message"])
+
+    def test_csharp_helper_build_paths_with_spaces(self):
+        import shutil
+
+        sdk = Path(shutil.which("dotnet")).resolve().parent
+        prefix = self.root / "dotnet root"
+        prefix.mkdir()
+        for part in ("dotnet", "sdk", "packs"):
+            (prefix / part).symlink_to(sdk / part)
+        src = self.root / "source tree"
+        src.mkdir()
+        for filename in ("build-index.sh", "index.cs"):
+            shutil.copy(ADAPTERS / "csharp" / filename, src)
+        out = self.root / "bin directory" / "helper file.dll"
+        subprocess.run([src / "build-index.sh", prefix, out], check=True, timeout=60)
+        self.assertGreater(out.stat().st_size, 0)
+
+    def test_csharp_sdk_conditions_and_nearest_props(self):
+        # Only build this test-owned fixture. The adapter must never invoke MSBuild.
+        self.write("NuGet.Config", "<configuration><packageSources><clear/></packageSources></configuration>")
+        self.write(
+            "Directory.Build.props",
+            "<Project><PropertyGroup><DefineConstants>PARENT</DefineConstants></PropertyGroup></Project>",
+        )
+        self.write("Src/Directory.Build.props", "<Project/>")
+        self.write(
+            "Src/App.csproj",
+            """<Project Sdk="Microsoft.NET.Sdk">
+<PropertyGroup><TargetFramework>net8.0</TargetFramework><OutputType>Exe</OutputType></PropertyGroup>
+<PropertyGroup Condition="'$(TargetFramework)' == 'net8.0'">
+  <DefineConstants>$(DefineConstants);FEATURE</DefineConstants>
+  <DefineConstants Condition="'$(Configuration)' == 'Release'">$(DefineConstants);OPT</DefineConstants>
+</PropertyGroup></Project>""",
+        )
+        self.write(
+            "Src/App.cs",
+            """class App {
+#if NET8_0 && FEATURE && TRACE && !PARENT
+    public static int Live() => 1;
+#else
+    public static int Disabled() => 0;
+#endif
+    static void Main() {
+#if DEBUG
+        System.Console.WriteLine(Live());
+#elif RELEASE && OPT
+        System.Console.WriteLine(2 * Live());
+#endif
+    }
+}
+""",
+        )
+        for mode, row, column, expected in (("Debug", 9, 34, "1"), ("Release", 11, 38, "2")):
+            self.env["SIRIUS_CSHARP_CONFIGURATION"] = mode
+            subprocess.run(
+                [
+                    "dotnet",
+                    "build",
+                    "Src/App.csproj",
+                    "-c",
+                    mode,
+                    "--configfile",
+                    "NuGet.Config",
+                    "-p:UseAppHost=false",
+                    "-p:NuGetAudit=false",
+                    "-p:UseSharedCompilation=false",
+                    "-v:q",
+                ],
+                cwd=self.root,
+                check=True,
+                timeout=90,
+                stdout=subprocess.PIPE,
+            )
+            output = subprocess.check_output(
+                ["dotnet", f"Src/bin/{mode}/net8.0/App.dll"],
+                cwd=self.root,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(output.strip(), expected)
+            self.assertEqual(self.impact("csharp", "App.Live"), {("Src/App.cs", row, column)})
+        self.assertEqual(self.impact("csharp", "Src/App.cs:3"), {("Src/App.cs", 11, 38)})
+        self.assertIn("Live", {s["name"] for s in self.cli("sigs", "--lang", "csharp")["symbols"]})
+        self.assertIn(
+            "no active declaration", self.impact("csharp", "App.Disabled", success=False)["message"]
+        )
+
+    def test_csharp_target_specific_files_and_defines(self):
+        import shutil
+
+        packs = Path(shutil.which("dotnet")).resolve().parent / "packs/Microsoft.NETCore.App.Ref"
+        if not any(packs.glob("10.*/ref/net10.0")):
+            self.skipTest("also needs .NET 10 for the second real compilation")
+        self.write(
+            "Lib.csproj",
+            """<Project Sdk="Microsoft.NET.Sdk">
+<PropertyGroup><TargetFrameworks>net8.0;net10.0</TargetFrameworks></PropertyGroup>
+<PropertyGroup Condition="'$(TargetFramework)' == 'net8.0'"><DefineConstants>OLD</DefineConstants></PropertyGroup>
+<ItemGroup><Compile Remove="Extra.cs" Condition="'$(TargetFramework)' != 'net10.0'"/></ItemGroup>
+</Project>""",
+        )
+        self.write(
+            "Api.cs",
+            """public class Api {
+    public static int Run() => 1;
+#if OLD && NET8_0
+    static int First() => Run();
+#elif NET10_0 && !OLD
+    static int Second() => Run();
+#else
+#error Wrong defines
+#endif
+}
+""",
+        )
+        self.write(
+            "Extra.cs", "#if !NET10_0\n#error Wrong target\n#endif\nclass More { int Use() => Api.Run(); }"
+        )
+        self.assertEqual(
+            {(f, l) for f, l, _ in self.impact("csharp", "Api.Run")},
+            {("Api.cs", 4), ("Api.cs", 6), ("Extra.cs", 4)},
+        )
+
+    def test_csharp_unsupported_graph_and_library_errors(self):
+        self.write(
+            "App.cs", "System.Console.WriteLine(App.Run());\nclass App { public static int Run() => 1; }"
+        )
+        for body, error in [
+            ("<PropertyGroup><OutputType>Library</OutputType></PropertyGroup>", "CS8805"),
+            ("""<ItemGroup Condition="Exists('flag')"><Compile Remove="App.cs"/></ItemGroup>""", "condition"),
+            ("<PropertyGroup><DefineConstants>$(Unmodeled)</DefineConstants></PropertyGroup>", "expansion"),
+            ('<ItemGroup><Compile Include="$(Extras)"/></ItemGroup>', "expansion"),
+        ]:
+            self.write(
+                "App.csproj",
+                '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
+                "<TargetFramework>net8.0</TargetFramework></PropertyGroup>" + body + "</Project>",
+            )
+            self.assertIn(error, self.impact("csharp", "App.Run", success=False)["message"])
+
+        self.write(
+            "App.csproj",
+            '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
+            "<TargetFramework>net8.0-linux</TargetFramework></PropertyGroup></Project>",
+        )
+        self.assertIn(
+            "unsupported TargetFramework", self.impact("csharp", "App.Run", success=False)["message"]
+        )
+
+    def test_csharp_bound_compound_operators_and_conditional_indexers(self):
+        self.write(
+            "Lib.csproj",
+            '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
+            "<TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>",
+        )
+        self.write(
+            "Lib.cs",
+            """struct Counter {
+    public static Counter operator +(Counter x, int y) => x;
+    public static Counter operator +(Counter x, double y) => x;
+    public int this[int i] => i;
+    public int this[string s] => s.Length;
+    static void Run(Counter a, Counter? b) {
+        a += 1;
+        a += 1.5;
+        _ = b?[2];
+        _ = b?["s"];
+        _ = a + 5;
+        _ = a[3];
+    }
+}""",
+        )
+        self.assertEqual(self.impact("csharp", "Lib.cs:2"), {("Lib.cs", 7, 11), ("Lib.cs", 11, 15)})
+        self.assertEqual(self.impact("csharp", "Lib.cs:3"), {("Lib.cs", 8, 11)})
+        self.assertEqual(self.impact("csharp", "Lib.cs:4"), {("Lib.cs", 9, 15), ("Lib.cs", 12, 14)})
+        self.assertEqual(self.impact("csharp", "Lib.cs:5"), {("Lib.cs", 10, 15)})
+
+    def csharp_lib(self, source, name="Lib", extra="", sdk="Microsoft.NET.Sdk"):
+        folder = f"{name}/" if name != "Lib" else ""
+        self.write(
+            f"{folder}{name}.csproj",
+            f'<Project Sdk="{sdk}"><PropertyGroup><TargetFramework>net8.0</TargetFramework>'
+            "<ImplicitUsings>enable</ImplicitUsings><AllowUnsafeBlocks>true</AllowUnsafeBlocks>"
+            f"</PropertyGroup>{extra}</Project>",
+        )
+        if source is not None:
+            self.write(f"{folder}{name}.cs", source)
+
+    def test_csharp_calls_made_by_language_constructs(self):
+        # Each `// uses:` comment lists the members its line needs the compiler to call.
+        source = """using System.Collections;
+using System.Runtime.CompilerServices;
+class Base {
+    public Base(int optional = 0) { }
+}
+class Implicit : Base { } // uses: Base
+class Explicit : Base {
+    public Explicit() { } // uses: Base
+    public Explicit(int x) : base(x) { } // uses: Base
+}
+class Primary(int y) : Base(y) { public int Y => y; } // uses: Base
+record Pair(int A, int B);
+class Bag : IEnumerable {
+    public void Add(int x) { }
+    public void Add(string x) { }
+    public Cursor GetEnumerator() => new();
+    IEnumerator IEnumerable.GetEnumerator() => null;
+}
+class Cursor : IDisposable {
+    public int Current => 1;
+    public bool MoveNext() => false;
+    public void Dispose() { }
+}
+class Task2 {
+    public Waiter GetAwaiter() => new();
+}
+class Waiter : INotifyCompletion {
+    public bool IsCompleted => true;
+    public int GetResult() => 1;
+    public void OnCompleted(Action a) { }
+}
+class Source {
+    public Source Where(Func<int, bool> f) => this;
+    public Source Select(Func<int, int> f) => this;
+    public Source OrderBy(Func<int, int> f) => this;
+}
+class Split {
+    public void Deconstruct(out int a, out int b) { a = b = 0; }
+}
+class Ring {
+    public int Length => 3;
+    public int this[int i] => i;
+    public Ring Slice(int a, int b) => this;
+}
+class Pin {
+    static int cell;
+    public ref int GetPinnableReference() => ref cell;
+}
+class Plain : IDisposable, IAsyncDisposable {
+    void IDisposable.Dispose() { }
+    public ValueTask DisposeAsync() => default;
+}
+[InterpolatedStringHandler]
+struct Text {
+    public Text(int literal, int holes) { }
+    public void AppendLiteral(string s) { }
+    public void AppendFormatted(int i) { }
+}
+class Demo {
+    static void Print(Text t) { }
+    static void Run() { }
+    static void Run(int x) { }
+    static void Run(string x) { }
+    static async Task Use(Split split, (Split, int) nested, object o, Ring ring, dynamic late) {
+        var name = nameof(Demo.Run); // uses: Run
+        Run(late); // uses: Run
+        var (a, b) = split; // uses: Deconstruct
+        ((a, b), _) = nested; // uses: Deconstruct
+        _ = o is Split(1, 2); // uses: Deconstruct
+        foreach (var (c, d) in new[] { split }) { } // uses: Deconstruct
+        var bag = new Bag { 1, "x" }; // uses: Add.1 Add.2
+        Bag literal = [1, 2]; // uses: Add.1
+        Bag spread = [.. bag, 2]; // uses: Add.1 GetEnumerator
+        foreach (var x in bag) { } // uses: GetEnumerator Current MoveNext Dispose
+        _ = await new Task2(); // uses: GetAwaiter IsCompleted GetResult
+        _ = from x in new Source()
+            where x > 1 // uses: Where
+            orderby x // uses: OrderBy
+            select x + 1; // uses: Select
+        using (var cursor = new Cursor()) { } // uses: Dispose
+        using var second = new Cursor(); // uses: Dispose
+        await using var plain = new Plain(); // uses: DisposeAsync
+        using var hidden = new Plain(); // uses: ExplicitDispose
+        _ = ring[^1]; // uses: Length this
+        _ = ring[1..]; // uses: Length Slice
+        _ = ring is [1, .. var rest]; // uses: Length this Slice
+        Print($"n={a}"); // uses: Text AppendLiteral AppendFormatted
+        Pinned(new Pin());
+    }
+    static unsafe void Pinned(Pin pin) {
+        fixed (int* p = pin) { } // uses: GetPinnableReference
+    }
+}
+"""
+        self.csharp_lib(source)
+        lines = source.splitlines()
+        declared = {
+            "Base": "public Base(",
+            "Run": "static void Run(int",
+            "Deconstruct": "void Deconstruct(",
+            "Add.1": "void Add(int",
+            "Add.2": "void Add(string",
+            "GetEnumerator": "public Cursor GetEnumerator",
+            "Current": "int Current",
+            "MoveNext": "bool MoveNext",
+            "Dispose": "public void Dispose",
+            "ExplicitDispose": "IDisposable.Dispose",
+            "DisposeAsync": "ValueTask DisposeAsync",
+            "GetAwaiter": "Waiter GetAwaiter",
+            "IsCompleted": "bool IsCompleted",
+            "GetResult": "int GetResult",
+            "Where": "Source Where",
+            "OrderBy": "Source OrderBy",
+            "Select": "Source Select",
+            "Length": "int Length",
+            "this": "int this[",
+            "Slice": "Ring Slice",
+            "Text": "public Text(",
+            "AppendLiteral": "void AppendLiteral",
+            "AppendFormatted": "void AppendFormatted",
+            "GetPinnableReference": "ref int GetPinnableReference",
+        }
+        for member, anchor in declared.items():
+            with self.subTest(member=member):
+                (line,) = [i for i, text in enumerate(lines, 1) if anchor in text]
+                expected = {
+                    i for i, text in enumerate(lines, 1) if member in text.partition("// uses:")[2].split()
+                }
+                self.assertTrue(expected)
+                self.assertEqual({row for _, row, _ in self.impact("csharp", f"Lib.cs:{line}")}, expected)
+
+    def test_csharp_implementations_in_every_member_form(self):
+        self.csharp_lib(
+            """interface IShape<T> where T : IShape<T> {
+    int this[int i] { get; }
+    int Sides { get; }
+    event Action Changed;
+    static abstract T operator +(T a, T b);
+}
+record Shape(int Sides) : IShape<Shape> {
+    public int this[int i] => i;
+    public event Action Changed;
+    public static Shape operator +(Shape a, Shape b) => a;
+}
+"""
+        )
+        for line, expected in ((2, (8, 16)), (3, (7, 18)), (4, (9, 25)), (5, (10, 34))):
+            with self.subTest(line=line):
+                self.assertEqual(self.impact("csharp", f"Lib.cs:{line}"), {("Lib.cs", *expected)})
+
+    def test_csharp_same_named_local_functions_and_file_types_stay_apart(self):
+        self.csharp_lib(
+            """class Lib {
+    int One() {
+        int Helper() => 1;
+        return Helper();
+    }
+    int Two() {
+        int Helper() => 2;
+        return Helper() + Helper();
+    }
+    int Helper(int x) => x;
+    int Helper() => 3;
+    int Three() => Helper();
+}
+"""
+        )
+        for name, calls in (("A", 1), ("B", 2)):
+            self.write(
+                f"{name}.cs",
+                "file class Same {\n    public void Go() { }\n}\n"
+                f"class {name} {{\n"
+                + "".join(f"    void M{i}() => new Same().Go();\n" for i in range(calls))
+                + "}\n",
+            )
+        self.assertEqual(self.impact("csharp", "Lib.cs:3"), {("Lib.cs", 4, 16)})
+        self.assertEqual(self.impact("csharp", "Lib.cs:7"), {("Lib.cs", 8, 16), ("Lib.cs", 8, 27)})
+        self.assertEqual(self.impact("csharp", "Lib.cs:11"), {("Lib.cs", 12, 20)})
+        for line, column in ((1, 22), (2, 29)):
+            self.assertEqual(self.impact("csharp", f"A.cs:{line}"), {("A.cs", 5, column)})
+            self.assertEqual(self.impact("csharp", f"B.cs:{line}"), {("B.cs", 5, column), ("B.cs", 6, column)})
+
+    def test_csharp_transitive_friend_and_framework_references(self):
+        self.csharp_lib(
+            "namespace C; public class Core { public static int Run() => 1; internal static int Hidden() => 2; }",
+            "Core",
+            '<ItemGroup><InternalsVisibleTo Include="$(AssemblyName).Tests;App"/></ItemGroup>',
+        )
+        self.csharp_lib(
+            "namespace M; public class Mid { public int Go() => C.Core.Run(); }",
+            "Mid",
+            '<ItemGroup><ProjectReference Include="../Core/Core.csproj"/>'
+            '<FrameworkReference Include="Microsoft.AspNetCore.App"/></ItemGroup>',
+        )
+        app = '<ItemGroup><ProjectReference Include="../Mid/Mid.csproj"/></ItemGroup>'
+        self.csharp_lib(
+            "class App { int Go(Microsoft.AspNetCore.Http.HttpContext c) => C.Core.Run() + C.Core.Hidden(); }",
+            "App",
+            app,
+        )
+        self.assertEqual(
+            {r[0] for r in self.impact("csharp", "C.Core.Run")}, {"Mid/Mid.cs", "App/App.cs"}
+        )
+        self.assertEqual({r[0] for r in self.impact("csharp", "C.Core.Hidden")}, {"App/App.cs"})
+        # The same project that opts out of transitive references no longer compiles.
+        self.csharp_lib(
+            None,
+            "App",
+            "<PropertyGroup><DisableTransitiveProjectReferences>true</DisableTransitiveProjectReferences>"
+            "</PropertyGroup>" + app,
+        )
+        self.assertIn("App/App.cs", self.impact("csharp", "C.Core.Run", success=False)["message"])
+
+    def test_csharp_packages_block_only_projects_that_can_use_the_target(self):
+        self.csharp_lib("namespace C; public class Core { public static int Run() => 1; }", "Core")
+        self.csharp_lib(
+            "class App { int Go() => C.Core.Run(); }",
+            "App",
+            '<ItemGroup><ProjectReference Include="../Core/Core.csproj"/></ItemGroup>',
+        )
+        package = '<ItemGroup><PackageReference Include="{}" Version="1.0.0"/></ItemGroup>'
+        self.csharp_lib("class Other { Missing.Type x; }", "Other", package.format("Missing"))
+        self.assertEqual({r[0] for r in self.impact("csharp", "C.Core.Run")}, {"App/App.cs"})
+        # An unknown condition on the package does not matter, nor does a build-order reference.
+        order = '<ItemGroup><ProjectReference Include="../Core/Core.csproj" ReferenceOutputAssembly="false"/></ItemGroup>'
+        conditional = package.format("Missing").replace("/>", """ Condition="'$(Flavor)' == 'Gpu'"/>""", 1)
+        self.csharp_lib(None, "Other", order + conditional)
+        self.assertEqual({r[0] for r in self.impact("csharp", "C.Core.Run")}, {"App/App.cs"})
+        # The package itself may be built here, and then its consumer can use the target.
+        self.csharp_lib(None, "Other", package.format("core"))
+        message = self.impact("csharp", "C.Core.Run", success=False)["message"]
+        self.assertIn("Other/Other.csproj", message)
+        self.assertIn("SIRIUS_CSHARP_REF_DIR", message)
+
+    def test_csharp_razor_mentions_fail_closed(self):
+        web = "Microsoft.NET.Sdk.Web"
+        self.csharp_lib(
+            """public class Price {
+    public static int Total() => 1;
+    public static int Unseen() => Total();
+    public static Price operator +(Price a, Price b) => a;
+}
+public class MailLinkTagHelper { public string SendTo { get; set; } }
+class Program { static void Main() { } }
+""",
+            sdk=web,
+        )
+        self.assertEqual(self.impact("csharp", "Price.Total"), {("Lib.cs", 3, 35)})
+        self.write("Pages/Index.cshtml", '<p>hi</p>\n<b>@Price.Total()</b>\n<mail-link send-to="x" />\n')
+        for symbol, expected in (
+            ("Price.Total", "Pages/Index.cshtml:2"),
+            ("MailLinkTagHelper", "Pages/Index.cshtml:3"),
+            ("MailLinkTagHelper.SendTo", "Pages/Index.cshtml:3"),
+            ("Lib.cs:4", "without naming it"),
+        ):
+            with self.subTest(symbol=symbol):
+                self.assertIn(expected, self.impact("csharp", symbol, success=False)["message"])
+        # No Razor file names this one, so the compiler saw every possible use.
+        self.assertEqual(self.impact("csharp", "Price.Unseen"), set())
+        # Razor files are not compiled by the plain SDK.
+        self.csharp_lib(None)
+        self.assertEqual(self.impact("csharp", "Price.Total"), {("Lib.cs", 3, 35)})
+
+    def test_csharp_expression_holes_and_dynamic_loading_hazards(self):
+        self.write(
+            "Api.cs",
+            """using System.Reflection;
+class Api {
+    int A() => throw new NotImplementedException();
+    int B { get => throw new System.NotImplementedException("later"); }
+    int C(string s) => s?.Length ?? throw new ArgumentException();
+    void D(System.Runtime.Loader.AssemblyLoadContext c) {
+        Assembly.LoadFrom("x.dll");
+        c.LoadFromAssemblyPath("x.dll");
+        Config.Load("x");
+    }
+}
+""",
+        )
+        self.write(
+            "Api.csproj",
+            """<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="other.targets" />
+  <ItemGroup><Analyzer Include="gen.dll" /></ItemGroup>
+  <PropertyGroup><X>$([System.IO.File]::ReadAllText('x'))</X></PropertyGroup>
+  <ImportGroup />
+  <PropertyGroup><Y>$([MSBuild]::Add(1, 2))</Y></PropertyGroup>
+</Project>
+""",
+        )
+        self.assertEqual([h["line"] for h in self.cli("holes", "--lang", "csharp")["holes"]], [3, 4])
+        self.assertEqual(
+            [(f["file"], f["line"], f["category"]) for f in self.cli("trust", "--lang", "csharp")["findings"]],
+            [
+                ("Api.cs", 7, "unsafe"),
+                ("Api.cs", 8, "unsafe"),
+                ("Api.csproj", 2, "build_config"),
+                ("Api.csproj", 3, "build_config"),
+                ("Api.csproj", 4, "build_config"),
+            ],
+        )
+
+    def test_csharp_trust_scoped_imports_and_links(self):
+        self.write("Imports.cs", "global using Launcher = System.Diagnostics.Process;")
+        self.write(
+            "IO.cs",
+            """namespace A {
+    using Store = global::System.IO.File;
+    using static System.IO.File;
+    class Demo { void Read() {
+        Store.ReadAllText("file");
+        ReadAllText("file");
+        Launcher.Start("app");
+        Other();
+    } }
+}
+namespace B { class Other { void Run() { Store.ReadAllText("file"); ReadAllText("file"); } } }
+""",
+        )
+        report = self.cli("trust", "--lang", "csharp", "--fail-on-hazards", success=False)
+        self.assertEqual(
+            sorted((x["line"], x["category"]) for x in report["findings"]),
+            [(5, "filesystem"), (6, "filesystem"), (7, "process_exec")],
+        )
+        self.write("IO.cs", "class Demo {}")
+        self.write("docs/notes.txt", "docs")
+        (self.root / "guide.txt").symlink_to("docs/notes.txt")
+        (self.root / "docs-link").symlink_to("docs")
+        self.assertFalse(self.cli("trust", "--lang", "csharp").get("incomplete"))
+        (self.root / "bad.cs").symlink_to("docs/notes.txt")
+        (self.root / "chain").symlink_to("guide.txt")
+        (self.root / "config").symlink_to("App.csproj")
+        self.write("App.csproj", "<Project/>")
+        self.assertEqual(self.cli("trust", "--lang", "csharp")["skipped_symlinks"], 3)
+
+    def test_c_mixed_shared_headers_and_callbacks(self):
+        self.write(
+            "api.h",
+            '#ifdef __cplusplus\nextern "C" {\n#endif\nint fee(int);\n#ifdef __cplusplus\n}\n#endif\n',
+        )
+        self.assertEqual(self.cli("sigs")["languages"], ["cpp"])
+        self.assertEqual(self.cli("sigs", "--lang", "c")["languages"], ["c"])
+        self.write("fee.c", '#include "api.h"\nint fee(int x){return 2*x;}\nint bill(void){return fee(5);}')
+        self.write("main.cpp", '#include "api.h"\nint main(){return fee(4)!=8;}')
+        rows = [
+            {"directory": ".", "file": f, "arguments": [driver, "-c", f]}
+            for f, driver in [("fee.c", "cc"), ("main.cpp", "c++")]
+        ]
+        self.write("compile_commands.json", json.dumps(rows))
+        expected = {("fee.c", 3, 23), ("main.cpp", 2, 19)}
+        for language in ("c", "cpp"):
+            self.assertEqual(self.impact(language, "api.h:4"), expected)
+        self.assertEqual(self.cli("impact", "api.h:4", "--strict-provenance")["total_references"], 2)
+        self.assertEqual(self.impact("c", "fee.c:2"), expected)
+        self.assertEqual(self.impact("c", "bill"), set())
+        self.write("compile_commands.json", json.dumps(rows[:1]))
+        self.assertIn("main.cpp", self.impact("c", "bill", success=False)["message"])
+        self.write("compile_commands.json", json.dumps(rows))
+        self.write("callbacks.h", "typedef int (*Quote)(int);\nstruct Table { int (*cost)(int); };")
+        self.write(
+            "fee.c", '#include "callbacks.h"\nQuote current;\nQuote read(struct Table t) { return t.cost; }'
+        )
+        refs = {("fee.c", 2, 1), ("fee.c", 3, 1)}
+        self.assertEqual(self.impact("c", "Quote"), refs)
+        self.assertEqual(self.impact("c", "callbacks.h:1"), refs)
+        self.assertEqual(self.impact("c", "Table.cost"), {("fee.c", 3, 39)})
+
+    def test_cpp_optional_include_in_excluded_directory_is_unresolved(self):
+        self.write(
+            "generated.cpp", 'int ping();\n#if __has_include("target/part")\n#include "target/part"\n#endif'
+        )
+        self.write("target/part", "int x = ping();")
+        self.write_db()
+        self.assertIn("optional include", self.impact("cpp", "ping", success=False)["message"])
+
+        self.write(
+            "generated.cpp",
+            'int ping();\n#define PART "target/part"\n#if __has_include(PART)\n#include PART\n#endif',
+        )
+        self.assertIn("optional include", self.impact("cpp", "ping", success=False)["message"])
+
+    def test_clang_indexes_the_native_linux_target(self):
+        import platform
+
+        machine = platform.machine()
+        macro = {"aarch64": "__aarch64__", "x86_64": "__x86_64__"}.get(machine)
+        if not macro:
+            self.skipTest(f"no compiler macro fixture for {machine}")
+        self.write("api.h", "int native_entry(void);")
+        self.write("native.c", '#include "api.h"\nint native_entry(void) { return 1; }')
+        self.write(
+            "client.cpp",
+            'extern "C" {\n#include "api.h"\n}\n'
+            f"#if defined({macro})\nint call() {{ return native_entry(); }}\n#endif",
+        )
+        rows = [
+            {"directory": ".", "file": f, "arguments": [driver, "-c", f]}
+            for f, driver in [("native.c", "cc"), ("client.cpp", "c++")]
+        ]
+        self.write("compile_commands.json", json.dumps(rows))
+        self.assertEqual(self.impact("c", "native.c:2"), {("client.cpp", 5, 21)})
+
+    def test_c_optional_includes_preserve_real_input_graph(self):
+        self.write(
+            "compile_commands.json",
+            json.dumps(
+                [
+                    {
+                        "directory": ".",
+                        "file": "main.c",
+                        "arguments": ["cc", "-std=c17", "-Iparts", "-c", "main.c"],
+                    }
+                ]
+            ),
+        )
+        self.write(
+            "main.c",
+            """int value(void) { return 7; }
+#define STEP "steps.inc"
+int run(void) {
+#if __has_include(STEP)
+#include STEP
+#else
+    return 0;
+#endif
+}
+""",
+        )
+        (self.root / "output.o").write_bytes(b"\xff")  # an unrelated build product
+        self.assertEqual(self.impact("c", "value"), set())
+        self.write("parts/steps.inc", '#include "extensionless"')
+        self.write("parts/extensionless", "return value();")
+        self.assertEqual(self.impact("c", "value"), {("parts/extensionless", 1, 8)})
+        self.write("parts/extensionless", "#error broken")
+        self.assertIn("broken", self.impact("c", "value", success=False)["message"])
+        (self.root / "parts/extensionless").unlink()
+        (self.root / "parts/extensionless").symlink_to("../main.c")
+        self.assertIn("symlink", self.impact("c", "value", success=False)["message"])
+
+    def test_cpp_large_build_tree_preserves_optional_includes(self):
+        self.write(
+            "main.cpp",
+            'int value() { return 7; }\n#if __has_include("build/generated.inc")\n'
+            '#include "build/generated.inc"\n#endif\n',
+        )
+        self.write_db()
+        build = self.root / "build"
+        build.mkdir()
+        for i in range(4500):
+            (build / f"object{i}.o").write_bytes(b"\xff")
+        self.assertEqual(self.impact("cpp", "main.cpp:1"), set())
+        self.write("build/generated.inc", "int run() { return value(); }\n")
+        self.assertEqual(self.impact("cpp", "main.cpp:1"), {("build/generated.inc", 1, 20)})
+
+    def test_c_nested_include_promotions_share_the_source_limit(self):
+        self.write("main.c", 'int value(void) { return 7; }\n#include "first.inc"\n')
+        self.write(
+            "compile_commands.json",
+            json.dumps([{"directory": ".", "file": "main.c", "arguments": ["cc", "-c", "main.c"]}]),
+        )
+        # Leave one content slot for the first include, then request another.
+        for i in range(4093):
+            (self.root / f"header{i}.h").touch()
+        self.write("first.inc", '#include "second.inc"\n')
+        self.write("second.inc", "int run(void) { return value(); }\n")
+        error = self.impact("c", "main.c:1", success=False)
+        self.assertIn("source snapshot file limit reached while adding included files", error["message"])
+        (self.root / "header0.h").unlink()
+        self.assertEqual(self.impact("c", "main.c:1"), {("second.inc", 1, 24)})
+
+    def test_inventory_limits_count_names_and_encoded_path_bytes(self):
+        from unittest.mock import patch
+
+        with patch.object(sys, "path", [str(ADAPTERS / "python" / "src"), *sys.path]):
+            from sirius_python import workspace
+
+        self.write("x.o", "unread")
+        self.write("é.o", "unread")
+        for count, size in ((1, 7), (2, 6), (2, 7)):
+            with (
+                self.subTest(count=count, size=size),
+                patch.multiple(workspace, MAX_INVENTORY_FILES=count, MAX_INVENTORY_PATH_BYTES=size),
+            ):
+                inventory = set()
+                if count == 2 and size == 7:
+                    workspace.collect(self.root, lambda p: False, inventory=inventory)
+                    self.assertEqual(inventory, {"x.o", "é.o"})
+                else:
+                    with self.assertRaisesRegex(ValueError, "inventory limit"):
+                        workspace.collect(self.root, lambda p: False, inventory=inventory)
+
+    def test_pure_cpp_workspace_with_h_header_does_not_activate_c(self):
+        self.write("widget.h", "namespace ui { class Widget { public: int draw(); }; }\n")
+        self.write("widget.cpp", '#include "widget.h"\nint ui::Widget::draw() { return 1; }\n')
+        sigs = self.cli("sigs")
+        self.assertEqual(sigs["languages"], ["cpp"])
+        self.assertFalse(sigs.get("warnings"))
 
 
 if __name__ == "__main__":

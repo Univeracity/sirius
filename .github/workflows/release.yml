@@ -10,7 +10,24 @@ permissions:
   contents: read
 
 jobs:
+  preflight:
+    name: Verify package versions and canonical copies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check release metadata before building or publishing
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            python scripts/check_release.py --tag "$GITHUB_REF_NAME"
+          else
+            python scripts/check_release.py
+          fi
+
   build:
+    needs: preflight
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -21,6 +38,10 @@ jobs:
             target: x86_64-unknown-linux-gnu
             goos: linux
             goarch: amd64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            goos: linux
+            goarch: arm64
           - os: macos-15
             target: aarch64-apple-darwin
             goos: darwin
@@ -53,7 +74,7 @@ jobs:
         run: go build -trimpath -ldflags="-s -w" -o sirius-go-helper .
 
       - name: Build Rust release binaries
-        run: cargo build --release --target ${{ matrix.target }} --bin sirius --bin sirius-mcp
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin sirius --bin sirius-mcp
 
       - name: Package release archive
         env:
@@ -65,6 +86,9 @@ jobs:
           cp "target/${TARGET}/release/sirius-mcp" dist/pkg/
           cp "go-helper/sirius-go-helper" dist/pkg/
           cp LICENSE NOTICE README.md dist/pkg/
+          if [[ "${{ matrix.goos }}" == linux ]]; then
+            python3 scripts/smoke_linux_bundle.py dist/pkg "${TARGET%%-*}"
+          fi
           ARCHIVE="sirius-${REF_NAME}-${TARGET}.tar.gz"
           tar -czf "dist/${ARCHIVE}" -C dist/pkg .
           rm -rf dist/pkg
@@ -118,16 +142,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Verify release tag matches workspace version
-        env:
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          WORKSPACE_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
-          if [ "v${WORKSPACE_VER}" != "${REF_NAME}" ]; then
-            echo "Tag ${REF_NAME} does not match Cargo.toml workspace version v${WORKSPACE_VER}" >&2
-            exit 1
-          fi
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -155,18 +169,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Verify release tag and legal notices match package metadata
-        env:
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          PKG_VER="$(node -p "require('./adapters/typescript/package.json').version")"
-          if [ "v${PKG_VER}" != "${REF_NAME}" ]; then
-            echo "Tag ${REF_NAME} does not match adapters/typescript/package.json version v${PKG_VER}" >&2
-            exit 1
-          fi
-          cmp -s LICENSE adapters/typescript/LICENSE
-          cmp -s NOTICE adapters/typescript/NOTICE
-
       - name: Install Node 24 (npm OIDC Trusted Publishing)
         uses: actions/setup-node@v4
         with:
@@ -191,7 +193,7 @@ jobs:
         run: npm publish --provenance --access public --ignore-scripts
 
   publish-pypi:
-    name: Publish sirius-python and sirius-cpp to PyPI
+    name: Publish sirius-python, sirius-cpp, sirius-csharp, and sirius-c to PyPI
     needs: publish
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'Univeracity/sirius'
@@ -210,40 +212,16 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Verify release tag, canonical copies, and package metadata
-        env:
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import os, tomllib
-          from pathlib import Path
-
-          ref = os.environ["REF_NAME"]
-          for pkg, mod in (("python", "sirius_python"), ("cpp", "sirius_cpp")):
-              data = tomllib.loads(Path(f"adapters/{pkg}/pyproject.toml").read_text(encoding="utf-8"))
-              ver = data["project"]["version"]
-              if f"v{ver}" != ref:
-                  raise SystemExit(f"Tag {ref} does not match adapters/{pkg}/pyproject.toml version v{ver}")
-              init = Path(f"adapters/{pkg}/src/{mod}/__init__.py").read_text(encoding="utf-8")
-              if f'__version__ = "{ver}"' not in init:
-                  raise SystemExit(f"adapters/{pkg}/src/{mod}/__init__.py does not match version {ver}")
-          PY
-          cmp -s examples/sirius-adapter-python adapters/python/src/sirius_python/_reference.py
-          for pkg in python cpp; do
-            cmp -s LICENSE "adapters/${pkg}/LICENSE"
-            cmp -s NOTICE "adapters/${pkg}/NOTICE"
-          done
-
       - name: Build deterministic PyPI distributions
         env:
           SOURCE_DATE_EPOCH: "315532800"
         run: |
           set -euo pipefail
           python -m pip install --disable-pip-version-check build==1.3.0
-          mkdir -p dist/pypi-python dist/pypi-cpp
-          python -m build --outdir dist/pypi-python adapters/python
-          python -m build --outdir dist/pypi-cpp adapters/cpp
+          for pkg in python cpp csharp c; do
+            mkdir -p "dist/pypi-${pkg}"
+            python -m build --outdir "dist/pypi-${pkg}" "adapters/${pkg}"
+          done
 
       - name: Publish sirius-python to PyPI with OIDC attestation
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
@@ -255,4 +233,30 @@ jobs:
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
         with:
           packages-dir: dist/pypi-cpp
+          skip-existing: true
+
+      - name: Publish sirius-c to PyPI with OIDC attestation
+        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
+        with:
+          packages-dir: dist/pypi-c
+          skip-existing: true
+
+      - name: Check whether sirius-csharp version is already published on PyPI
+        id: check-csharp
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          ver="${REF_NAME#v}"
+          code=$(curl -sS -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/sirius-csharp/${ver}/json")
+          if [ "$code" = "200" ]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish sirius-csharp to PyPI with OIDC attestation
+        if: steps.check-csharp.outputs.published != 'true'
+        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
+        with:
+          packages-dir: dist/pypi-csharp
           skip-existing: true

@@ -11,13 +11,13 @@
 </p>
 
 <p align="center">
-  Bundled Rust and Go intelligence, first-party TypeScript, Python (preview), and C++ (preview) adapters, and an open language protocol—through one CLI and MCP contract.
+  Bundled Rust and Go intelligence, a TypeScript adapter, and preview adapters for Python, C++, C#, and C through one CLI and MCP contract.
 </p>
 
 <p align="center">
   <a href="LICENSE"><img alt="Apache-2.0 license" src="assets/badge-license.svg"></a>
   <a href="https://github.com/Univeracity/sirius/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/Univeracity/sirius/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://crates.io/crates/sirius-cli"><img alt="Version 0.4.3" src="assets/badge-version.svg"></a>
+  <a href="https://crates.io/crates/sirius-cli"><img alt="Version 0.5.0" src="assets/badge-version.svg"></a>
   <a href="#connect-a-coding-agent"><img alt="MCP 2026-07-28" src="assets/badge-mcp.svg"></a>
   <a href="CHANGELOG.md"><img alt="Status: Alpha" src="assets/badge-status.svg"></a>
 </p>
@@ -36,7 +36,7 @@
 
 ---
 
-Sirius gives coding agents the API signatures, resolved callers, compiler diagnostics, and diff-scoped PR review signals they need without wading through whole-file reads or raw toolchain dumps. It compacts outputs to a hard token budget over one CLI and local stdio MCP contract—with bundled Rust (`syn`, `cargo`, `rust-analyzer`) and Go (`go/types`, `go vet`, `go test`) intelligence, first-party TypeScript (`adapters/typescript`), Python (`adapters/python`, preview), and C++ (`adapters/cpp`, preview) adapters, and the open [`sirius.adapter.v1`](docs/ADAPTER-SPEC.md) external language protocol.
+Sirius gives coding agents API signatures, resolved callers, compiler diagnostics, and diff-scoped PR review signals within a hard token budget. The CLI and local stdio MCP server share the same contract. Rust (`syn`, `cargo`, `rust-analyzer`) and Go (`go/types`, `go vet`, `go test`) support ships in the bundle. The first-party [TypeScript](adapters/typescript/README.md) and [preview adapters](adapters/README.md) use the open [`sirius.adapter.v1`](docs/ADAPTER-SPEC.md) protocol.
 
 ## Try Sirius
 
@@ -47,6 +47,8 @@ cargo install sirius-cli sirius-mcp --locked   # or: cargo binstall sirius-cli
 sirius demo
 ```
 
+For Linux on ARM64 (including an ARM Linux VM on Apple Silicon), use the GNU/Linux target `aarch64-unknown-linux-gnu`. Build from source with the command above when your release has no matching archive. Run the Linux binaries inside the VM and use `aarch64-apple-darwin` on the macOS host.
+
 `sirius-cli` installs `sirius`; `sirius-mcp` installs the optional MCP server (Node-free). `sirius demo` creates a temporary Rust and Go workspace and runs a compact API map, a compiler-verified caller lookup, and a review report (pass `--keep` to inspect the workspace).
 
 For **TypeScript** workspaces (Node 20+), install the first-party [`sirius-typescript`](https://www.npmjs.com/package/sirius-typescript) package (places `sirius-adapter-typescript` on your `PATH`; see [adapters/typescript/README.md](adapters/typescript/README.md) for source builds):
@@ -55,12 +57,16 @@ For **TypeScript** workspaces (Node 20+), install the first-party [`sirius-types
 npm install -g sirius-typescript
 ```
 
-For **Python** and **C++** workspaces (Python 3.11+), install the first-party [`sirius-python`](https://pypi.org/project/sirius-python/) and/or [`sirius-cpp`](https://pypi.org/project/sirius-cpp/) packages from PyPI (see [adapters/README.md](adapters/README.md) for Linux `bwrap` semantic `impact` backend setup and source checkouts):
+For **Python**, **C++**, **C#** and **C** workspaces (Python 3.11+), install the first-party [`sirius-python`](https://pypi.org/project/sirius-python/), [`sirius-cpp`](https://pypi.org/project/sirius-cpp/), [`sirius-csharp`](https://pypi.org/project/sirius-csharp/) or [`sirius-c`](https://pypi.org/project/sirius-c/) preview packages from PyPI (see [adapters/README.md](adapters/README.md) for Linux `bwrap` semantic `impact` backend setup and source checkouts):
 
 ```bash
 pip install sirius-python   # zero-dependency Python adapter (sigs, lookup, trust, holes, impact)
 pip install sirius-cpp      # C++ adapter (sigs, lookup, impact; includes sirius-cpp-build-index)
+pip install sirius-csharp   # C# adapter (sigs, lookup, trust, holes, impact; includes sirius-csharp-build-index)
+pip install sirius-c        # C adapter (sigs, lookup, impact; installs sirius-cpp for its shared helper)
 ```
+
+The C# and C adapters require Sirius 0.5.0 or newer. Semantic `impact` for C++, C# and C also needs a locally built libclang or Roslyn helper.
 
 <details>
 <summary>Install from a checkout and toolchain notes</summary>

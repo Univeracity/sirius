@@ -98,6 +98,57 @@ fn semantic_error(language: &Language, default_code: &str, message: String) -> E
     EngineError::new(default_code, message, None)
 }
 
+// A bare .h cannot determine the language. Prefer the C++ parser only when
+// neither adapter has an unambiguous activation signal. Explicit --lang wins.
+fn workspace_adapters(ws: &WorkspaceRoot, config: &SiriusConfig) -> Vec<(ExternalAdapter, bool)> {
+    let mut adapters: Vec<_> = discover_external_adapters_for_workspace(ws, config)
+        .into_iter()
+        .map(|ext| {
+            let active = ext.matches_workspace_root(ws);
+            (ext, active)
+        })
+        .collect();
+    if !adapters
+        .iter()
+        .any(|(ext, active)| *active && matches!(ext.language_id.as_str(), "c" | "cpp"))
+    {
+        for lang in ["cpp", "c"] {
+            if let Some((_, active)) = adapters.iter_mut().find(|(ext, _)| {
+                ext.language_id.as_str() == lang
+                    && ext.manifest.detect_extensions.iter().any(|e| e == ".h")
+            }) {
+                *active = ExternalAdapter::workspace_has_extension(ws, &[".h".into()]);
+                break;
+            }
+        }
+    }
+    adapters
+}
+
+fn merge_shared_headers(symbols: &mut Vec<SymbolEntry>) {
+    // Both adapters use the same byte anchors and the same mixed Clang graph.
+    // Preserve distinct declarations and any disagreement between the parsers.
+    let key = |s: &SymbolEntry| {
+        (
+            s.id.clone(),
+            s.file.clone(),
+            s.line,
+            s.kind,
+            s.signature.clone(),
+        )
+    };
+    let c_headers: BTreeSet<_> = symbols
+        .iter()
+        .filter(|s| s.language.as_str() == "c" && s.file.ends_with(".h"))
+        .map(key)
+        .collect();
+    if !c_headers.is_empty() {
+        symbols.retain(|s| {
+            s.language.as_str() != "cpp" || !s.file.ends_with(".h") || !c_headers.contains(&key(s))
+        });
+    }
+}
+
 fn select_lookup_symbol(
     symbols: &[SymbolEntry],
     query: &str,
@@ -121,13 +172,21 @@ fn select_lookup_symbol(
             let candidates = matched
                 .iter()
                 .take(5)
-                .map(|sym| format!("{} ({}:{})", sym.id, sym.file, sym.line))
+                .map(|sym| {
+                    format!(
+                        "{} ({}:{}, --lang {})",
+                        sym.id,
+                        sym.file,
+                        sym.line,
+                        sym.language.as_str()
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             Err(EngineError::new(
                 "ambiguous_symbol",
                 format!("{query:?} matches {} symbols: {candidates}", matched.len()),
-                Some("Use one of the symbol IDs or a unique file:line.".into()),
+                Some("Use one of the symbol IDs or a unique file:line. For shared anchors specify --lang.".into()),
             ))
         }
     }
@@ -775,8 +834,13 @@ fn collect_diff_unscanned_hazards(
 
 pub fn parse_lang(raw: &str) -> Result<Language, EngineError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || !trimmed
+    let canonical = match trimmed.to_ascii_lowercase().as_str() {
+        "c#" => "csharp",
+        "c++" => "cpp",
+        _ => trimmed,
+    };
+    if canonical.is_empty()
+        || !canonical
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
@@ -786,7 +850,7 @@ pub fn parse_lang(raw: &str) -> Result<Language, EngineError> {
             None,
         ));
     }
-    Ok(Language::parse(trimmed))
+    Ok(Language::parse(canonical))
 }
 
 pub fn path_matches_scopes(rel_path: &str, scopes: &[String]) -> bool {
@@ -1261,8 +1325,8 @@ impl SiriusEngine {
                 for b in &self.builtins {
                     adapters.push(AdapterRef::Builtin(b.as_ref()));
                 }
-                for ext in discover_external_adapters_for_workspace(ws, config) {
-                    if ext.matches_workspace_root(ws) {
+                for (ext, active) in workspace_adapters(ws, config) {
+                    if active {
                         adapters.push(AdapterRef::External(Box::new(ext)));
                     }
                 }
@@ -1427,6 +1491,9 @@ impl SiriusEngine {
             warnings.extend(collected.warnings);
         }
         Self::verify_workspace_integrity(ws)?;
+        if !explicit_lang {
+            merge_shared_headers(&mut all);
+        }
         all.sort_by(|a, b| {
             a.visibility
                 .cmp(&b.visibility)
@@ -1580,9 +1647,9 @@ impl SiriusEngine {
         for builtin in &self.builtins {
             checks.extend(builtin.doctor_checks(&ws));
         }
-        for ext in discover_external_adapters_for_workspace(&ws, &config) {
+        for (ext, active) in workspace_adapters(&ws, &config) {
             checks.extend(ext.doctor_checks(&ws));
-            if ext.matches_workspace_root(&ws) && !ws.languages.contains(&ext.language()) {
+            if active && !ws.languages.contains(&ext.language()) {
                 ws.languages.push(ext.language());
             }
         }

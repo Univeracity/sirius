@@ -28,6 +28,11 @@ pub struct AdapterHandshake {
     pub detect_files: Vec<String>,
     #[serde(default)]
     pub detect_extensions: Vec<String>,
+    /// Optional subset of `detect_extensions` that trigger workspace auto-activation.
+    /// When empty, `detect_extensions` is used for both workspace activation and file routing.
+    /// Useful when an extension like `.h` is shared between C and C++ adapters.
+    #[serde(default)]
+    pub activate_extensions: Vec<String>,
     #[serde(default)]
     pub trust_files: Vec<String>,
     #[serde(default)]
@@ -135,16 +140,21 @@ impl ExternalAdapter {
                 return true;
             }
         }
-        if self.manifest.detect_extensions.is_empty() {
+        let probe_exts = if self.manifest.activate_extensions.is_empty() {
+            &self.manifest.detect_extensions
+        } else {
+            &self.manifest.activate_extensions
+        };
+        Self::workspace_has_extension(ws, probe_exts)
+    }
+
+    pub(crate) fn workspace_has_extension(ws: &WorkspaceRoot, probe_exts: &[String]) -> bool {
+        if probe_exts.is_empty() {
             return false;
         }
         #[cfg(unix)]
         if let Some(handle) = ws.root_handle.as_ref() {
-            return dir_fd_has_matching_extension(
-                handle.as_fd(),
-                &self.manifest.detect_extensions,
-                4,
-            );
+            return dir_fd_has_matching_extension(handle.as_fd(), probe_exts, 4);
         }
         for entry in WalkDir::new(&ws.root)
             .max_depth(4)
@@ -168,7 +178,7 @@ impl ExternalAdapter {
             if entry.file_type().is_symlink() || !entry.file_type().is_file() {
                 continue;
             }
-            if path_has_matching_extension(entry.path(), &self.manifest.detect_extensions) {
+            if path_has_matching_extension(entry.path(), probe_exts) {
                 return true;
             }
         }
@@ -1596,5 +1606,51 @@ mod tests {
         let kept = python_path_outside(&value, &root);
         let _ = fs::remove_dir_all(&base);
         assert_eq!(kept, vec![outside, sibling]);
+    }
+
+    #[test]
+    fn activate_extensions_restricts_workspace_match_but_routes_shared_headers() {
+        let base = std::env::temp_dir().join(format!("sirius-activate-ext-{}", std::process::id()));
+        let c_dir = base.join("pure-c");
+        let cpp_dir = base.join("pure-cpp");
+        fs::create_dir_all(&c_dir).unwrap();
+        fs::create_dir_all(&cpp_dir).unwrap();
+        fs::write(c_dir.join("api.h"), "int f(void);\n").unwrap();
+        fs::write(c_dir.join("api.c"), "int f(void) { return 1; }\n").unwrap();
+        fs::write(cpp_dir.join("api.h"), "namespace n { int f(); }\n").unwrap();
+        fs::write(cpp_dir.join("api.cpp"), "int n::f() { return 1; }\n").unwrap();
+
+        let make_adapter = |lang: &str, detect: &[&str], activate: &[&str]| ExternalAdapter {
+            language_id: Language::parse(lang),
+            command: PathBuf::from(format!("sirius-adapter-{lang}")),
+            args: Vec::new(),
+            manifest: AdapterHandshake {
+                ok: true,
+                protocol: ADAPTER_PROTOCOL_VERSION.to_string(),
+                language: lang.to_string(),
+                version: crate::protocol::TOOL_VERSION.to_string(),
+                detect_files: Vec::new(),
+                detect_extensions: detect.iter().map(|s| (*s).to_string()).collect(),
+                activate_extensions: activate.iter().map(|s| (*s).to_string()).collect(),
+                trust_files: Vec::new(),
+                capabilities: vec!["sigs".to_string()],
+            },
+        };
+
+        let c_adapter = make_adapter("c", &[".c", ".h"], &[".c"]);
+        let cpp_adapter = make_adapter("cpp", &[".cpp", ".h", ".hpp"], &[".cpp", ".hpp"]);
+
+        assert!(c_adapter.matches_workspace(&c_dir));
+        assert!(!cpp_adapter.matches_workspace(&c_dir));
+        assert!(cpp_adapter.matches_workspace(&cpp_dir));
+        assert!(!c_adapter.matches_workspace(&cpp_dir));
+        assert!(c_adapter.matches_rel_file(Path::new("api.h")));
+        assert!(cpp_adapter.matches_rel_file(Path::new("api.h")));
+        assert_eq!(
+            Language::parse("c#"),
+            Language::External("csharp".to_string())
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
