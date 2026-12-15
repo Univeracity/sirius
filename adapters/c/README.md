@@ -6,7 +6,7 @@ Provides `sigs`, `lookup`, and `impact` (`compiler_verified` via libclang), and 
 
 ## Install
 
-Requires Python 3.11+ and Sirius 0.5.0 or newer.
+Requires Python 3.11+ and Sirius 0.5.1 or newer.
 
 ```sh
 pip install sirius-c

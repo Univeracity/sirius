@@ -1,6 +1,6 @@
 # Python, C++, C#, and C adapters (`sirius-python`, `sirius-cpp`, `sirius-csharp`, `sirius-c`)
 
-All four preview adapters are available from PyPI. C# and C require Sirius 0.5.0 or newer. Python and C# provide `sigs`, `lookup`, `trust`, `holes`, and `impact`. C++ and C provide `sigs`, `lookup`, and `impact`. All supply declarations to `explain`. Python references carry `lsp_resolved` provenance; C++, C#, and C references carry `compiler_verified`. References may include imports and other uses as well as calls.
+All four preview adapters are available from PyPI. C# and C require Sirius 0.5.1 or newer. Python and C# provide `sigs`, `lookup`, `trust`, `holes`, and `impact`. C++ and C provide `sigs`, `lookup`, and `impact`. All supply declarations to `explain`. Python references carry `lsp_resolved` provenance; C++, C#, and C references carry `compiler_verified`. References may include imports and other uses as well as calls.
 
 ## Install from PyPI (Python 3.11+)
 

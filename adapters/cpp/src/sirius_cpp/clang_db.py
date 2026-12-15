@@ -28,6 +28,32 @@ MAX_INDEXERS = 4
 # Sanitizers change feature-test macros, so Clang needs them. Options naming a file
 # (such as -fsanitize-ignorelist) stay unsupported.
 SANITIZER = re.compile(r"-f(?:no-)?sanitize(?:-recover|-trap)?(?:=[a-z][\w,-]*)?")
+# Codegen, hardening, and sanitizer-instrumentation subflags that cannot change name
+# binding and may be GCC-only or unused when passed to Clang.
+CODEGEN_DROP = re.compile(
+    r"-f(?:no-)?(?:"
+    r"stack-clash-protection|stack-protector-explicit|"
+    r"cf-protection(?:=(?:full|branch|return|none|check))?|"
+    r"plt|strict-aliasing|common|wrapv|trapv|semantic-interposition|"
+    r"asynchronous-unwind-tables|unwind-tables|delete-null-pointer-checks|"
+    r"merge-all-constants|"
+    r"sanitize-address-(?!ignorelist|blacklist)[a-z][\w-]*|"
+    r"sanitize-coverage=[a-z][\w,-]*"
+    r")"
+)
+# Target/architecture flags that affect predefined macros or language features.
+TARGET_MACHINE = re.compile(
+    r"-m(?:32|64|"
+    r"(?:arch|tune|cpu|fpu|abi|float-abi|fpmath)=[\w.+-]+|"
+    r"(?:no-)?(?:sse[\d.]*|avx[\w]*|fma[\d]*|bmi[\d]*|aes|sha|popcnt|lzcnt|pclmul|"
+    r"neon|crc|crypto|sve[\d]*|altivec|vsx|red-zone|soft-float|hard-float|thumb|arm|"
+    r"mmx|f16c|rdrnd|rdseed|adx|xsave[\w]*|cx16|movbe|abm|gfni|vaes|vpclmulqdq))"
+)
+# Strip comments and string/char literals while preserving newlines for exact line numbers.
+_C_STRIP = re.compile(
+    r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
+)
+_INCLUDE_DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*include(?:_next)?[ \t]+(.+?)[ \t]*$", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -49,7 +75,7 @@ class ClangProfile:
         return path.endswith(BUILD_UNITS + self.headers) and not CMAKE_PROBE.search(path)
 
 
-def compile_database(raw, root, sources, profile):
+def _parse_compile_database(raw, root, sources, profile):
     # The host pathname is used only to translate absolute strings in the DB.
     # All actual reads use the pinned root; Clang sees only /work and its toolchain.
     label = os.path.abspath(root)
@@ -98,19 +124,35 @@ def compile_database(raw, root, sources, profile):
         for arg in flags:
             if arg in ("-o", "-MF", "-MT", "-MQ"):
                 operand(flags, arg)
-            elif arg in (
-                "-c",
-                "-MD",
-                "-MMD",
-                "-MP",
-                "-pipe",
-                "-fcolor-diagnostics",
-                "-fno-color-diagnostics",
-                "-pedantic",
-                "-pedantic-errors",
-                "-w",
-            ) or re.fullmatch(r"-g(?:gdb)?[0-3]?|-fdiagnostics-color=(?:always|auto|never)", arg):
+            elif (
+                arg
+                in (
+                    "-c",
+                    "-MD",
+                    "-MMD",
+                    "-MP",
+                    "-pipe",
+                    "-fcolor-diagnostics",
+                    "-fno-color-diagnostics",
+                    "-pedantic",
+                    "-pedantic-errors",
+                    "-w",
+                )
+                or re.fullmatch(r"-g(?:gdb)?[0-3]?|-fdiagnostics-color=(?:always|auto|never)", arg)
+                or CODEGEN_DROP.fullmatch(arg)
+            ):
                 continue
+            elif arg in ("-include", "-imacros"):
+                value = operand(flags, arg)
+                rel = mapped(value, directory)
+                if SKIP.intersection(Path(rel).parts):
+                    raise ValueError(f"include path in excluded directory: {value}")
+                normalized.extend([arg, os.path.normpath(os.path.join(WORK, rel))])
+            elif arg == "-target":
+                value = operand(flags, arg)
+                if not re.fullmatch(r"[\w.-]+", value):
+                    raise ValueError(f"unsupported target triple for {unit}: {value}")
+                normalized.extend([arg, value])
             elif arg.startswith(("-I", "-iquote", "-isystem")):
                 option = next(key for key in ("-I", "-iquote", "-isystem") if arg.startswith(key))
                 value = arg[len(option) :] or operand(flags, arg)
@@ -141,17 +183,40 @@ def compile_database(raw, root, sources, profile):
                 # through -Werror or a warning that Clang doesn't know.
                 continue
             elif (
-                re.fullmatch(r"-Wno-[\w=+-]+|-O[0-3szg]|-Ofast|-std=[\w+]+", arg)
+                re.fullmatch(r"-Wno-[\w=+-]+|-O[0-3szg]|-Ofast|-std=[\w+]+|--target=[\w.-]+", arg)
                 or SANITIZER.fullmatch(arg)
+                or TARGET_MACHINE.fullmatch(arg)
                 or arg
                 in (
                     "-pthread",
+                    "-nostdinc",
+                    "-nostdinc++",
                     "-fPIC",
                     "-fpic",
                     "-fPIE",
                     "-fpie",
+                    "-fexceptions",
                     "-fno-exceptions",
+                    "-frtti",
                     "-fno-rtti",
+                    "-ffast-math",
+                    "-fno-fast-math",
+                    "-fopenmp",
+                    "-fno-openmp",
+                    "-fsigned-char",
+                    "-funsigned-char",
+                    "-fms-extensions",
+                    "-fno-ms-extensions",
+                    "-fshort-wchar",
+                    "-fshort-enums",
+                    "-fstrict-enums",
+                    "-fblocks",
+                    "-fgnu-keywords",
+                    "-fno-gnu-keywords",
+                    "-fstack-protector",
+                    "-fstack-protector-strong",
+                    "-fstack-protector-all",
+                    "-fno-stack-protector",
                     "-fomit-frame-pointer",
                     "-fno-omit-frame-pointer",
                     "-fvisibility=default",
@@ -177,11 +242,18 @@ def compile_database(raw, root, sources, profile):
         commands.add((unit, tuple(normalized)))
         covered.add(unit)
     missing = sorted(p for p in sources if p.endswith(BUILD_UNITS) and p not in covered)
-    if not any(p.endswith(profile.units) for p in covered) or missing:
+    if not any(p.endswith(profile.units) for p in covered):
         raise ValueError(
             "incomplete compilation database: " + (", ".join(missing[:3]) or profile.empty_units_label)
         )
-    return sorted(commands)
+    return sorted(commands), missing
+
+
+def compile_database(raw, root, sources, profile):
+    commands, missing = _parse_compile_database(raw, root, sources, profile)
+    if missing:
+        raise ValueError("incomplete compilation database: " + ", ".join(missing[:3]))
+    return commands
 
 
 class _NeedsInputs(Exception):
@@ -341,6 +413,74 @@ def _check_optional_inputs(path, source):
             raise ValueError(f"optional include outside the supported snapshot in {path}: {name}")
 
 
+_C_COMMENTS = re.compile(r"//[^\n]*|/\*[\s\S]*?\*/")
+
+
+def _strip_comments(source):
+    return _C_COMMENTS.sub(lambda m: "\n" * m.group(0).count("\n") + " ", source)
+
+
+def _strip_comments_and_strings(source):
+    return _C_STRIP.sub(lambda m: "\n" * m.group(0).count("\n") + " ", source)
+
+
+def _check_uncompiled_sources(uncompiled, sources, included, pending, name):
+    """Fail closed only when an uncompiled translation unit could reference the target."""
+    if not uncompiled:
+        return
+    if not re.fullmatch(r"[A-Za-z_]\w*", name):
+        raise ValueError(
+            f"uncompiled source {uncompiled[0]} outside compile_commands.json may reference '{name}'"
+        )
+    mention = re.compile(rf"(?<!\w){re.escape(name)}(?!\w)")
+    paste = re.compile(r"##")
+    unused_headers = [p for p in sources if p not in included and not p.endswith(BUILD_UNITS)]
+    checked = set()
+    queue = list(uncompiled)
+    while queue:
+        path = queue.pop(0)
+        if path in checked:
+            continue
+        checked.add(path)
+        raw = sources[path]
+        no_comments = _strip_comments(raw)
+        code = _strip_comments_and_strings(raw)
+        match = mention.search(code)
+        if match:
+            line = code.count("\n", 0, match.start()) + 1
+            raise ValueError(
+                f"uncompiled source {path}:{line} mentions '{name}' outside compile_commands.json"
+            )
+        paste_match = paste.search(code)
+        if paste_match:
+            line = code.count("\n", 0, paste_match.start()) + 1
+            raise ValueError(
+                f"uncompiled source {path}:{line} uses token pasting (##) outside compile_commands.json"
+            )
+        for inc in _INCLUDE_DIRECTIVE.finditer(no_comments):
+            expr = inc.group(1).strip()
+            lit = re.fullmatch(r'"([^"]+)"|<([^>]+)>', expr)
+            line = no_comments.count("\n", 0, inc.start()) + 1
+            if not lit:
+                raise ValueError(
+                    f"uncompiled source {path}:{line} uses computed #include outside compile_commands.json"
+                )
+            inc_name = (lit.group(1) or lit.group(2)).replace("\\", "/")
+            if inc_name.endswith(BUILD_UNITS):
+                raise ValueError(
+                    f"uncompiled source {path}:{line} includes source '{inc_name}' outside compile_commands.json"
+                )
+            if lit.group(1) and any(p == inc_name or p.endswith("/" + inc_name) for p in pending):
+                raise ValueError(
+                    f"uncompiled source {path}:{line} includes unstaged file '{inc_name}' outside compile_commands.json"
+                )
+            # If an uncompiled file includes an unused workspace header, check that header too.
+            for hdr in unused_headers:
+                if hdr == inc_name or hdr.endswith("/" + inc_name):
+                    if hdr not in checked:
+                        queue.append(hdr)
+
+
 def analyze_clang(request, profile, symbols_fn, *, language_label="C++"):
     root = request.get("root", ".")
     pending = set()
@@ -358,7 +498,7 @@ def analyze_clang(request, profile, symbols_fn, *, language_label="C++"):
     dbs = [p for p in files if Path(p).name == "compile_commands.json"]
     if len(dbs) != 1 or any(Path(p).name in {".clangd", "compile_flags.txt"} for p in files):
         raise ValueError("expected one compile_commands.json and no additional clangd configuration")
-    commands = compile_database(files[dbs[0]], root, sources, profile)
+    commands, missing_units = _parse_compile_database(files[dbs[0]], root, sources, profile)
     target = request["target"]
     rel = target["file"]
     entries, _ = symbols_fn(rel, sources[rel])
@@ -400,6 +540,13 @@ def analyze_clang(request, profile, symbols_fn, *, language_label="C++"):
                 _check_optional_inputs(path, extra[path])
                 sources.update(extra)
                 pending.remove(path)
+    uncompiled = [p for p in missing_units if p not in included]
+    _check_uncompiled_sources(uncompiled, sources, included, pending, entry["name"])
+    if uncompiled:
+        warnings.append(
+            f"{len(uncompiled)} source(s) outside compile_commands.json (no mention of '{entry['name']}'): "
+            + ", ".join(uncompiled[:3])
+        )
     unused = sorted(p for p in sources if p.endswith(profile.headers) and p not in included)
     if unused:
         warnings.append(f"{len(unused)} header(s) outside the compilation graph: " + ", ".join(unused[:3]))

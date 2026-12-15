@@ -23,6 +23,18 @@ internal sealed class TargetSpec
     [JsonPropertyName("name")] public string Name { get; set; } = "";
 }
 
+internal sealed class AssemblyAttributeParamSpec
+{
+    [JsonPropertyName("value")] public string Value { get; set; } = "";
+    [JsonPropertyName("is_literal")] public bool IsLiteral { get; set; }
+}
+
+internal sealed class AssemblyAttributeSpec
+{
+    [JsonPropertyName("type")] public string Type { get; set; } = "";
+    [JsonPropertyName("params")] public List<AssemblyAttributeParamSpec> Params { get; set; } = new();
+}
+
 internal sealed class ProjectSpec
 {
     [JsonPropertyName("name")] public string Name { get; set; } = "";
@@ -33,6 +45,7 @@ internal sealed class ProjectSpec
     [JsonPropertyName("defines")] public List<string> Defines { get; set; } = new();
     [JsonPropertyName("implicit_usings")] public List<string> ImplicitUsings { get; set; } = new();
     [JsonPropertyName("internals_visible_to")] public List<string> InternalsVisibleTo { get; set; } = new();
+    [JsonPropertyName("assembly_attributes")] public List<AssemblyAttributeSpec> AssemblyAttributes { get; set; } = new();
     [JsonPropertyName("nullable")] public string Nullable { get; set; } = "disable";
     [JsonPropertyName("allow_unsafe")] public bool AllowUnsafe { get; set; }
     [JsonPropertyName("output_kind")] public string OutputKind { get; set; } = "dll";
@@ -133,6 +146,26 @@ internal static class Program
                     SourceText.From(sb.ToString(), Encoding.UTF8),
                     parseOptions,
                     path: $"<SiriusInternalsVisibleTo:{proj.Name}>.g.cs"));
+            }
+
+            if (proj.AssemblyAttributes.Count > 0)
+            {
+                var sb = new StringBuilder();
+                foreach (var attr in proj.AssemblyAttributes)
+                {
+                    sb.Append("[assembly: global::").Append(attr.Type).Append("(");
+                    for (int i = 0; i < attr.Params.Count; i++)
+                    {
+                        if (i > 0) sb.Append(", ");
+                        var p = attr.Params[i];
+                        sb.Append(p.IsLiteral ? p.Value : SymbolDisplay.FormatLiteral(p.Value, quote: true));
+                    }
+                    sb.Append(")]\n");
+                }
+                trees.Add(CSharpSyntaxTree.ParseText(
+                    SourceText.From(sb.ToString(), Encoding.UTF8),
+                    parseOptions,
+                    path: $"<SiriusAssemblyAttributes:{proj.Name}>.g.cs"));
             }
 
             var refs = new List<MetadataReference>();

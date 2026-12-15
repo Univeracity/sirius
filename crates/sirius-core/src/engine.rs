@@ -26,7 +26,8 @@ use crate::protocol::{
     CapabilitiesReport, CheckReport, CheckStatus, DiagnosticSeverity, DiffScope, DoctorCheck,
     DoctorCounts, DoctorReport, ExplainImpact, ExplainMatch, ExplainReport, HolesReport,
     ImpactReport, Language, ProfileReport, Provenance, ReviewReport, SigsFileGroup, SigsReport,
-    SiriusErrorEnvelope, SymbolEntry, TestReport, TrustReport, PROTOCOL_VERSION, TOOL_VERSION,
+    SiriusErrorEnvelope, SymbolEntry, SymbolKind, TestReport, TrustReport, Visibility,
+    PROTOCOL_VERSION, TOOL_VERSION,
 };
 use crate::root::{discover_root, WorkspaceRoot};
 use crate::session::{DeltaKind, SessionState};
@@ -149,6 +150,258 @@ fn merge_shared_headers(symbols: &mut Vec<SymbolEntry>) {
     }
 }
 
+fn is_c_cpp_header(lang: &str, file: &str) -> bool {
+    match lang {
+        "c" => file.ends_with(".h"),
+        "cpp" => matches!(
+            file.rsplit_once('.').map(|(_, ext)| ext),
+            Some("h" | "hh" | "hpp" | "hxx" | "ipp" | "inl" | "tpp" | "tcc")
+        ),
+        _ => false,
+    }
+}
+
+fn is_c_cpp_unit(lang: &str, file: &str) -> bool {
+    match lang {
+        "c" => file.ends_with(".c"),
+        "cpp" => matches!(
+            file.rsplit_once('.').map(|(_, ext)| ext),
+            Some("cc" | "cpp" | "cxx")
+        ),
+        _ => false,
+    }
+}
+
+fn tokenize_c_cpp(s: &str) -> Vec<String> {
+    let bytes = s.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(s[start..i].to_string());
+        } else if i + 2 < bytes.len() && &bytes[i..i + 3] == b"..." {
+            tokens.push("...".to_string());
+            i += 3;
+        } else if i + 1 < bytes.len() && matches!(&bytes[i..i + 2], b"::" | b"&&" | b"->") {
+            tokens.push(s[i..i + 2].to_string());
+            i += 2;
+        } else {
+            tokens.push((b as char).to_string());
+            i += 1;
+        }
+    }
+    tokens
+}
+
+fn is_c_cpp_ident(tok: &str) -> bool {
+    let mut chars = tok.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_c_cpp_type_keyword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "void"
+            | "bool"
+            | "char"
+            | "short"
+            | "int"
+            | "long"
+            | "float"
+            | "double"
+            | "signed"
+            | "unsigned"
+            | "const"
+            | "volatile"
+            | "restrict"
+            | "auto"
+            | "wchar_t"
+            | "char8_t"
+            | "char16_t"
+            | "char32_t"
+            | "_Bool"
+            | "_Complex"
+            | "_Imaginary"
+            | "struct"
+            | "union"
+            | "enum"
+            | "class"
+            | "typename"
+    )
+}
+
+fn normalize_c_cpp_param(raw: &str) -> Option<Vec<String>> {
+    // Strip top-level default argument (`= ...`).
+    let mut depth_paren = 0usize;
+    let mut depth_angle = 0usize;
+    let mut depth_bracket = 0usize;
+    let mut end = raw.len();
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '(' => depth_paren += 1,
+            ')' => depth_paren = depth_paren.saturating_sub(1),
+            '<' => depth_angle += 1,
+            '>' => depth_angle = depth_angle.saturating_sub(1),
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket = depth_bracket.saturating_sub(1),
+            '=' if depth_paren == 0 && depth_angle == 0 && depth_bracket == 0 => {
+                end = idx;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let mut tokens = tokenize_c_cpp(&raw[..end]);
+    if tokens.is_empty() {
+        return None;
+    }
+    // Find where trailing array brackets start (e.g., `int arr[10]` -> strip `arr`).
+    let bracket_pos = tokens.iter().position(|t| t == "[").unwrap_or(tokens.len());
+    if bracket_pos >= 2 {
+        let candidate = &tokens[bracket_pos - 1];
+        let prev = &tokens[bracket_pos - 2];
+        if is_c_cpp_ident(candidate)
+            && !is_c_cpp_type_keyword(candidate)
+            && !matches!(
+                prev.as_str(),
+                "struct" | "union" | "enum" | "class" | "typename" | "::"
+            )
+        {
+            tokens.remove(bracket_pos - 1);
+        }
+    }
+    Some(tokens)
+}
+
+fn extract_c_cpp_callable_sig(sym: &SymbolEntry) -> Option<(Vec<Vec<String>>, Vec<String>)> {
+    let sig = sym.signature.as_str();
+    let name = sym.name.as_str();
+    if name.is_empty() {
+        return None;
+    }
+    // Find the last occurrence of `name` followed by optional whitespace and `(`.
+    let mut open_paren = None;
+    let mut search_from = 0;
+    while let Some(rel) = sig[search_from..].find(name) {
+        let pos = search_from + rel;
+        let left_ok = pos == 0
+            || !sig[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let after = pos + name.len();
+        if left_ok {
+            let rest = &sig[after..];
+            let trimmed = rest.trim_start();
+            if trimmed.starts_with('(') {
+                open_paren = Some(after + (rest.len() - trimmed.len()));
+            }
+        }
+        search_from = pos + 1;
+    }
+    let open = open_paren?;
+    let mut depth = 0usize;
+    let mut close = None;
+    for (idx, ch) in sig[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close = Some(open + idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let inner = sig[open + 1..close].trim();
+    let mut params = Vec::new();
+    if !inner.is_empty() && inner != "void" {
+        let mut p_depth = 0usize;
+        let mut a_depth = 0usize;
+        let mut b_depth = 0usize;
+        let mut start = 0;
+        for (idx, ch) in inner.char_indices() {
+            match ch {
+                '(' => p_depth += 1,
+                ')' => p_depth = p_depth.saturating_sub(1),
+                '<' => a_depth += 1,
+                '>' => a_depth = a_depth.saturating_sub(1),
+                '[' => b_depth += 1,
+                ']' => b_depth = b_depth.saturating_sub(1),
+                ',' if p_depth == 0 && a_depth == 0 && b_depth == 0 => {
+                    params.push(normalize_c_cpp_param(&inner[start..idx])?);
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        params.push(normalize_c_cpp_param(&inner[start..])?);
+    }
+    // Preserve C++ method cv/ref qualifiers after `)` (ignoring override/final/noexcept/= 0).
+    let mut qualifiers = Vec::new();
+    for tok in tokenize_c_cpp(&sig[close + 1..]) {
+        if matches!(tok.as_str(), "const" | "volatile" | "&" | "&&") {
+            qualifiers.push(tok);
+        } else if matches!(tok.as_str(), "->" | "=") {
+            break;
+        }
+    }
+    Some((params, qualifiers))
+}
+
+fn collapse_c_cpp_header_decl_def(matched: &[SymbolEntry]) -> Option<SymbolEntry> {
+    if matched.len() != 2 {
+        return None;
+    }
+    let (a, b) = (&matched[0], &matched[1]);
+    let lang = a.language.as_str();
+    if !matches!(lang, "c" | "cpp")
+        || a.language != b.language
+        || a.qualified_name != b.qualified_name
+    {
+        return None;
+    }
+    let (header, unit) = if is_c_cpp_header(lang, &a.file) && is_c_cpp_unit(lang, &b.file) {
+        (a, b)
+    } else if is_c_cpp_header(lang, &b.file) && is_c_cpp_unit(lang, &a.file) {
+        (b, a)
+    } else {
+        return None;
+    };
+    let kind_ok = match (header.kind, unit.kind) {
+        (SymbolKind::Function, SymbolKind::Function) => {
+            header.visibility != Visibility::Private && unit.visibility != Visibility::Private
+        }
+        (SymbolKind::Method, SymbolKind::Function) if lang == "cpp" => {
+            unit.visibility != Visibility::Private && header.qualified_name.contains("::")
+        }
+        _ => false,
+    };
+    if !kind_ok {
+        return None;
+    }
+    let sig_h = extract_c_cpp_callable_sig(header)?;
+    let sig_u = extract_c_cpp_callable_sig(unit)?;
+    if sig_h == sig_u {
+        Some(header.clone())
+    } else {
+        None
+    }
+}
+
 fn select_lookup_symbol(
     symbols: &[SymbolEntry],
     query: &str,
@@ -160,6 +413,11 @@ fn select_lookup_symbol(
         .collect();
     if matched.is_empty() && query.contains("::") {
         matched = resolve_qualified()?;
+    }
+    if matched.len() > 1 {
+        if let Some(collapsed) = collapse_c_cpp_header_decl_def(&matched) {
+            return Ok(collapsed);
+        }
     }
     match matched.as_slice() {
         [_] => Ok(matched.remove(0)),
@@ -3764,5 +4022,240 @@ mod tests {
         );
         assert_eq!(other.code, "impact_failed");
         assert!(other.hint.is_none());
+    }
+
+    #[test]
+    fn c_cpp_lookup_collapses_matching_header_decl_and_unit_def() {
+        let mk = |lang: &str,
+                  file: &str,
+                  line: usize,
+                  qname: &str,
+                  name: &str,
+                  kind: SymbolKind,
+                  vis: Visibility,
+                  sig: &str| {
+            SymbolEntry {
+                id: format!("{file}::{qname}@{line}.0"),
+                name: name.to_string(),
+                qualified_name: qname.to_string(),
+                language: Language::External(lang.to_string()),
+                kind,
+                visibility: vis,
+                file: file.to_string(),
+                line,
+                signature: sig.to_string(),
+                doc: None,
+                members: vec![],
+                provenance: Provenance::AstOnly,
+            }
+        };
+
+        // C header declaration + C definition with different param name collapses to header.
+        let c_syms = vec![
+            mk(
+                "c",
+                "api.c",
+                2,
+                "ping",
+                "ping",
+                SymbolKind::Function,
+                Visibility::Public,
+                "int ping(int y)",
+            ),
+            mk(
+                "c",
+                "api.h",
+                1,
+                "ping",
+                "ping",
+                SymbolKind::Function,
+                Visibility::Public,
+                "int ping(int x)",
+            ),
+        ];
+        let picked = select_lookup_symbol(&c_syms, "ping", || Ok(vec![])).expect("collapsed");
+        assert_eq!(picked.file, "api.h");
+
+        // C++ namespace header decl (unnamed param + default) + unit def collapses to header.
+        let cpp_syms = vec![
+            mk(
+                "cpp",
+                "api.hpp",
+                2,
+                "lib::ping",
+                "ping",
+                SymbolKind::Function,
+                Visibility::Public,
+                "int ping(const char* = nullptr)",
+            ),
+            mk(
+                "cpp",
+                "api.cpp",
+                4,
+                "lib::ping",
+                "ping",
+                SymbolKind::Function,
+                Visibility::Public,
+                "int lib::ping(const char *s)",
+            ),
+        ];
+        let picked =
+            select_lookup_symbol(&cpp_syms, "lib::ping", || Ok(vec![])).expect("collapsed");
+        assert_eq!(picked.file, "api.hpp");
+
+        // C++ out-of-line method decl (Method in .hpp) + def (Function in .cpp) collapses to header.
+        let method_syms = vec![
+            mk(
+                "cpp",
+                "foo.hpp",
+                3,
+                "Foo::get",
+                "get",
+                SymbolKind::Method,
+                Visibility::Private,
+                "int get(int x) const",
+            ),
+            mk(
+                "cpp",
+                "foo.cpp",
+                2,
+                "Foo::get",
+                "get",
+                SymbolKind::Function,
+                Visibility::Public,
+                "int Foo::get(int val) const",
+            ),
+        ];
+        let picked =
+            select_lookup_symbol(&method_syms, "Foo::get", || Ok(vec![])).expect("collapsed");
+        assert_eq!(picked.file, "foo.hpp");
+
+        // Static function in unit stays ambiguous with header declaration.
+        let static_syms = vec![
+            mk(
+                "c",
+                "api.h",
+                1,
+                "ping",
+                "ping",
+                SymbolKind::Function,
+                Visibility::Public,
+                "int ping(int x)",
+            ),
+            mk(
+                "c",
+                "a.c",
+                2,
+                "ping",
+                "ping",
+                SymbolKind::Function,
+                Visibility::Private,
+                "static int ping(int x)",
+            ),
+        ];
+        assert_eq!(
+            select_lookup_symbol(&static_syms, "ping", || Ok(vec![]))
+                .unwrap_err()
+                .code,
+            "ambiguous_symbol"
+        );
+
+        // Two definitions across two units stay ambiguous.
+        let two_defs = vec![
+            mk(
+                "c",
+                "api.h",
+                1,
+                "ping",
+                "ping",
+                SymbolKind::Function,
+                Visibility::Public,
+                "int ping(int x)",
+            ),
+            mk(
+                "c",
+                "prog1.c",
+                2,
+                "ping",
+                "ping",
+                SymbolKind::Function,
+                Visibility::Public,
+                "int ping(int x)",
+            ),
+            mk(
+                "c",
+                "prog2.c",
+                2,
+                "ping",
+                "ping",
+                SymbolKind::Function,
+                Visibility::Public,
+                "int ping(int x)",
+            ),
+        ];
+        assert_eq!(
+            select_lookup_symbol(&two_defs, "ping", || Ok(vec![]))
+                .unwrap_err()
+                .code,
+            "ambiguous_symbol"
+        );
+
+        // Overloads (different param types or const qualification) stay ambiguous.
+        let overload_syms = vec![
+            mk(
+                "cpp",
+                "api.hpp",
+                1,
+                "lib::ping",
+                "ping",
+                SymbolKind::Function,
+                Visibility::Public,
+                "int ping(int x)",
+            ),
+            mk(
+                "cpp",
+                "api.cpp",
+                2,
+                "lib::ping",
+                "ping",
+                SymbolKind::Function,
+                Visibility::Public,
+                "int lib::ping(double x)",
+            ),
+        ];
+        assert_eq!(
+            select_lookup_symbol(&overload_syms, "lib::ping", || Ok(vec![]))
+                .unwrap_err()
+                .code,
+            "ambiguous_symbol"
+        );
+        let const_overload = vec![
+            mk(
+                "cpp",
+                "foo.hpp",
+                1,
+                "Foo::get",
+                "get",
+                SymbolKind::Method,
+                Visibility::Public,
+                "int get() const",
+            ),
+            mk(
+                "cpp",
+                "foo.cpp",
+                2,
+                "Foo::get",
+                "get",
+                SymbolKind::Function,
+                Visibility::Public,
+                "int Foo::get()",
+            ),
+        ];
+        assert_eq!(
+            select_lookup_symbol(&const_overload, "Foo::get", || Ok(vec![]))
+                .unwrap_err()
+                .code,
+            "ambiguous_symbol"
+        );
     }
 }

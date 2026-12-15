@@ -1513,9 +1513,13 @@ int use(int unused){return ping();}
         self.assertEqual(self.impact("c", "src/mathx.c:3"), {("src/mathx.c", 6, 32)})
         self.assertEqual(self.impact("c", "src/main.c:2"), {("src/main.c", 5, 39)})
 
-        # Uncovered C unit fails closed; C++ driver in C DB fails closed.
+        # Uncovered C unit without mention succeeds with a warning; one mentioning the target fails closed.
         self.write("src/extra.c", "int extra(void) { return 0; }\n")
-        self.impact("c", "include/mathx.h:9", success=False)
+        extra_ok = self.cli("impact", "include/mathx.h:9", "--lang", "c", "--strict-provenance")
+        self.assertEqual(extra_ok["total_references"], 1)
+        self.assertTrue(any("src/extra.c" in w for w in extra_ok.get("warnings", [])))
+        self.write("src/extra.c", "int extra(void) { return rect_area(0, 0); }\n")
+        self.assertIn("src/extra.c:1", self.impact("c", "include/mathx.h:9", success=False)["message"])
         (self.root / "src/extra.c").unlink()
         bad_db = [
             {
@@ -2073,7 +2077,11 @@ namespace B { class Other { void Run() { Store.ReadAllText("file"); ReadAllText(
         self.assertEqual(self.impact("c", "fee.c:2"), expected)
         self.assertEqual(self.impact("c", "bill"), set())
         self.write("compile_commands.json", json.dumps(rows[:1]))
-        self.assertIn("main.cpp", self.impact("c", "bill", success=False)["message"])
+        # main.cpp calls fee(), so querying fee fails closed while querying bill succeeds with a warning.
+        self.assertIn("main.cpp:2", self.impact("c", "api.h:4", success=False)["message"])
+        bill_report = self.cli("impact", "bill", "--lang", "c", "--strict-provenance")
+        self.assertEqual(bill_report["total_references"], 0)
+        self.assertTrue(any("main.cpp" in w for w in bill_report.get("warnings", [])))
         self.write("compile_commands.json", json.dumps(rows))
         self.write("callbacks.h", "typedef int (*Quote)(int);\nstruct Table { int (*cost)(int); };")
         self.write(
@@ -2214,6 +2222,278 @@ int run(void) {
         sigs = self.cli("sigs")
         self.assertEqual(sigs["languages"], ["cpp"])
         self.assertFalse(sigs.get("warnings"))
+
+    def test_issue_14_csharp_implicit_imports_and_nuget_build_files(self):
+        base_csproj = (
+            '<Project Sdk="Microsoft.NET.Sdk">'
+            "<PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>"
+            "</Project>\n"
+        )
+        api_cs = (
+            "public class Api {\n"
+            "    public static int Ping() => 1;\n"
+            "#if FEATURE\n"
+            "    static int Use() => Ping();\n"
+            "#endif\n"
+            "}\n"
+        )
+        self.write("Api.csproj", base_csproj)
+        self.write("Api.cs", api_cs)
+        self.assertEqual(self.impact("csharp", "Api.Ping"), set())
+
+        # 1. Directory.Packages.props defines FEATURE (and ignores PackageVersion) + provides TargetFramework.
+        self.write(
+            "Directory.Packages.props",
+            "<Project>\n"
+            "  <PropertyGroup>\n"
+            "    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>\n"
+            "    <TargetFramework>net8.0</TargetFramework>\n"
+            "    <DefineConstants>$(DefineConstants);FEATURE</DefineConstants>\n"
+            "  </PropertyGroup>\n"
+            "  <ItemGroup><PackageVersion Include=\"Foo\" Version=\"1.0.0\" /></ItemGroup>\n"
+            "</Project>\n",
+        )
+        self.write("Api.csproj", '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup /></Project>\n')
+        self.assertEqual(self.impact("csharp", "Api.Ping"), {("Api.cs", 4, 25)})
+
+        # ImportDirectoryPackagesProps=false in Directory.Build.props disables Directory.Packages.props.
+        self.write("Api.csproj", base_csproj)
+        self.write(
+            "Directory.Build.props",
+            "<Project><PropertyGroup><ImportDirectoryPackagesProps>false</ImportDirectoryPackagesProps></PropertyGroup></Project>\n",
+        )
+        self.assertEqual(self.impact("csharp", "Api.Ping"), set())
+        (self.root / "Directory.Build.props").unlink()
+        (self.root / "Directory.Packages.props").unlink()
+
+        # 2. <Project>.csproj.user adds DefineConstants after the project body.
+        self.write(
+            "Api.csproj.user",
+            "<Project><PropertyGroup><DefineConstants>$(DefineConstants);FEATURE</DefineConstants></PropertyGroup></Project>\n",
+        )
+        self.assertEqual(self.impact("csharp", "Api.Ping"), {("Api.cs", 4, 25)})
+        (self.root / "Api.csproj.user").unlink()
+
+        # 3. Restored obj/*.nuget.g.props importing a package build/ file fails closed.
+        self.write(
+            "obj/Api.csproj.nuget.g.props",
+            "<Project><ImportGroup><Import Project=\"$(NuGetPackageRoot)flag/1.0.0/build/Flag.props\" /></ImportGroup></Project>\n",
+        )
+        err = self.impact("csharp", "Api.Ping", success=False)
+        self.assertIn("nuget.g.props", err["message"])
+        (self.root / "obj/Api.csproj.nuget.g.props").unlink()
+
+        # Restored obj/*.nuget.g.props without <Import> is allowed cleanly.
+        self.write("obj/Api.csproj.nuget.g.props", "<Project><PropertyGroup><RestoreSuccess>True</RestoreSuccess></PropertyGroup></Project>\n")
+        self.assertEqual(self.impact("csharp", "Api.Ping"), set())
+
+    def test_issue_15_csharp_unrelated_unsupported_project_skipped(self):
+        self.write(
+            "Lib/Lib.csproj",
+            '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>\n',
+        )
+        self.write("Lib/Api.cs", "public class Api { public static int Ping() => 1; static int Use() => Ping(); }\n")
+        self.write(
+            "Admin/Admin.csproj",
+            '<Project Sdk="Aspire.AppHost.Sdk/9.0.0"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>\n',
+        )
+        self.write("Admin/C.cs", "class C {}\n")
+        self.assertEqual(self.impact("csharp", "Api.Ping"), {("Lib/Api.cs", 1, 71)})
+
+        # Once Admin references Lib, it becomes relevant and fails closed on the unsupported SDK.
+        self.write(
+            "Admin/Admin.csproj",
+            '<Project Sdk="Aspire.AppHost.Sdk/9.0.0">'
+            "<PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>"
+            '<ItemGroup><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup>'
+            "</Project>\n",
+        )
+        err = self.impact("csharp", "Api.Ping", success=False)
+        self.assertIn("Aspire.AppHost.Sdk/9.0.0", err["message"])
+
+        # Malformed XML in an unrelated project still fails closed conservatively.
+        self.write("Admin/Admin.csproj", "<Project><Broken")
+        err = self.impact("csharp", "Api.Ping", success=False)
+        self.assertIn("malformed XML", err["message"])
+
+    def test_issue_16_csharp_netstandard_targets_attrs_props_and_razor_sdks(self):
+        # Multi-target netstandard2.1 + net8.0 library with AssemblyAttribute, Directory.Build.targets, and SIRIUS_CSHARP_PROPERTIES.
+        self.write(
+            "Lib/Lib.csproj",
+            '<Project Sdk="Microsoft.NET.Sdk">\n'
+            "  <PropertyGroup>\n"
+            "    <TargetFrameworks>netstandard2.1;net8.0</TargetFrameworks>\n"
+            "    <DefineConstants Condition=\"'$(CI)' == 'true'\">$(DefineConstants);CI_FLAG</DefineConstants>\n"
+            "  </PropertyGroup>\n"
+            "  <ItemGroup>\n"
+            '    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">\n'
+            "      <_Parameter1>App</_Parameter1>\n"
+            "    </AssemblyAttribute>\n"
+            "  </ItemGroup>\n"
+            "</Project>\n",
+        )
+        self.write(
+            "Lib/Api.cs",
+            "public class Api {\n"
+            "    internal static int Ping() => 1;\n"
+            "#if NETSTANDARD2_1\n"
+            "    static int StdUse() => Ping();\n"
+            "#endif\n"
+            "#if CI_FLAG\n"
+            "    static int CiUse() => Ping();\n"
+            "#endif\n"
+            "#if TARGETS_FLAG\n"
+            "    static int TargetsUse() => Ping();\n"
+            "#endif\n"
+            "}\n",
+        )
+        self.write(
+            "App/App.csproj",
+            '<Project Sdk="Microsoft.NET.Sdk">'
+            "<PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>"
+            '<ItemGroup><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup>'
+            "</Project>\n",
+        )
+        self.write("App/Use.cs", "public class Use { public int Go() => Api.Ping(); }\n")
+        self.write(
+            "Directory.Build.targets",
+            "<Project><PropertyGroup><DefineConstants>$(DefineConstants);TARGETS_FLAG</DefineConstants></PropertyGroup></Project>\n",
+        )
+
+        # Without SIRIUS_CSHARP_PROPERTIES, Condition="'$(CI)' == 'true'" fails closed.
+        self.assertIn("unsupported MSBuild condition", self.impact("csharp", "Api.Ping", success=False)["message"])
+
+        # With SIRIUS_CSHARP_PROPERTIES=CI=true, all four call sites resolve cleanly across netstandard2.1 + net8.0.
+        self.env["SIRIUS_CSHARP_PROPERTIES"] = "CI=true"
+        try:
+            self.assertEqual(
+                self.impact("csharp", "Api.Ping"),
+                {("Lib/Api.cs", 4, 28), ("Lib/Api.cs", 7, 27), ("Lib/Api.cs", 10, 32), ("App/Use.cs", 1, 43)},
+            )
+            # Directory.Build.targets with <Target> still fails closed.
+            self.write("Directory.Build.targets", '<Project><Target Name="Run" /></Project>\n')
+            self.assertIn("Target", self.impact("csharp", "Api.Ping", success=False)["message"])
+        finally:
+            self.env.pop("SIRIUS_CSHARP_PROPERTIES", None)
+
+        # Razor SDK accepts .razor files that don't mention the target and fails closed if they do.
+        (self.root / "Directory.Build.targets").unlink()
+        self.write(
+            "Ui/Ui.csproj",
+            '<Project Sdk="Microsoft.NET.Sdk.Razor">'
+            "<PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>"
+            "</Project>\n",
+        )
+        self.write("Ui/Helper.cs", "public class Helper { public static int Render() => 1; }\n")
+        self.write("Ui/Page.razor", "<div>Hello</div>\n")
+        self.assertEqual(self.impact("csharp", "Helper.Render"), set())
+        self.write("Ui/Page.razor", "<div>@Helper.Render()</div>\n")
+        self.assertIn("Ui/Page.razor:1", self.impact("csharp", "Helper.Render", success=False)["message"])
+
+    def test_issue_17_c_cpp_hardening_target_and_include_flags(self):
+        self.write("forced.h", "#define USE_PING 1\n")
+        self.write("api.h", "int ping(int x);\n")
+        self.write("api.c", '#include "api.h"\nint ping(int x) { return x; }\n')
+        self.write(
+            "main.c",
+            '#include "api.h"\n'
+            "int main(void) {\n"
+            "#ifdef USE_PING\n"
+            "    return ping(1);\n"
+            "#else\n"
+            "    return 0;\n"
+            "#endif\n"
+            "}\n",
+        )
+        flags = [
+            "cc",
+            "-std=gnu11",
+            "-fstack-protector-strong",
+            "-fstack-clash-protection",
+            "-fcf-protection=full",
+            "-fno-plt",
+            "-fno-strict-aliasing",
+            "-fno-common",
+            "-fwrapv",
+            "-fsanitize-address-use-after-scope",
+            "-march=native",
+            "-m64",
+            "-ffast-math",
+            "-fexceptions",
+            "-fsigned-char",
+            "-fms-extensions",
+            "-include",
+            "forced.h",
+            "-c",
+        ]
+        rows = [
+            {"directory": str(self.root), "file": f, "arguments": [*flags, f]}
+            for f in ("api.c", "main.c")
+        ]
+        self.write("compile_commands.json", json.dumps(rows))
+        self.assertEqual(self.impact("c", "api.h:1"), {("main.c", 4, 12)})
+
+        # -include outside workspace fails closed.
+        rows[0]["arguments"] = ["cc", "-include", "/etc/hosts", "-c", "api.c"]
+        self.write("compile_commands.json", json.dumps(rows))
+        self.assertIn("outside workspace", self.impact("c", "api.h:1", success=False)["message"])
+
+    def test_issue_18_c_cpp_uncompiled_sources_selective_fail_closed(self):
+        self.write("api.h", "int ping(int x);\n")
+        self.write("api.c", '#include "api.h"\nint ping(int x) { return x; }\n')
+        self.write("main.c", '#include "api.h"\nint main(void) { return ping(1); }\n')
+        self.write("fuzzing/afl.c", "int fuzz(void) { return 42; }\n")
+        rows = [
+            {"directory": str(self.root), "file": f, "arguments": ["cc", "-c", f]}
+            for f in ("api.c", "main.c")
+        ]
+        self.write("compile_commands.json", json.dumps(rows))
+
+        report = self.cli("impact", "api.h:1", "--lang", "c", "--strict-provenance")
+        self.assertEqual(report["provenance"], "compiler_verified")
+        self.assertEqual({(r["file"], r["line"], r["column"]) for r in report["references"]}, {("main.c", 2, 25)})
+        self.assertTrue(any("fuzzing/afl.c" in w for w in report.get("warnings", [])))
+
+        # Mentioning ping fails closed with file:line.
+        self.write("fuzzing/afl.c", '#include "../api.h"\nint fuzz(void) { return ping(2); }\n')
+        self.assertIn("fuzzing/afl.c:2", self.impact("c", "api.h:1", success=False)["message"])
+
+        # Token pasting (##) in uncompiled source fails closed.
+        self.write("fuzzing/afl.c", "#define CALL(a, b) a##b(2)\nint fuzz(void) { return CALL(pi, ng); }\n")
+        self.assertIn("token pasting", self.impact("c", "api.h:1", success=False)["message"])
+
+        # Including an uncompiled .c file fails closed.
+        self.write("fuzzing/afl.c", '#include "other.c"\nint fuzz(void) { return 0; }\n')
+        self.assertIn("includes source", self.impact("c", "api.h:1", success=False)["message"])
+
+    def test_issue_19_c_cpp_header_decl_and_unit_def_lookup(self):
+        # C: plain name lookup collapses matching header decl + source def to header anchor.
+        self.write("api.h", "int ping(int x);\n")
+        self.write("api.c", '#include "api.h"\nint ping(int x) { return x; }\n')
+        self.write("main.c", '#include "api.h"\nint main(void) { return ping(1); }\n')
+        rows = [
+            {"directory": str(self.root), "file": f, "arguments": ["cc", "-c", f]}
+            for f in ("api.c", "main.c")
+        ]
+        self.write("compile_commands.json", json.dumps(rows))
+        self.assertEqual(self.impact("c", "ping"), {("main.c", 2, 25)})
+
+        # Two static functions remain ambiguous.
+        self.write("a.c", "static int local_fn(int x) { return x; }\n")
+        self.write("b.c", "static int local_fn(int x) { return x + 1; }\n")
+        amb = self.cli("impact", "local_fn", "--lang", "c", "--strict-provenance", success=False)
+        self.assertEqual(amb["code"], "ambiguous_symbol")
+
+        # C++: qualified name collapses matching header decl + source def to header anchor.
+        self.write("lib.hpp", "namespace lib { int greet(int x); }\n")
+        self.write("lib.cpp", '#include "lib.hpp"\nint lib::greet(int val) { return val; }\n')
+        self.write("use.cpp", '#include "lib.hpp"\nint run() { return lib::greet(7); }\n')
+        cpp_rows = [
+            {"directory": str(self.root), "file": f, "arguments": ["c++", "-std=c++17", "-c", f]}
+            for f in ("lib.cpp", "use.cpp")
+        ]
+        self.write("compile_commands.json", json.dumps(cpp_rows))
+        self.assertEqual(self.impact("cpp", "lib::greet"), {("use.cpp", 2, 25)})
 
 
 if __name__ == "__main__":

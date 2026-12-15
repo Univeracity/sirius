@@ -2,17 +2,25 @@
 
 All notable changes to Sirius are documented in this file.
 
-## [0.5.0] - 2026-12-15
+## [0.5.1] - 2026-12-15
 
 ### Added
-- **C# adapter preview (`pip install sirius-csharp`)** with signatures, lookup, trust, holes and Roslyn-backed impact for supported SDK projects. Select Debug or Release and query references across target frameworks. Impact includes calls made by constructs such as `foreach`, `await` and `using`, and returns `workspace_unresolved` when a Razor file may use the target.
+- **C# adapter preview (`pip install sirius-csharp`)** with signatures, lookup, trust, holes and Roslyn-backed impact for supported SDK projects. Select Debug or Release, query references across target frameworks (including `netstandard2.0` and `netstandard2.1` alongside `net8.0+`, `#16`), evaluate `Directory.Build.props`, `Directory.Packages.props`, `<Project>.csproj.user`, property-only `Directory.Build.targets`, `<AssemblyAttribute>` items, `Microsoft.NET.Sdk.Razor` / `Microsoft.NET.Sdk.BlazorWebAssembly`, and opt-in MSBuild condition properties via `SIRIUS_CSHARP_PROPERTIES`. Impact includes calls made by constructs such as `foreach`, `await` and `using`, and returns `workspace_unresolved` when a Razor file may use the target.
 - **C adapter preview (`pip install sirius-c`)** with signatures, lookup and libclang-backed impact. C and C++ share the compilation database and can follow references across mixed-language translation units.
 - **Linux ARM64** build and test jobs for the GNU target. Linux bundle checks verify the architecture and version of the CLI, MCP server and Go helper and run a Go signature query.
 
 ### Changed
 - Adapters can declare `activate_extensions` to distinguish language-specific sources from shared headers. C and C++ can both read `.h` files without activating both adapters in a single-language project.
 - C and C++ now track filenames for optional includes separately from the 4,096-file content limit. Build products no longer consume source slots unless Clang includes them.
+- **C/C++ lookup header/definition collapsing (`#19`):** Plain-name and qualified-name lookups for a C or C++ function with one matching header declaration and one non-`static` source definition now resolve to the header anchor instead of returning `ambiguous_symbol`, while keeping `static` functions, multi-definition programs, and overloads ambiguous.
+- **C/C++ compile flags & uncompiled sources (`#17`, `#18`):** `compile_commands.json` parsing now accepts common hardening, target-feature, sanitizer, and `-include`/`-imacros` flags (still failing closed on workspace-escaping paths), and uncompiled translation units outside `compile_commands.json` only fail closed when they mention the target identifier, use token pasting (`##`), or `#include` uncompiled sources/unstaged files (emitting a warning otherwise).
+- **C# conservative relevance pre-scan (`#15`):** Unrelated unsupported `.csproj` projects that cannot reference the target assembly no longer block queries against healthy projects in the same solution.
 - Package versions, companion pins, source copies and legal notices are checked together before the release workflow builds or publishes anything.
+- macOS ARM64 (`aarch64-apple-darwin`) release archives cross-compile on Intel macOS runners with explicit Mach-O architecture checks.
+
+### Fixed
+- **C# implicit SDK imports soundness (`#14`):** C# `impact` now evaluates `Directory.Packages.props` (honoring `ImportDirectoryPackagesProps=false` and ignoring `PackageVersion`) and `<Project>.csproj.user`, fails closed when restored `obj/<Project>.csproj.nuget.g.{props,targets}` imports NuGet package build props/targets, and warns when `<PackageReference>` projects are analyzed without restored `obj/*.nuget.g.props`.
+- `sirius-csharp-build-index` suppresses `CS1701`/`CS1702` assembly-version unification warnings under `-warnaserror+` so building the Roslyn helper succeeds on .NET 11 SDKs whose bundled Roslyn assemblies target `System.Runtime` 10.0.
 
 ## [0.4.3] - 2026-12-12
 

@@ -18,7 +18,13 @@ from . import __version__
 SOURCE = (".cs",)
 RAZOR = (".cshtml", ".razor")
 EXTRA_SKIP = ("bin", "obj")
-TRUST_CONFIG_FILES = ("Directory.Build.props", "Directory.Build.targets", "nuget.config", "NuGet.Config")
+TRUST_CONFIG_FILES = (
+    "Directory.Build.props",
+    "Directory.Build.targets",
+    "Directory.Packages.props",
+    "nuget.config",
+    "NuGet.Config",
+)
 HOLE_COMMENT = re.compile(r"(?://|/\*)\s*(?:(sirius:hole)|(TODO|FIXME|HACK)\b)(.*)")
 
 SDK_IMPLICIT_USINGS = {
@@ -49,6 +55,34 @@ SDK_IMPLICIT_USINGS = {
         "Microsoft.Extensions.Hosting",
         "Microsoft.Extensions.Logging",
     ],
+    "Microsoft.NET.Sdk.Razor": [
+        "System",
+        "System.Collections.Generic",
+        "System.IO",
+        "System.Linq",
+        "System.Net.Http",
+        "System.Net.Http.Json",
+        "System.Threading",
+        "System.Threading.Tasks",
+        "Microsoft.AspNetCore.Builder",
+        "Microsoft.AspNetCore.Hosting",
+        "Microsoft.AspNetCore.Http",
+        "Microsoft.AspNetCore.Routing",
+        "Microsoft.Extensions.Configuration",
+        "Microsoft.Extensions.DependencyInjection",
+        "Microsoft.Extensions.Hosting",
+        "Microsoft.Extensions.Logging",
+    ],
+    "Microsoft.NET.Sdk.BlazorWebAssembly": [
+        "System",
+        "System.Collections.Generic",
+        "System.IO",
+        "System.Linq",
+        "System.Net.Http",
+        "System.Net.Http.Json",
+        "System.Threading",
+        "System.Threading.Tasks",
+    ],
     "Microsoft.NET.Sdk.Worker": [
         "System",
         "System.Collections.Generic",
@@ -62,6 +96,11 @@ SDK_IMPLICIT_USINGS = {
         "Microsoft.Extensions.Hosting",
         "Microsoft.Extensions.Logging",
     ],
+}
+RAZOR_SDKS = {
+    "Microsoft.NET.Sdk.Web",
+    "Microsoft.NET.Sdk.Razor",
+    "Microsoft.NET.Sdk.BlazorWebAssembly",
 }
 
 FFI_ATTRIBUTES = {"DllImport", "DllImportAttribute", "LibraryImport", "LibraryImportAttribute"}
@@ -853,20 +892,52 @@ def _locate_dotnet_root():
     raise ValueError("could not locate .NET SDK root directory; set SIRIUS_DOTNET_ROOT")
 
 
-def _reference_pack(dotnet_root, name, tfm):
+def _parse_tfm(tfm):
+    cleaned = tfm.strip()
+    m = re.fullmatch(r"net(\d+)\.0", cleaned.lower())
+    if m:
+        major = int(m.group(1))
+        if major >= 8 and cleaned == f"net{major}.0":
+            return "net", major, 0, f"{major + 4}.0"
+    if cleaned == "netstandard2.1":
+        return "netstandard", 2, 1, "8.0"
+    if cleaned == "netstandard2.0":
+        return "netstandard", 2, 0, "7.3"
+    raise ValueError(
+        f"unsupported TargetFramework '{tfm}' (supported: net8.0+, netstandard2.0, netstandard2.1)"
+    )
+
+
+def _tfm_rank(tfm):
+    family, major, minor, _ = _parse_tfm(tfm)
+    return (2 if family == "net" else 1), major, minor
+
+
+def _tfm_compatible(dep_tfm, consumer_tfm):
+    dep_family, dep_major, dep_minor, _ = _parse_tfm(dep_tfm)
+    con_family, con_major, con_minor, _ = _parse_tfm(consumer_tfm)
+    if con_family == "net":
+        return dep_family == "netstandard" or (dep_family == "net" and dep_major <= con_major)
+    return dep_family == "netstandard" and (dep_major, dep_minor) <= (con_major, con_minor)
+
+
+def _reference_pack(dotnet_root, name, tfm, *, required=True):
     """Return the newest installed reference assemblies of a shared framework."""
-    major = tfm[3:-2]
+    family, major, minor, _ = _parse_tfm(tfm)
+    prefix = f"{major}.{minor}" if family == "netstandard" else f"{major}."
     packs_root = dotnet_root / "packs"
     packs = sorted(
-        (p / "ref" / tfm for p in (packs_root / name).glob(f"{major}.*") if (p / "ref" / tfm).is_dir()),
+        (p / "ref" / tfm for p in (packs_root / name).glob(f"{prefix}*") if (p / "ref" / tfm).is_dir()),
         key=lambda p: _version_key(p.parents[1].name),
     )
     if not packs:
-        raise ValueError(f"missing {name} pack for {tfm} under {packs_root}")
+        if required:
+            raise ValueError(f"missing {name} pack for {tfm} under {packs_root}")
+        return None
     return packs[-1]
 
 
-def _select_sdk_and_ref_packs(dotnet_root, tfm):
+def _select_sdk_and_ref_packs(dotnet_root, tfm, operator_ref_mount=None):
     sdk_dir = dotnet_root / "sdk"
     sdks = sorted(
         (p for p in sdk_dir.iterdir() if p.is_dir() and (p / "Roslyn" / "bincore" / "csc.dll").is_file()),
@@ -876,20 +947,37 @@ def _select_sdk_and_ref_packs(dotnet_root, tfm):
         raise ValueError(f"no .NET SDK with Roslyn found under {sdk_dir}")
     chosen_sdk = sdks[-1]
 
-    m = re.fullmatch(r"net(\d+)\.0", tfm.strip().lower())
-    if not m:
-        raise ValueError(f"unsupported TargetFramework '{tfm}' (supported: net8.0, net9.0, net10.0, ...)")
-    major = int(m.group(1))
-    if major < 8 or tfm != f"net{major}.0":
-        raise ValueError(f"unsupported TargetFramework: {tfm}")
+    family, major, minor, _ = _parse_tfm(tfm)
+    if family == "net":
+        ref_dirs = [_reference_pack(dotnet_root, "Microsoft.NETCore.App.Ref", tfm)]
+        defines = ["NET", f"NET{major}_0"]
+        for ver in range(5, major + 1):
+            defines.append(f"NET{ver}_0_OR_GREATER")
+        defines.append("NETCOREAPP")
+        defines.extend(
+            f"NETCOREAPP{v}_OR_GREATER" for v in ("1_0", "1_1", "2_0", "2_1", "2_2", "3_0", "3_1")
+        )
+        return chosen_sdk, ref_dirs, defines
 
-    ref_dirs = [_reference_pack(dotnet_root, "Microsoft.NETCore.App.Ref", tfm)]
+    pack = _reference_pack(dotnet_root, "NETStandard.Library.Ref", tfm, required=False)
+    if pack is not None:
+        ref_dirs = [pack]
+    elif tfm == "netstandard2.0" and operator_ref_mount:
+        # netstandard2.0 reference assemblies (e.g. netstandard.dll) come from operator-supplied refs.
+        ref_dirs = []
+    elif tfm == "netstandard2.0":
+        raise ValueError(
+            "netstandard2.0 requires reference assemblies via SIRIUS_CSHARP_REF_DIR "
+            "(no NETStandard.Library.Ref 2.0 pack installed)"
+        )
+    else:
+        raise ValueError(f"missing NETStandard.Library.Ref pack for {tfm} under {dotnet_root / 'packs'}")
 
-    defines = ["NET", f"NET{major}_0"]
-    for ver in range(5, major + 1):
-        defines.append(f"NET{ver}_0_OR_GREATER")
-    defines.append("NETCOREAPP")
-    defines.extend(f"NETCOREAPP{v}_OR_GREATER" for v in ("1_0", "1_1", "2_0", "2_1", "2_2", "3_0", "3_1"))
+    defines = ["NETSTANDARD", f"NETSTANDARD{major}_{minor}"]
+    versions = ["1_0", "1_1", "1_2", "1_3", "1_4", "1_5", "1_6", "2_0"]
+    if (major, minor) >= (2, 1):
+        versions.append("2_1")
+    defines.extend(f"NETSTANDARD{v}_OR_GREATER" for v in versions)
     return chosen_sdk, ref_dirs, defines
 
 
@@ -926,6 +1014,10 @@ _METADATA_PROPERTIES = {
     "ContinuousIntegrationBuild",
     "RestorePackagesWithLockFile",
     "RestoreLockedMode",
+    "ManagePackageVersionsCentrally",
+    "CentralPackageTransitivePinningEnabled",
+    "CentralPackageFloatingVersionsEnabled",
+    "CentralPackageVersionOverrideEnabled",
 }
 
 
@@ -936,6 +1028,31 @@ _IGNORED_METADATA = {
     "ProjectReference": {"ReferenceOutputAssembly"},
 }
 _ASSEMBLY_NAME = re.compile(r"\$\((?:AssemblyName|MSBuildProjectName)\)")
+_ASSEMBLY_ATTR_PARAM = re.compile(r"^_Parameter([1-9]\d*)(_IsLiteral)?$")
+
+
+def _parse_operator_properties():
+    raw = os.environ.get("SIRIUS_CSHARP_PROPERTIES", "").strip()
+    if not raw:
+        return {}
+    out = {}
+    for entry in raw.split(";"):
+        entry = entry.strip()
+        if not entry:
+            continue
+        if "=" not in entry:
+            raise ValueError(f"invalid SIRIUS_CSHARP_PROPERTIES entry (expected Key=Value): {entry}")
+        key, value = entry.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if not re.fullmatch(r"[A-Za-z_]\w*", key):
+            raise ValueError(f"invalid SIRIUS_CSHARP_PROPERTIES key: {key}")
+        if key in ("Configuration", "TargetFramework"):
+            raise ValueError(f"SIRIUS_CSHARP_PROPERTIES cannot override {key}")
+        if any(x in value for x in ("$(", "@(", "%(")) or re.search(r"%[\da-fA-F]{2}", value):
+            raise ValueError(f"unsupported MSBuild expansion in SIRIUS_CSHARP_PROPERTIES for {key}")
+        out[key] = value
+    return out
 
 
 def _compiler_nodes(group, tag):
@@ -972,51 +1089,60 @@ def _compiler_nodes(group, tag):
     return nodes
 
 
-def _project_values(layers, configuration, framework=""):
+def _project_values(layers, configuration, framework="", operator_props=None):
     """Evaluate a small, explicit SDK subset in import order. Never invoke MSBuild."""
-    props = {"Configuration": configuration, "TargetFramework": framework}
+    op_props = operator_props or {}
+    props = dict(op_props)
+    props["Configuration"] = configuration
+    props["TargetFramework"] = framework
+    allowed_cond_keys = {"TargetFramework", "Configuration"} | set(op_props)
     groups = []
 
-    def enabled(node):
+    def enabled(node, rel):
         condition = node.get("Condition", "").strip()
         if any(attr.lower() == "condition" and attr != "Condition" for attr in node.attrib):
             raise ValueError(f"unsupported spelling of Condition in {rel}")
         if not condition:
             return True
         match = re.fullmatch(
-            r"""['"]\$\((TargetFramework|Configuration)\)['"]\s*(==|!=)\s*['"]([\w.-]*)['"]""",
+            r"""['"]\$\(([A-Za-z_]\w*)\)['"]\s*(==|!=)\s*['"]([\w.-]*)['"]""",
             condition,
         )
-        if not match:
+        if not match or match.group(1) not in allowed_cond_keys:
             raise ValueError(f"unsupported MSBuild condition in {rel}: {condition}")
         key, op, value = match.groups()
-        return (props[key].casefold() == value.casefold()) == (op == "==")
+        return (props.get(key, "").casefold() == value.casefold()) == (op == "==")
 
-    def literal(value):
+    def literal(value, rel):
         if any(x in value for x in ("$(", "@(", "%(")) or re.search(r"%[\da-fA-F]{2}", value):
             raise ValueError(f"unsupported MSBuild expansion in {rel}: {value}")
         return value
 
-    for rel, root in layers:
-        if rel.endswith(".csproj"):
-            # The SDK defaults are imported after Directory.Build.props but before
-            # the project body. A subsequent DefineConstants assignment can replace TRACE.
+    for layer in layers:
+        rel, root = layer[0], layer[1]
+        kind = layer[2] if len(layer) > 2 else ("csproj" if rel.endswith(".csproj") else "props")
+        if kind == "csproj":
+            # The SDK defaults are imported after Directory.Build.props / Directory.Packages.props
+            # and before the project body. A subsequent DefineConstants assignment can replace TRACE.
             props["DefineConstants"] = props.get("DefineConstants", "") + ";TRACE"
         for group in root:
             tag = _strip_ns(group.tag)
-            if tag not in ("PropertyGroup", "ItemGroup"):
+            if kind == "build_targets":
+                if tag != "PropertyGroup":
+                    raise ValueError(f"unsupported MSBuild <{tag}> element in {rel}")
+            elif tag not in ("PropertyGroup", "ItemGroup"):
                 raise ValueError(f"unsupported MSBuild <{tag}> element in {rel}")
             nodes = _compiler_nodes(group, tag)
             if not nodes:
                 continue
             if tag == "ItemGroup":
-                groups.append((rel, group, nodes))
+                groups.append((rel, kind, group, nodes))
                 continue
-            if not enabled(group):
+            if not enabled(group, rel):
                 continue
             for node in nodes:
                 key = _strip_ns(node.tag)
-                if not enabled(node):
+                if not enabled(node, rel):
                     continue
                 if len(node):
                     raise ValueError(f"unsupported nested MSBuild property <{key}> in {rel}")
@@ -1027,7 +1153,13 @@ def _project_values(layers, configuration, framework=""):
                     "DefaultItemExcludes",
                     "DefaultExcludesInProjectFolder",
                     "DirectoryBuildPropsPath",
+                    "DirectoryBuildTargetsPath",
+                    "DirectoryPackagesPropsPath",
                     "ImportDirectoryBuildProps",
+                    "ImportDirectoryBuildTargets",
+                    "BaseIntermediateOutputPath",
+                    "IntermediateOutputPath",
+                    "MSBuildProjectExtensionsPath",
                     "TargetFrameworkIdentifier",
                     "TargetFrameworkVersion",
                     "ImplicitConfigurationDefine",
@@ -1037,25 +1169,34 @@ def _project_values(layers, configuration, framework=""):
                 ):
                     raise ValueError(f"unsupported MSBuild property <{key}> in {rel}")
                 value = (node.text or "").strip()
+                if key == "ImportDirectoryPackagesProps":
+                    if value.lower() not in ("true", "false"):
+                        raise ValueError(f"unsupported ImportDirectoryPackagesProps value in {rel}: {value}")
+                    props[key] = value.lower()
+                    continue
                 if key == "DefineConstants":
                     value = value.replace("$(DefineConstants)", props.get(key, ""))
                 if key == "TargetFramework" and framework and value != framework:
                     raise ValueError(f"conflicting TargetFramework in {rel}")
-                props[key] = literal(value)
+                props[key] = literal(value, rel)
 
     # MSBuild evaluates items after the property pass. An ItemGroup can legally
     # appear before the TargetFramework assignment it tests.
     items = []
-    for rel, group, nodes in groups:
-        if not enabled(group):
+    for rel, kind, group, nodes in groups:
+        if not enabled(group, rel):
             continue
         for node in nodes:
             key = _strip_ns(node.tag)
             if key in ("None", "Content", "EmbeddedResource", "Folder"):
-                enabled(node)
+                enabled(node, rel)
                 continue
+            if kind == "packages_props" and key == "PackageVersion":
+                continue
+            if key == "GlobalPackageReference":
+                key = "PackageReference"
             try:
-                if not enabled(node):
+                if not enabled(node, rel):
                     continue
             except ValueError:
                 # Operator-supplied DLLs replace package selection, so an unknown condition
@@ -1070,8 +1211,13 @@ def _project_values(layers, configuration, framework=""):
                 "Reference",
                 "FrameworkReference",
                 "InternalsVisibleTo",
+                "AssemblyAttribute",
             ):
                 raise ValueError(f"unsupported MSBuild item <{key}> in {rel}")
+            if key == "AssemblyAttribute":
+                attr_spec = _parse_assembly_attribute(node, rel, enabled, literal)
+                items.append((key, attr_spec))
+                continue
             if key != "PackageReference" and (
                 len(node)
                 or node.get("ReferenceOutputAssembly", "false").lower() not in ("true", "false")
@@ -1083,16 +1229,16 @@ def _project_values(layers, configuration, framework=""):
                     if key == "InternalsVisibleTo":
                         # The assembly name is substituted once every property is known.
                         value = _ASSEMBLY_NAME.sub("", value)
-                    literal(value)
+                    literal(value, rel)
             # PackageReference can spell Version and other metadata as child
             # elements. Apply the same checks as for the attribute spelling.
             if key == "PackageReference":
                 for child in node:
-                    if not enabled(child):
+                    if not enabled(child, rel):
                         continue
                     if len(child) or set(child.attrib) - {"Condition"}:
                         raise ValueError(f"unsupported <PackageReference> metadata in {rel}")
-                    literal(child.text or "")
+                    literal(child.text or "", rel)
             items.append((key, node))
     return props, items
 
@@ -1224,47 +1370,374 @@ def _check_razor(files, web_projects, all_projects, name):
             raise ValueError(f"{rel}:{line} mentions '{name}'; Razor files are not analyzed for C# impact")
 
 
-def _build_project_plan(files, dotnet_root, operator_ref_mount, target_file, target_name):
+def _nearest_file(csproj, filename, files):
+    for parent in Path(csproj).parents:
+        rel = (parent / filename).as_posix()
+        if rel in files:
+            return rel
+    return None
+
+
+def _parse_assembly_attribute(node, rel, enabled, literal):
+    inc = node.get("Include", "").strip()
+    if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", inc):
+        raise ValueError(f"unsupported <AssemblyAttribute> type '{inc}' in {rel}")
+    params = {}
+    literals = {}
+
+    def record(key, value):
+        m = _ASSEMBLY_ATTR_PARAM.fullmatch(key)
+        if not m:
+            raise ValueError(f"unsupported <AssemblyAttribute> metadata in {rel}")
+        value = literal(value, rel)
+        idx = int(m.group(1))
+        if m.group(2):
+            val = value.strip().lower()
+            if val not in ("true", "false"):
+                raise ValueError(f"unsupported <AssemblyAttribute> {key} value in {rel}: {value}")
+            if idx in literals:
+                raise ValueError(f"duplicate <AssemblyAttribute> {key} in {rel}")
+            literals[idx] = val == "true"
+        else:
+            if idx in params:
+                raise ValueError(f"duplicate <AssemblyAttribute> {key} in {rel}")
+            params[idx] = value
+
+    for attr, value in node.attrib.items():
+        if attr in ("Condition", "Include"):
+            continue
+        record(attr, value)
+    for child in node:
+        if not enabled(child, rel):
+            continue
+        if len(child) or set(child.attrib) - {"Condition"}:
+            raise ValueError(f"unsupported <AssemblyAttribute> metadata in {rel}")
+        record(_strip_ns(child.tag), child.text or "")
+
+    indices = sorted(params)
+    if indices and indices != list(range(1, len(indices) + 1)):
+        raise ValueError(f"non-contiguous <AssemblyAttribute> parameters in {rel}")
+    if any(idx not in params for idx in literals):
+        raise ValueError(f"<AssemblyAttribute> _IsLiteral without matching parameter in {rel}")
+    return {
+        "type": inc,
+        "params": [{"value": params[i], "is_literal": literals.get(i, False)} for i in indices],
+    }
+
+
+def _check_nuget_generated_files(root_dir, csproj, has_packages, warnings):
+    """Fail closed if restored NuGet props/targets import package build files; warn if unrestored."""
+    root_path = Path(root_dir).resolve()
+    rel_parent = Path(csproj).parent
+    cur = root_path
+    parts = list(rel_parent.parts) if rel_parent != Path(".") else []
+    for part in parts + ["obj"]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"symlinked intermediate directory while checking NuGet files for {csproj}")
+        if not cur.is_dir():
+            if has_packages:
+                warnings.append(
+                    f"{csproj} declares <PackageReference> without restored obj/{Path(csproj).name}.nuget.g.props; "
+                    "package build props/targets were not verified"
+                )
+            return
+
+    found_any = False
+    for suffix in (".nuget.g.props", ".nuget.g.targets"):
+        fname = Path(csproj).name + suffix
+        fpath = cur / fname
+        rel_display = (rel_parent / "obj" / fname).as_posix()
+        if fpath.is_symlink():
+            raise ValueError(f"symlinked NuGet generated file: {rel_display}")
+        if not fpath.is_file():
+            continue
+        found_any = True
+        try:
+            st = fpath.stat()
+            if st.st_size > MAX_FILE_BYTES:
+                raise ValueError(f"NuGet generated file too large to inspect: {rel_display}")
+            raw = fpath.read_text(encoding="utf-8")
+        except OSError as err:
+            raise ValueError(f"cannot read NuGet generated file {rel_display}: {err}") from err
+        xml_root = _project_xml(rel_display, raw)
+        for el in xml_root.iter():
+            if _strip_ns(el.tag) == "Import":
+                imported = el.get("Project", "").strip()
+                raise ValueError(
+                    f"{csproj} imports NuGet package build file via {rel_display}: {imported or '(unknown)'}"
+                )
+    if has_packages and not found_any:
+        warnings.append(
+            f"{csproj} declares <PackageReference> without restored obj/{Path(csproj).name}.nuget.g.props; "
+            "package build props/targets were not verified"
+        )
+
+
+def _conservative_eval_set(files, csproj_paths, cs_files, target_file):
+    """Conservatively determine which projects must be strictly evaluated before full planning.
+
+    Scans raw XML ignoring MSBuild conditions so an unrelated unsupported project cannot
+    block queries about code it cannot reference, while any project that could own or
+    reference the target (or has unparseable XML) stays in the strict evaluation set.
+    """
+    csproj_set = set(csproj_paths)
+    scan = {}
+    for csproj in csproj_paths:
+        parent = Path(csproj).parent
+        prefix = "" if parent == Path(".") else parent.as_posix() + "/"
+        local = {p[len(prefix) :]: p for p in cs_files if p.startswith(prefix)}
+        layer_files = [csproj]
+        for extra in (
+            _nearest_file(csproj, "Directory.Build.props", files),
+            _nearest_file(csproj, "Directory.Packages.props", files),
+            f"{csproj}.user" if f"{csproj}.user" in files else None,
+            _nearest_file(csproj, "Directory.Build.targets", files),
+        ):
+            if extra:
+                layer_files.append(extra)
+
+        uncertain = False
+        roots = []
+        for rel in layer_files:
+            try:
+                roots.append(_project_xml(rel, files[rel]))
+            except ValueError:
+                uncertain = True
+                break
+
+        if uncertain:
+            scan[csproj] = {
+                "uncertain": True,
+                "owned_cs": set(cs_files),
+                "covered_cs": set(),
+                "ref_paths": set(csproj_paths),
+                "packages": set(),
+                "package_ids": {Path(csproj).stem},
+                "refs_all": True,
+                "id_wildcard": True,
+            }
+            continue
+
+        defaults_disabled = False
+        ref_paths = set()
+        packages = set()
+        package_ids = {Path(csproj).stem}
+        owned_cs = set(local.values())
+        covered_inc = set()
+        covered_rem = set()
+        has_dynamic_compile = False
+        refs_all = False
+        id_wildcard = False
+
+        for xml_root in roots:
+            for group in xml_root:
+                gtag = _strip_ns(group.tag)
+                group_cond = bool(group.get("Condition", "").strip())
+                if gtag == "PropertyGroup":
+                    for node in group:
+                        key = _strip_ns(node.tag)
+                        val = (node.text or "").strip()
+                        node_cond = group_cond or bool(node.get("Condition", "").strip())
+                        if key in ("EnableDefaultItems", "EnableDefaultCompileItems"):
+                            if not node_cond and val.lower() == "false":
+                                defaults_disabled = True
+                        elif key in ("AssemblyName", "PackageId") and val:
+                            if "$(" in val or "@(" in val:
+                                id_wildcard = True
+                            else:
+                                package_ids.add(val)
+                elif gtag == "ItemGroup":
+                    for node in group:
+                        key = _strip_ns(node.tag)
+                        node_cond = group_cond or bool(node.get("Condition", "").strip())
+                        inc = node.get("Include", "").strip()
+                        rem = node.get("Remove", "").strip()
+                        if key == "ProjectReference":
+                            if not inc or "$(" in inc or "@(" in inc:
+                                refs_all = True
+                            else:
+                                for part in inc.split(";"):
+                                    part = part.strip()
+                                    if not part:
+                                        continue
+                                    resolved = relative_target(csproj, part.replace("\\", "/"))
+                                    if resolved in csproj_set:
+                                        ref_paths.add(resolved)
+                                    else:
+                                        refs_all = True
+                        elif key in ("PackageReference", "GlobalPackageReference"):
+                            raw_pkgs = inc or node.get("Update", "").strip()
+                            if "$(" in raw_pkgs or "@(" in raw_pkgs:
+                                refs_all = True
+                            else:
+                                for pkg in raw_pkgs.split(";"):
+                                    pkg = pkg.strip()
+                                    if pkg:
+                                        packages.add(pkg)
+                        elif key == "Compile":
+                            if inc:
+                                if "$(" in inc or "@(" in inc:
+                                    has_dynamic_compile = True
+                                else:
+                                    for pat in inc.replace("\\", "/").split(";"):
+                                        pat = pat.strip()
+                                        if not pat:
+                                            continue
+                                        if "*" in pat or "?" in pat:
+                                            if ".." in pat.split("/") or pat.startswith("/"):
+                                                has_dynamic_compile = True
+                                            else:
+                                                rx = _csproj_glob_regex(pat)
+                                                matches = {p for k, p in local.items() if rx.match(k)}
+                                                owned_cs.update(matches)
+                                                if not node_cond:
+                                                    covered_inc.update(matches)
+                                        else:
+                                            path = relative_target(csproj, pat)
+                                            if path:
+                                                owned_cs.add(path)
+                                                if not node_cond:
+                                                    covered_inc.add(path)
+                            if rem and not node_cond and "$(" not in rem and "@(" not in rem:
+                                for pat in rem.replace("\\", "/").split(";"):
+                                    pat = pat.strip()
+                                    if not pat:
+                                        continue
+                                    if "*" in pat or "?" in pat:
+                                        if ".." not in pat.split("/") and not pat.startswith("/"):
+                                            rx = _csproj_glob_regex(pat)
+                                            covered_rem.update(p for k, p in local.items() if rx.match(k))
+                                    else:
+                                        path = relative_target(csproj, pat)
+                                        if path:
+                                            covered_rem.add(path)
+                elif gtag == "Import":
+                    # An explicit <Import> could bring in ProjectReferences or Compile items;
+                    # treat conservatively as potentially relevant so strict evaluation catches it.
+                    refs_all = True
+                    has_dynamic_compile = True
+
+        covered_cs = ((set() if defaults_disabled else set(local.values())) | covered_inc) - covered_rem
+        if has_dynamic_compile:
+            owned_cs = set(cs_files)
+        scan[csproj] = {
+            "uncertain": False,
+            "owned_cs": owned_cs,
+            "covered_cs": covered_cs,
+            "ref_paths": ref_paths,
+            "packages": packages,
+            "package_ids": package_ids,
+            "refs_all": refs_all,
+            "id_wildcard": id_wildcard,
+        }
+
+    by_package = {}
+    wildcard_ids = set()
+    for path, info in scan.items():
+        if info["id_wildcard"]:
+            wildcard_ids.add(path)
+        for name in info["package_ids"]:
+            by_package.setdefault(name.casefold(), set()).add(path)
+
+    dependents = {}
+    forward = {}
+    for path, info in scan.items():
+        deps = set(info["ref_paths"])
+        if info["refs_all"]:
+            deps = set(csproj_paths)
+        else:
+            for pkg in info["packages"]:
+                deps |= by_package.get(pkg.casefold(), set())
+            if info["packages"]:
+                deps |= wildcard_ids
+        forward[path] = deps
+        for dep in deps:
+            dependents.setdefault(dep, set()).add(path)
+
+    relevant = set()
+    pending = [p for p, info in scan.items() if info["uncertain"] or target_file in info["owned_cs"]]
+    while pending:
+        p = pending.pop()
+        if p not in relevant:
+            relevant.add(p)
+            pending.extend(dependents.get(p, ()))
+
+    # Also include transitive forward ProjectReference dependencies needed to compile relevant projects.
+    eval_set = set()
+    f_pending = list(relevant)
+    while f_pending:
+        p = f_pending.pop()
+        if p not in eval_set:
+            eval_set.add(p)
+            f_pending.extend(scan[p]["ref_paths"])
+    return eval_set, scan
+
+
+def _build_project_plan(files, dotnet_root, operator_ref_mount, target_file, target_name, root_dir, warnings):
     configuration = os.environ.get("SIRIUS_CSHARP_CONFIGURATION", "Debug")
     if configuration not in ("Debug", "Release"):
         raise ValueError("SIRIUS_CSHARP_CONFIGURATION must be Debug or Release")
+    operator_props = _parse_operator_properties()
     csproj_paths = sorted(p for p in files if p.endswith(".csproj"))
     if not csproj_paths:
         raise ValueError("expected at least one .csproj file for C# semantic impact")
-    for rel in files:
-        if Path(rel).name == "Directory.Build.targets":
-            raise ValueError(f"unsupported MSBuild targets file: {rel}")
 
     cs_files = sorted(p for p in files if is_source(p))
+    eval_set, scan = _conservative_eval_set(files, csproj_paths, cs_files, target_file)
+
     projects = {}
     names = {}
+    chosen_sdk = None
     for csproj in csproj_paths:
+        if csproj not in eval_set:
+            continue
         root = _project_xml(csproj, files[csproj])
         sdk_name = root.get("Sdk", "").strip()
         if sdk_name not in SDK_IMPLICIT_USINGS:
             raise ValueError(f"unsupported .NET SDK '{sdk_name}' in {csproj}")
+
         layers = []
-        for parent in Path(csproj).parents:
-            rel = (parent / "Directory.Build.props").as_posix()
-            if rel in files:
-                layers.append((rel, _project_xml(rel, files[rel])))
-                break
-        layers.append((csproj, root))
-        outer, _ = _project_values(layers, configuration)
+        build_props = _nearest_file(csproj, "Directory.Build.props", files)
+        import_packages_props = True
+        if build_props:
+            bp_xml = _project_xml(build_props, files[build_props])
+            layers.append((build_props, bp_xml, "build_props"))
+            bp_props, _ = _project_values([(build_props, bp_xml, "build_props")], configuration, "", operator_props)
+            if bp_props.get("ImportDirectoryPackagesProps") == "false":
+                import_packages_props = False
+
+        if import_packages_props:
+            pkg_props = _nearest_file(csproj, "Directory.Packages.props", files)
+            if pkg_props:
+                layers.append((pkg_props, _project_xml(pkg_props, files[pkg_props]), "packages_props"))
+
+        layers.append((csproj, root, "csproj"))
+
+        user_file = f"{csproj}.user"
+        if user_file in files:
+            layers.append((user_file, _project_xml(user_file, files[user_file]), "user"))
+
+        build_targets = _nearest_file(csproj, "Directory.Build.targets", files)
+        if build_targets:
+            layers.append((build_targets, _project_xml(build_targets, files[build_targets]), "build_targets"))
+
+        outer, _ = _project_values(layers, configuration, "", operator_props)
         multi = outer.get("TargetFrameworks")
         if multi and outer.get("TargetFramework"):
             raise ValueError(f"conflicting target frameworks in {csproj}")
-        raw = multi or outer["TargetFramework"]
+        raw = multi or outer.get("TargetFramework", "")
         tfms = list(dict.fromkeys(t.strip() for t in raw.split(";") if t.strip()))
         if not tfms or (not multi and len(tfms) != 1):
             raise ValueError(f"missing or invalid TargetFramework in {csproj}")
 
+        project_has_packages = False
         for tfm in tfms:
-            props, items = _project_values(layers, configuration, tfm if multi else "")
+            props, items = _project_values(layers, configuration, tfm if multi else "", operator_props)
             if props.get("TargetFrameworks") != multi or props["TargetFramework"] != tfm:
                 raise ValueError(f"unstable target framework in {csproj}")
-            chosen_sdk, ref_dirs, defines = _select_sdk_and_ref_packs(dotnet_root, tfm)
-            major = int(tfm[3:-2])
+            chosen_sdk, ref_dirs, defines = _select_sdk_and_ref_packs(dotnet_root, tfm, operator_ref_mount)
+            _, _, _, default_lang_version = _parse_tfm(tfm)
             if props.get("DisableImplicitFrameworkDefines", "").lower() == "true":
                 defines = []
             if props.get("DisableImplicitConfigurationDefines", "").lower() != "true":
@@ -1287,15 +1760,19 @@ def _build_project_plan(files, dotnet_root, operator_ref_mount, target_file, tar
             usings = []
             packages = []
             friends = []
-            web = sdk_name == "Microsoft.NET.Sdk.Web"
+            assembly_attrs = []
+            web = sdk_name in ("Microsoft.NET.Sdk.Web", "Microsoft.NET.Sdk.Razor")
             name = props.get("AssemblyName") or Path(csproj).stem
             if props.get("ImplicitUsings", "").lower() in ("true", "enable"):
                 usings.extend(SDK_IMPLICIT_USINGS[sdk_name])
             for tag, node in items:
+                if tag == "AssemblyAttribute":
+                    assembly_attrs.append(node)
+                    continue
                 inc = node.get("Include", "").strip()
                 rem = node.get("Remove", "").strip()
                 if tag == "PackageReference":
-                    packages.extend(p.strip() for p in (inc or node.get("Update", "")).split(";"))
+                    packages.extend(p.strip() for p in (inc or node.get("Update", "")).split(";") if p.strip())
                 elif tag == "Reference":
                     raise ValueError(f"unsupported direct <Reference> in {csproj}")
                 elif bool(inc) == bool(rem):
@@ -1350,9 +1827,12 @@ def _build_project_plan(files, dotnet_root, operator_ref_mount, target_file, tar
                         else:
                             selected.difference_update(matches)
 
+            project_has_packages = project_has_packages or bool(packages)
             if names.setdefault(name, csproj) != csproj:
                 raise ValueError(f"duplicate assembly name '{name}' across {names[name]} and {csproj}")
-            default_output = "Exe" if sdk_name == "Microsoft.NET.Sdk.Web" else "Library"
+            default_output = (
+                "Exe" if sdk_name in ("Microsoft.NET.Sdk.Web", "Microsoft.NET.Sdk.BlazorWebAssembly") else "Library"
+            )
             output = props.get("OutputType", default_output).lower()
             if output not in ("exe", "winexe", "library"):
                 raise ValueError(f"unsupported OutputType in {csproj}")
@@ -1365,11 +1845,11 @@ def _build_project_plan(files, dotnet_root, operator_ref_mount, target_file, tar
                 "package_ids": {name, Path(csproj).stem}
                 | {
                     (node.text or "").strip()
-                    for _, layer in layers
-                    for node in layer.iter()
+                    for layer in layers
+                    for node in layer[1].iter()
                     if _strip_ns(node.tag) == "PackageId"
                 },
-                "web_sdk": sdk_name == "Microsoft.NET.Sdk.Web",
+                "razor_sdk": sdk_name in RAZOR_SDKS,
                 "web": web,
                 "transitive": props.get("DisableTransitiveProjectReferences", "").lower() != "true",
                 # The SDK writes these attributes together with the other assembly information.
@@ -1379,23 +1859,30 @@ def _build_project_plan(files, dotnet_root, operator_ref_mount, target_file, tar
                     for k in ("GenerateAssemblyInfo", "GenerateInternalsVisibleToAttributes")
                 )
                 else list(dict.fromkeys(friends)),
+                "assembly_attributes": []
+                if props.get("GenerateAssemblyInfo", "").lower() == "false"
+                else assembly_attrs,
                 "ref_dirs": ref_dirs,
                 "defines": sorted(set(defines)),
                 "implicit_usings": list(dict.fromkeys(usings)),
                 "nullable": props.get("Nullable", "disable"),
                 "allow_unsafe": props.get("AllowUnsafeBlocks", "").lower() == "true",
                 "output_kind": "dll" if output == "library" else "exe",
-                "lang_version": props.get("LangVersion") or f"{major + 4}.0",
+                "lang_version": props.get("LangVersion") or default_lang_version,
             }
+        _check_nuget_generated_files(root_dir, csproj, project_has_packages, warnings)
 
-    uncovered = sorted(set(cs_files) - {f for proj in projects.values() for f in proj["files"]})
+    covered_files = {f for proj in projects.values() for f in proj["files"]} | {
+        f for p in csproj_paths if p not in eval_set for f in scan[p]["covered_cs"]
+    }
+    uncovered = sorted(set(cs_files) - covered_files)
     if uncovered:
         raise ValueError("uncompiled C# source outside all .csproj graphs: " + ", ".join(uncovered[:3]))
 
     relevant = _relevant_projects([(path, proj) for (path, _), proj in projects.items()], target_file)
     _check_razor(
         files,
-        {path for (path, _), proj in projects.items() if path in relevant and proj["web_sdk"]},
+        {path for (path, _), proj in projects.items() if path in relevant and proj["razor_sdk"]},
         csproj_paths,
         target_name,
     )
@@ -1406,8 +1893,9 @@ def _build_project_plan(files, dotnet_root, operator_ref_mount, target_file, tar
     done = set()
 
     def nearest(dep, key):
-        major = int(key[1][3:-2])
-        candidates = [(int(t[3:-2]), t) for p, t in projects if p == dep and int(t[3:-2]) <= major]
+        candidates = [
+            (_tfm_rank(t), t) for p, t in projects if p == dep and _tfm_compatible(t, key[1])
+        ]
         if not candidates:
             raise ValueError(f"project {dep} has no TargetFramework compatible with {key[1]}")
         return dep, max(candidates)[1]
@@ -1450,9 +1938,9 @@ def _build_project_plan(files, dotnet_root, operator_ref_mount, target_file, tar
     for key in projects:
         if key[0] in relevant:
             topo(key)
-    if not ordered:
+    if not ordered or chosen_sdk is None:
         raise ValueError(f"no active declaration: no project compiles {target_file}")
-    internal = ("ref_paths", "packages", "package_ids", "web_sdk", "web", "transitive")
+    internal = ("ref_paths", "packages", "package_ids", "razor_sdk", "web", "transitive")
     return chosen_sdk, [{k: v for k, v in proj.items() if k not in internal} for proj in ordered]
 
 
@@ -1488,8 +1976,8 @@ def analyze(request):
         root,
         lambda p: (
             is_source(p)
-            or p.endswith((".csproj", *RAZOR))
-            or Path(p).name in ("Directory.Build.props", "Directory.Build.targets")
+            or p.endswith((".csproj", ".csproj.user", *RAZOR))
+            or Path(p).name in ("Directory.Build.props", "Directory.Build.targets", "Directory.Packages.props")
         ),
         allow_source_free_links=True,
         allow_non_input_files=True,
@@ -1515,7 +2003,7 @@ def analyze(request):
         raise ValueError("target declaration no longer matches its source anchor")
     entry, char_col = matches[0]
     chosen_sdk, plan_projects = _build_project_plan(
-        files, dotnet_root, operator_ref_mount, rel, entry["name"]
+        files, dotnet_root, operator_ref_mount, rel, entry["name"], root, warnings
     )
     line_text = source_lines(files[rel])[entry["line"] - 1]
     utf16_col = len(line_text[: char_col - 1].encode("utf-16-le")) // 2 + 1

@@ -42,7 +42,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
             goos: linux
             goarch: arm64
-          - os: macos-15
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             goos: darwin
             goarch: arm64
@@ -88,6 +88,16 @@ jobs:
           cp LICENSE NOTICE README.md dist/pkg/
           if [[ "${{ matrix.goos }}" == linux ]]; then
             python3 scripts/smoke_linux_bundle.py dist/pkg "${TARGET%%-*}"
+          elif [[ "${{ matrix.goos }}" == darwin ]]; then
+            expected_arch="arm64"
+            if [[ "${{ matrix.goarch }}" == amd64 ]]; then
+              expected_arch="x86_64"
+            fi
+            for bin in sirius sirius-mcp sirius-go-helper; do
+              info=$(file "dist/pkg/${bin}")
+              echo "${info}"
+              grep -q "${expected_arch}" <<< "${info}"
+            done
           fi
           ARCHIVE="sirius-${REF_NAME}-${TARGET}.tar.gz"
           tar -czf "dist/${ARCHIVE}" -C dist/pkg .
@@ -241,21 +251,7 @@ jobs:
           packages-dir: dist/pypi-c
           skip-existing: true
 
-      - name: Check whether sirius-csharp version is already published on PyPI
-        id: check-csharp
-        env:
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          ver="${REF_NAME#v}"
-          code=$(curl -sS -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/sirius-csharp/${ver}/json")
-          if [ "$code" = "200" ]; then
-            echo "published=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "published=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Publish sirius-csharp to PyPI with OIDC attestation
-        if: steps.check-csharp.outputs.published != 'true'
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
         with:
           packages-dir: dist/pypi-csharp

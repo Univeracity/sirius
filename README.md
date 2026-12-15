@@ -17,7 +17,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="Apache-2.0 license" src="assets/badge-license.svg"></a>
   <a href="https://github.com/Univeracity/sirius/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/Univeracity/sirius/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://crates.io/crates/sirius-cli"><img alt="Version 0.5.0" src="assets/badge-version.svg"></a>
+  <a href="https://crates.io/crates/sirius-cli"><img alt="Version 0.5.1" src="assets/badge-version.svg"></a>
   <a href="#connect-a-coding-agent"><img alt="MCP 2026-07-28" src="assets/badge-mcp.svg"></a>
   <a href="CHANGELOG.md"><img alt="Status: Alpha" src="assets/badge-status.svg"></a>
 </p>
@@ -66,7 +66,7 @@ pip install sirius-csharp   # C# adapter (sigs, lookup, trust, holes, impact; in
 pip install sirius-c        # C adapter (sigs, lookup, impact; installs sirius-cpp for its shared helper)
 ```
 
-The C# and C adapters require Sirius 0.5.0 or newer. Semantic `impact` for C++, C# and C also needs a locally built libclang or Roslyn helper.
+The C# and C adapters require Sirius 0.5.1 or newer. Semantic `impact` for C++, C# and C also needs a locally built libclang or Roslyn helper.
 
 <details>
 <summary>Install from a checkout and toolchain notes</summary>
