@@ -49,6 +49,7 @@ trap 'rm -f "$rsp" "$stage_out"' EXIT
   printf '%s\n' "-optimize+"
   printf '%s\n' "-nullable:enable"
   printf '%s\n' "-warnaserror+"
+  printf '%s\n' "-nowarn:1701,1702"
   printf '%s"%s"\n' '-out:' "$stage_out"
   printf '%s"%s"\n' '-r:' "$roslyn/Microsoft.CodeAnalysis.dll"
   printf '%s"%s"\n' '-r:' "$roslyn/Microsoft.CodeAnalysis.CSharp.dll"
