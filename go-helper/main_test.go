@@ -1091,3 +1091,170 @@ func TestCollectGoImpactStrictBrokenTreeReturnsWorkspaceUnresolvedPrefix(t *test
 		t.Fatalf("expected workspace_unresolved prefix in Message, got %q (warnings=%v)", resp.Message, resp.Warnings)
 	}
 }
+
+func TestGoWorkMultiModuleImpactAndSiblingDisclosure(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustWrite("go.work", "go 1.22\n\nuse (\n\t./mods/lib\n\t./mods/app\n)\n")
+	mustWrite("mods/lib/go.mod", "module example.com/worklib\n\ngo 1.22\n")
+	mustWrite("mods/lib/lib.go", "package worklib\n\nfunc SharedOp(x int) int { return x + 1 }\n")
+	mustWrite("mods/app/go.mod", "module example.com/workapp\n\ngo 1.22\n\nrequire example.com/worklib v0.0.0\n")
+	mustWrite("mods/app/main.go", "package main\n\nimport \"example.com/worklib\"\n\nfunc run() int { return worklib.SharedOp(4) }\n")
+	mustWrite("extra/go.mod", "module example.com/unlisted\n\ngo 1.22\n")
+	mustWrite("extra/extra.go", "package extra\n\nfunc Other() int { return SharedOp(1) }\n")
+
+	resp, err := collectGoImpact(dir, "mods/lib/lib.go", 3, "SharedOp", true)
+	if err != nil {
+		t.Fatalf("collectGoImpact error: %v", err)
+	}
+	if !resp.OK || resp.Provenance != "compiler_verified" {
+		t.Fatalf("expected compiler_verified go.work impact, got %+v", resp)
+	}
+	foundApp := false
+	for _, r := range resp.References {
+		if r.File == "mods/app/main.go" && r.EnclosingSymbol == "run" {
+			foundApp = true
+		}
+	}
+	if !foundApp {
+		t.Fatalf("expected cross-module caller in mods/app/main.go, got %+v", resp.References)
+	}
+	foundSiblingWarn := false
+	for _, w := range resp.Warnings {
+		if strings.Contains(w, "extra/extra.go") {
+			foundSiblingWarn = true
+		}
+	}
+	if !foundSiblingWarn {
+		t.Fatalf("expected warning disclosing unlisted sibling module extra/extra.go, got warnings=%v", resp.Warnings)
+	}
+}
+
+func TestGoBuildTagExclusionDisclosureAndGoFlags(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustWrite("go.mod", "module example.com/tagdemo\n\ngo 1.22\n")
+	mustWrite("core.go", "package tagdemo\n\nfunc TaggedTarget() int { return 1 }\n")
+	mustWrite("active.go", "package tagdemo\n\nfunc ActiveCall() int { return TaggedTarget() }\n")
+	mustWrite("guarded.go", "//go:build customtag\n\npackage tagdemo\n\nfunc GuardedCall() int { return TaggedTarget() }\n")
+
+	// Default build context excludes guarded.go and MUST disclose it in warnings.
+	resp, err := collectGoImpact(dir, "core.go", 3, "TaggedTarget", true)
+	if err != nil {
+		t.Fatalf("collectGoImpact error: %v", err)
+	}
+	if !resp.OK || resp.Provenance != "compiler_verified" {
+		t.Fatalf("expected compiler_verified impact, got %+v", resp)
+	}
+	if len(resp.References) != 1 || resp.References[0].File != "active.go" {
+		t.Fatalf("expected only active.go ref under default build tags, got %+v", resp.References)
+	}
+	disclosed := false
+	for _, w := range resp.Warnings {
+		if strings.Contains(w, "guarded.go") && strings.Contains(w, "excluded") {
+			disclosed = true
+		}
+	}
+	if !disclosed {
+		t.Fatalf("expected warning disclosing build-excluded guarded.go mentioning target, got warnings=%v", resp.Warnings)
+	}
+
+	// Enabling -tags=customtag via GOFLAGS activates guarded.go and finds both callers.
+	t.Setenv("GOFLAGS", "-tags=customtag")
+	tagged, err := collectGoImpact(dir, "core.go", 3, "TaggedTarget", true)
+	if err != nil {
+		t.Fatalf("collectGoImpact with GOFLAGS error: %v", err)
+	}
+	if !tagged.OK || len(tagged.References) != 2 {
+		t.Fatalf("expected 2 refs with -tags=customtag, got %+v", tagged)
+	}
+}
+
+func TestGoInterfaceMethodImpactAndConcreteDispatchDisclosure(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustWrite("go.mod", "module example.com/ifacedemo\n\ngo 1.22\n")
+	mustWrite("iface.go", `package ifacedemo
+
+type Runner interface {
+	DoWork(x int) int
+}
+
+type Impl struct{}
+
+func (Impl) DoWork(x int) int { return x * 2 }
+
+func Dispatch(r Runner) int { return r.DoWork(3) }
+
+func Direct(i Impl) int { return i.DoWork(4) }
+`)
+
+	sigs, err := collectGoSigs(dir, "", false)
+	if err != nil {
+		t.Fatalf("collectGoSigs error: %v", err)
+	}
+	foundIfaceMethod := false
+	for _, s := range sigs.Symbols {
+		if s.Name == "Runner.DoWork" && s.Kind == "method" && s.Line == 4 {
+			foundIfaceMethod = true
+		}
+	}
+	if !foundIfaceMethod {
+		t.Fatalf("expected interface method Runner.DoWork in sigs, got %+v", sigs.Symbols)
+	}
+
+	ifaceResp, err := collectGoImpact(dir, "iface.go", 4, "Runner.DoWork", true)
+	if err != nil {
+		t.Fatalf("collectGoImpact Runner.DoWork error: %v", err)
+	}
+	if !ifaceResp.OK || len(ifaceResp.References) != 1 || ifaceResp.References[0].EnclosingSymbol != "Dispatch" {
+		t.Fatalf("expected Dispatch ref on Runner.DoWork, got %+v", ifaceResp)
+	}
+
+	concreteResp, err := collectGoImpact(dir, "iface.go", 9, "Impl.DoWork", true)
+	if err != nil {
+		t.Fatalf("collectGoImpact Impl.DoWork error: %v", err)
+	}
+	if !concreteResp.OK || len(concreteResp.References) != 1 || concreteResp.References[0].EnclosingSymbol != "Direct" {
+		t.Fatalf("expected Direct ref on Impl.DoWork, got %+v", concreteResp)
+	}
+	hasDispatchWarn := false
+	for _, w := range concreteResp.Warnings {
+		if strings.Contains(w, "Runner.DoWork") && strings.Contains(w, "dynamic-dispatch") {
+			hasDispatchWarn = true
+		}
+	}
+	if !hasDispatchWarn {
+		t.Fatalf("expected dynamic-dispatch warning referencing Runner.DoWork, got warnings=%v", concreteResp.Warnings)
+	}
+}

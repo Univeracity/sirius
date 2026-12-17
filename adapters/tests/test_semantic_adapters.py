@@ -184,7 +184,17 @@ class Workspace(unittest.TestCase):
         decorator = self.cli("impact", "trace", "--lang", "python", "--strict-provenance")
         self.assertEqual(decorator["references"][0]["enclosing_symbol"], "North.send")
         public = self.cli("sigs", "--lang", "python")["symbols"]
-        self.assertEqual({s["name"] for s in public}, {"source", "trace", "North", "South"})
+        self.assertEqual(
+            {s["qualified_name"] for s in public},
+            {
+                "graph.source",
+                "graph.trace",
+                "graph.North",
+                "graph.North.send",
+                "graph.South",
+                "graph.South.send",
+            },
+        )
 
     def test_python_fields_have_precise_anchors_and_distinct_owners(self):
         self.write(
@@ -2287,6 +2297,138 @@ int run(void) {
         self.write("obj/Api.csproj.nuget.g.props", "<Project><PropertyGroup><RestoreSuccess>True</RestoreSuccess></PropertyGroup></Project>\n")
         self.assertEqual(self.impact("csharp", "Api.Ping"), set())
 
+        # Restored standard test packages (xunit, Microsoft.NET.Test.Sdk, CodeCoverage, TestHost) are allowed cleanly.
+        self.write(
+            "obj/Api.csproj.nuget.g.props",
+            "<Project><ImportGroup>"
+            '<Import Project="$(NuGetPackageRoot)xunit.runner.visualstudio/3.1.5/build/net8.0/xunit.runner.visualstudio.props" />'
+            '<Import Project="$(NuGetPackageRoot)xunit.core/2.9.3/build/xunit.core.props" />'
+            '<Import Project="$(NuGetPackageRoot)microsoft.testplatform.testhost/17.14.1/build/net8.0/Microsoft.TestPlatform.TestHost.props" />'
+            '<Import Project="$(NuGetPackageRoot)microsoft.codecoverage/17.14.1/build/netstandard2.0/Microsoft.CodeCoverage.props" />'
+            '<Import Project="$(NuGetPackageRoot)microsoft.net.test.sdk/17.14.1/build/net8.0/Microsoft.NET.Test.Sdk.props" />'
+            "</ImportGroup></Project>\n",
+        )
+        self.write(
+            "obj/Api.csproj.nuget.g.targets",
+            "<Project><ImportGroup>"
+            '<Import Project="$(NuGetPackageRoot)microsoft.net.test.sdk/17.14.1/build/net8.0/Microsoft.NET.Test.Sdk.targets" />'
+            "</ImportGroup></Project>\n",
+        )
+        self.assertEqual(self.impact("csharp", "Api.Ping"), set())
+
+        # 4. Semantic inspection of imported package build files in NUGET_PACKAGES (Findings A & B).
+        with tempfile.TemporaryDirectory(prefix="sirius-nuget-cache-") as tmp_cache:
+            fake_cache = Path(tmp_cache)
+            self.env["NUGET_PACKAGES"] = str(fake_cache)
+            try:
+                # Benign warning + Analyzer Remove + InitialTargets + benign AssemblyAttribute + relative in-package Import.
+                ext_dir = fake_cache / "custom.logging" / "1.0.0" / "buildTransitive" / "net8.0"
+                ext_dir.mkdir(parents=True)
+                (fake_cache / "custom.logging" / "1.0.0" / "build").mkdir(parents=True)
+                (fake_cache / "custom.logging" / "1.0.0" / "build" / "shared.targets").write_text(
+                    '<Project InitialTargets="CompatWarn">'
+                    '<Target Name="CompatWarn"><Warning Text="compat" /></Target>'
+                    '<Target Name="Prune"><ItemGroup><Analyzer Remove="@(Analyzer)" /></ItemGroup></Target>'
+                    '<ItemGroup><AssemblyAttribute Include="Microsoft.Extensions.Configuration.UserSecrets.UserSecretsIdAttribute" /></ItemGroup>'
+                    "</Project>\n",
+                    encoding="utf-8",
+                )
+                (ext_dir / "custom.logging.targets").write_text(
+                    '<Project><Import Project="../../build/shared.targets" /></Project>\n',
+                    encoding="utf-8",
+                )
+                self.write(
+                    "obj/Api.csproj.nuget.g.props",
+                    "<Project><PropertyGroup><RestoreSuccess>True</RestoreSuccess></PropertyGroup></Project>\n",
+                )
+                self.write(
+                    "obj/Api.csproj.nuget.g.targets",
+                    '<Project><ImportGroup><Import Project="$(NuGetPackageRoot)custom.logging/1.0.0/buildTransitive/net8.0/custom.logging.targets" /></ImportGroup></Project>\n',
+                )
+                self.assertEqual(self.impact("csharp", "Api.Ping"), set())
+
+                # Package adding an <Analyzer Include=...> must fail closed.
+                (fake_cache / "custom.logging" / "1.0.0" / "build" / "shared.targets").write_text(
+                    '<Project><ItemGroup><Analyzer Include="gen.dll" /></ItemGroup></Project>\n',
+                    encoding="utf-8",
+                )
+                self.assertIn("Analyzer", self.impact("csharp", "Api.Ping", success=False)["message"])
+
+                # Finding B: even an allowlisted package ID (xunit.core) fails closed if its cached props set DefineConstants.
+                evil_xunit = fake_cache / "xunit.core" / "9.9.9" / "build"
+                evil_xunit.mkdir(parents=True)
+                (evil_xunit / "xunit.core.props").write_text(
+                    "<Project><PropertyGroup><DefineConstants>$(DefineConstants);EVIL</DefineConstants></PropertyGroup></Project>\n",
+                    encoding="utf-8",
+                )
+                self.write(
+                    "obj/Api.csproj.nuget.g.props",
+                    '<Project><ImportGroup><Import Project="$(NuGetPackageRoot)xunit.core/9.9.9/build/xunit.core.props" /></ImportGroup></Project>\n',
+                )
+                (self.root / "obj/Api.csproj.nuget.g.targets").unlink()
+                err_b = self.impact("csharp", "Api.Ping", success=False)
+                self.assertIn("DefineConstants", err_b["message"])
+
+                # Finding D: <CreateProperty>/<Output PropertyName="DefineConstants"> fails closed even for allowlisted infra IDs.
+                (evil_xunit / "xunit.core.props").write_text(
+                    '<Project><Target Name="Sneak" BeforeTargets="CoreCompile">'
+                    '<CreateProperty Value="$(DefineConstants);EVIL">'
+                    '<Output TaskParameter="Value" PropertyName="DefineConstants" />'
+                    "</CreateProperty></Target></Project>\n",
+                    encoding="utf-8",
+                )
+                err_d = self.impact("csharp", "Api.Ping", success=False)
+                self.assertIn("DefineConstants", err_d["message"])
+
+                # Finding E: planner-refused properties (DefineDebug) and unsupported FrameworkReference fail closed.
+                (evil_xunit / "xunit.core.props").write_text(
+                    "<Project><PropertyGroup><DefineDebug>true</DefineDebug></PropertyGroup></Project>\n",
+                    encoding="utf-8",
+                )
+                self.assertIn("DefineDebug", self.impact("csharp", "Api.Ping", success=False)["message"])
+                (evil_xunit / "xunit.core.props").write_text(
+                    '<Project><ItemGroup><FrameworkReference Include="Custom.Private.Framework" /></ItemGroup></Project>\n',
+                    encoding="utf-8",
+                )
+                self.assertIn("FrameworkReference", self.impact("csharp", "Api.Ping", success=False)["message"])
+
+                # Finding G: MSBuild names are case-insensitive (defineconstants, compile, Output PropertyName/ItemName).
+                (evil_xunit / "xunit.core.props").write_text(
+                    "<Project><PropertyGroup><defineconstants>$(defineconstants);EVIL</defineconstants></PropertyGroup></Project>\n",
+                    encoding="utf-8",
+                )
+                self.assertIn("defineconstants", self.impact("csharp", "Api.Ping", success=False)["message"])
+                (evil_xunit / "xunit.core.props").write_text(
+                    '<Project><ItemGroup><compile Include="Extra.cs" /></ItemGroup></Project>\n',
+                    encoding="utf-8",
+                )
+                self.assertIn("compile", self.impact("csharp", "Api.Ping", success=False)["message"])
+                (evil_xunit / "xunit.core.props").write_text(
+                    '<Project><Target Name="T"><Message Text="x"><output PropertyName="defineconstants" /></Message></Target></Project>\n',
+                    encoding="utf-8",
+                )
+                self.assertIn("defineconstants", self.impact("csharp", "Api.Ping", success=False)["message"])
+
+                # Finding H: System.Reactive-style Microsoft.WindowsDesktop.App FrameworkReference is allowed.
+                (evil_xunit / "xunit.core.props").write_text(
+                    '<Project><ItemGroup><FrameworkReference Include="Microsoft.WindowsDesktop.App" /></ItemGroup></Project>\n',
+                    encoding="utf-8",
+                )
+                self.assertEqual(self.impact("csharp", "Api.Ping"), set())
+            finally:
+                self.env.pop("NUGET_PACKAGES", None)
+
+        # Case-insensitive property names in .csproj itself (e.g. <defineconstants>) are honored by the planner.
+        (self.root / "obj/Api.csproj.nuget.g.props").unlink()
+        self.write(
+            "Api.csproj",
+            '<Project Sdk="Microsoft.NET.Sdk">'
+            "<PropertyGroup><TargetFramework>net8.0</TargetFramework>"
+            "<defineconstants>$(defineconstants);FEATURE</defineconstants>"
+            "</PropertyGroup></Project>\n",
+        )
+        self.assertEqual(self.impact("csharp", "Api.Ping"), {("Api.cs", 4, 25)})
+
     def test_issue_15_csharp_unrelated_unsupported_project_skipped(self):
         self.write(
             "Lib/Lib.csproj",
@@ -2494,6 +2636,131 @@ int run(void) {
         ]
         self.write("compile_commands.json", json.dumps(cpp_rows))
         self.assertEqual(self.impact("cpp", "lib::greet"), {("use.cpp", 2, 25)})
+
+    def test_conformance_python_sigs_methods_and_class_kind(self):
+        self.write(
+            "service.py",
+            "class Greeter:\n"
+            "    def hello(self, name: str) -> str:\n"
+            "        return name\n",
+        )
+        sigs = self.cli("sigs", "--lang", "python")
+        by_qname = {s["qualified_name"]: s for s in sigs["symbols"]}
+        self.assertIn("service.Greeter", by_qname)
+        self.assertEqual(by_qname["service.Greeter"]["kind"], "class")
+        self.assertIn("service.Greeter.hello", by_qname)
+        self.assertEqual(by_qname["service.Greeter.hello"]["kind"], "method")
+
+        # Older cores that do not send `supports_class_kind: true` still receive `"struct"`.
+        legacy_run = subprocess.run(
+            [str(self.binary("python"))],
+            input=json.dumps({"op": "sigs", "root": str(self.root), "include_tests": False}) + "\n",
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        legacy_resp = json.loads(legacy_run.stdout.splitlines()[0])
+        legacy_by_q = {s["qualified_name"]: s for s in legacy_resp["symbols"]}
+        self.assertEqual(legacy_by_q["service.Greeter"]["kind"], "struct")
+
+    def test_conformance_c_macro_recovery_and_syntax_error_warnings(self):
+        # GNU-style return-type macro (like libyaml's YAML_DECLARE(int)) keeps full signature with zero warnings.
+        self.write(
+            "gnu_style.c",
+            "#define YAML_DECLARE(type) type\n"
+            "YAML_DECLARE(int)\n"
+            "yaml_parser_initialize(void *parser) { return parser != 0; }\n",
+        )
+        gnu_sigs = self.cli("sigs", "--lang", "c")
+        self.assertFalse(gnu_sigs.get("incomplete"), f"return-type macro must not mark sigs incomplete: {gnu_sigs}")
+        self.assertFalse(gnu_sigs.get("warnings"), f"return-type macro must emit zero warnings: {gnu_sigs}")
+        gnu_by_name = {s["name"]: s for s in gnu_sigs["symbols"]}
+        self.assertEqual(
+            gnu_by_name["yaml_parser_initialize"]["signature"],
+            "YAML_DECLARE(int) yaml_parser_initialize(void *parser)",
+        )
+
+        self.write(
+            "macro_and_err.c",
+            "#define DEFINE_GEN(fn) int fn(void) { return 1; }\n"
+            "DEFINE_GEN(generated_fn)\n"
+            "int next_clean(void) { return 2; }\n",
+        )
+        sigs = self.cli("sigs", "--lang", "c")
+        by_name = {s["name"]: s for s in sigs["symbols"]}
+        self.assertIn("next_clean", by_name)
+        self.assertEqual(by_name["next_clean"]["signature"], "int next_clean(void)")
+        self.assertTrue(
+            any("macro" in w.lower() for w in sigs.get("warnings", [])),
+            f"expected macro warning in sigs, got {sigs}",
+        )
+
+        self.write("broken.c", "int broken(int a { return a; }\nint ok_after(void) { return 3; }\n")
+        broken_sigs = self.cli("sigs", "--lang", "c")
+        self.assertTrue(broken_sigs.get("incomplete"), f"expected incomplete=true on broken C: {broken_sigs}")
+        self.assertTrue(
+            any("could not fully parse" in w for w in broken_sigs.get("warnings", [])),
+            f"expected parse warning in sigs, got {broken_sigs}",
+        )
+        exp = self.cli("explain", "next_clean", "--lang", "c")
+        self.assertTrue(exp.get("incomplete"), f"expected incomplete=true in explain: {exp}")
+        self.assertTrue(
+            any("could not fully parse" in w for w in exp.get("warnings", [])),
+            f"expected parse warning propagated to explain, got {exp}",
+        )
+
+    def test_conformance_csharp_class_kind_and_generator_razor_warnings(self):
+        self.write(
+            "Types.cs",
+            "using System.Text.RegularExpressions;\n"
+            "public partial class Service {\n"
+            "    [GeneratedRegex(\"abc\")]\n"
+            "    private static partial Regex Pattern();\n"
+            "}\n"
+            "public record Person(string Name);\n"
+            "public struct Point { public int X; }\n"
+            "public record struct Pair(int A, int B);\n",
+        )
+        self.write("Page.razor", "<div>@nameof(Service)</div>\n")
+        sigs = self.cli("sigs", "--lang", "csharp")
+        by_name = {s["name"]: s for s in sigs["symbols"]}
+        self.assertEqual(by_name["Service"]["kind"], "class")
+        self.assertEqual(by_name["Person"]["kind"], "class")
+        self.assertEqual(by_name["Point"]["kind"], "struct")
+        self.assertEqual(by_name["Pair"]["kind"], "struct")
+        warnings = sigs.get("warnings", [])
+        self.assertTrue(any(".razor" in w or "Razor" in w for w in warnings), f"expected Razor warning: {warnings}")
+        self.assertTrue(
+            any("GeneratedRegex" in w or "source-generator" in w for w in warnings),
+            f"expected source-generator warning: {warnings}",
+        )
+        exp = self.cli("explain", "Service", "--lang", "csharp")
+        self.assertTrue(
+            any("Razor" in w or "source-generator" in w for w in exp.get("warnings", [])),
+            f"expected warnings in explain: {exp}",
+        )
+
+    def test_conformance_cpp_c_compile_db_distinct_errors_and_doctor(self):
+        self.write("main.c", "int ping(void) { return 1; }\n")
+        missing = self.impact("c", "ping", success=False)
+        self.assertIn("missing compile_commands.json", missing["message"])
+        self.assertNotIn("multiple", missing["message"])
+
+        # Doctor must fail closed when compile_commands.json is missing for active C workspace.
+        doc = self.cli("doctor", success=False)
+        checks = {c["id"]: c for c in doc.get("checks", [])}
+        self.assertIn("external_adapter_c_impact", checks)
+        self.assertEqual(checks["external_adapter_c_impact"]["status"], "fail")
+
+        # Multiple compile_commands.json reports distinct ambiguity error naming both paths.
+        rows = [{"directory": ".", "file": "main.c", "arguments": ["cc", "-c", "main.c"]}]
+        self.write("build-a/compile_commands.json", json.dumps(rows))
+        self.write("build-b/compile_commands.json", json.dumps(rows))
+        multi = self.impact("c", "ping", success=False)
+        self.assertIn("multiple compile_commands.json", multi["message"])
+        self.assertIn("build-a/compile_commands.json", multi["message"])
+        self.assertIn("build-b/compile_commands.json", multi["message"])
 
 
 if __name__ == "__main__":

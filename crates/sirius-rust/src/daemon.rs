@@ -468,6 +468,26 @@ pub fn try_query_daemon(
     try_query_request(root, &req)
 }
 
+pub fn query_daemon_position_definition(
+    root: &Path,
+    expected_identity: Option<sirius_core::root::RootIdentity>,
+    file: &str,
+    line: usize,
+    col_zero: usize,
+) -> Option<Result<Vec<Value>, String>> {
+    let req = DaemonQuery {
+        op: VERIFIED_DEFINITION.to_string(),
+        root: canonical_root_str(root),
+        file: file.to_string(),
+        line,
+        col_zero,
+        expected_dev: expected_identity.map(|id| id.dev),
+        expected_ino: expected_identity.map(|id| id.ino),
+        ..Default::default()
+    };
+    try_query_request(root, &req)
+}
+
 fn references_request(
     root: &Path,
     expected_identity: Option<sirius_core::root::RootIdentity>,
@@ -1342,6 +1362,44 @@ impl RaClient {
         Ok(doc_uri)
     }
 
+    fn query_position_definition(
+        &self,
+        file: &str,
+        line: usize,
+        col_zero: usize,
+    ) -> Result<Vec<Value>, String> {
+        let _query = self
+            .document_gate
+            .read()
+            .map_err(|_| "rust-analyzer document lock poisoned".to_string())?;
+        if !self.is_alive() {
+            return Err("rust-analyzer client stopped".to_string());
+        }
+        if let Some(expected) = self.root_identity {
+            sirius_core::root::verify_root_identity(&self.root, expected)?;
+        }
+        let target_path = self.root.join(file);
+        let doc_uri = self.sync_edits_and_open_target(&target_path)?;
+        self.check_workspace_health()?;
+        let resp = self.send_request(
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": doc_uri },
+                "position": {
+                    "line": line.saturating_sub(1),
+                    "character": col_zero
+                }
+            }),
+            self.budget.references_hard,
+            self.budget.stall_timeout,
+        )?;
+        if let Some(expected) = self.root_identity {
+            sirius_core::root::verify_root_identity(&self.root, expected)?;
+        }
+        self.check_workspace_health()?;
+        parse_lsp_references_response(&resp)
+    }
+
     fn query_references(
         &self,
         file: &str,
@@ -1842,11 +1900,15 @@ fn handle_client_stream(
                 .get_or_start_client(&root, expected_identity)
                 .and_then(|client| {
                     if matches!(query.op.as_str(), "definition" | VERIFIED_DEFINITION) {
-                        let path = query
-                            .qualified_path
-                            .as_deref()
-                            .ok_or_else(|| "definition request requires a Rust path".to_string())?;
-                        client.query_qualified_definition(&query.file, path)
+                        if let Some(path) = query.qualified_path.as_deref() {
+                            client.query_qualified_definition(&query.file, path)
+                        } else {
+                            client.query_position_definition(
+                                &query.file,
+                                query.line,
+                                query.col_zero,
+                            )
+                        }
                     } else {
                         client.query_references(&query.file, query.line, query.col_zero)
                     }

@@ -191,7 +191,7 @@ pub(crate) fn attach_adapter_reference_counts(
             if definitions.contains(f.rel_path.as_str()) {
                 hashes.insert(f.rel_path, bytes_short_sha256(f.content.as_bytes()));
             }
-            sources.push(f.content);
+            sources.push(strip_comments_and_strings(&f.content, &sym.language));
         }
     }
 
@@ -212,6 +212,7 @@ pub(crate) fn attach_adapter_reference_counts(
                 symbol: sym,
                 direct_reference_count,
                 reference_provenance: Provenance::AstOnly,
+                reference_count_kind: Some("lexical_name_occurrences".to_string()),
                 file_sha256,
             }
         })
@@ -223,7 +224,10 @@ pub fn attach_reference_counts(root: &Path, matches: Vec<SymbolEntry>) -> Vec<Ex
         return Vec::new();
     }
 
-    let sources = load_workspace_sources(root);
+    let sources: Vec<String> = load_workspace_sources(root)
+        .into_iter()
+        .map(|s| strip_comments_and_strings(&s, &Language::Rust))
+        .collect();
     matches
         .into_iter()
         .map(|sym| {
@@ -236,6 +240,7 @@ pub fn attach_reference_counts(root: &Path, matches: Vec<SymbolEntry>) -> Vec<Ex
                 symbol: sym,
                 direct_reference_count,
                 reference_provenance: Provenance::AstOnly,
+                reference_count_kind: Some("lexical_name_occurrences".to_string()),
                 file_sha256,
             }
         })
@@ -277,6 +282,374 @@ fn load_workspace_sources(root: &Path) -> Vec<String> {
         }
     }
     texts
+}
+
+/// Strips comments and string literals while replacing them with spaces so
+/// lexical identifier occurrence counts never include comments or string text.
+/// Preserves interpolated code expressions inside TypeScript `${...}` template
+/// literals and Python f-strings (`{...}`).
+pub(crate) fn strip_comments_and_strings(src: &str, lang: &Language) -> String {
+    let is_python = matches!(lang, Language::External(name) if name == "python");
+    let is_rust = matches!(lang, Language::Rust);
+    let is_ts = matches!(lang, Language::External(name) if name == "typescript");
+    let is_csharp = matches!(lang, Language::External(name) if name == "csharp");
+    let is_cpp = matches!(lang, Language::External(name) if name == "cpp");
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::with_capacity(len);
+    let mut i = 0;
+
+    let copy_balanced_braces = |bytes: &[u8], i: &mut usize, out: &mut Vec<u8>| {
+        let mut depth = 1usize;
+        out.push(b' ');
+        while *i < bytes.len() && depth > 0 {
+            match bytes[*i] {
+                b'{' => {
+                    depth += 1;
+                    out.push(b'{');
+                    *i += 1;
+                }
+                b'}' => {
+                    depth -= 1;
+                    if depth > 0 {
+                        out.push(b'}');
+                    } else {
+                        out.push(b' ');
+                    }
+                    *i += 1;
+                }
+                b'"' | b'\'' => {
+                    let q = bytes[*i];
+                    *i += 1;
+                    while *i < bytes.len() && bytes[*i] != b'\n' {
+                        if bytes[*i] == b'\\' && *i + 1 < bytes.len() {
+                            *i += 2;
+                            continue;
+                        }
+                        if bytes[*i] == q {
+                            *i += 1;
+                            break;
+                        }
+                        *i += 1;
+                    }
+                    out.push(b' ');
+                }
+                b => {
+                    out.push(b);
+                    *i += 1;
+                }
+            }
+        }
+    };
+
+    while i < len {
+        if is_python {
+            // Python `#` line comments
+            if bytes[i] == b'#' {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                out.push(b' ');
+                continue;
+            }
+            // Detect Python string prefix (f/r/b/u combinations) before a quote
+            let mut prefix_end = i;
+            let mut is_fstring = false;
+            if (i == 0 || !is_ident_byte(bytes[i - 1]))
+                && matches!(
+                    bytes[i],
+                    b'f' | b'F' | b'r' | b'R' | b'b' | b'B' | b'u' | b'U'
+                )
+            {
+                let mut k = i;
+                while k < len
+                    && k - i < 2
+                    && matches!(
+                        bytes[k],
+                        b'f' | b'F' | b'r' | b'R' | b'b' | b'B' | b'u' | b'U'
+                    )
+                {
+                    if matches!(bytes[k], b'f' | b'F') {
+                        is_fstring = true;
+                    }
+                    k += 1;
+                }
+                if k < len && (bytes[k] == b'"' || bytes[k] == b'\'') {
+                    prefix_end = k;
+                } else {
+                    is_fstring = false;
+                }
+            }
+            if prefix_end < len && (bytes[prefix_end] == b'"' || bytes[prefix_end] == b'\'') {
+                i = prefix_end;
+                let q = bytes[i];
+                let triple = i + 2 < len && bytes[i + 1] == q && bytes[i + 2] == q;
+                i += if triple { 3 } else { 1 };
+                while i < len && (triple || bytes[i] != b'\n') {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                        continue;
+                    }
+                    if is_fstring && bytes[i] == b'{' {
+                        if i + 1 < len && bytes[i + 1] == b'{' {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        copy_balanced_braces(bytes, &mut i, &mut out);
+                        continue;
+                    }
+                    if triple {
+                        if i + 2 < len && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                            i += 3;
+                            break;
+                        }
+                    } else if bytes[i] == q {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == b'\n' {
+                        out.push(b'\n');
+                    }
+                    i += 1;
+                }
+                out.push(b' ');
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+
+        // C-family / Go / Rust / TypeScript / C#: `//` line comment
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(b' ');
+            continue;
+        }
+        // `/* ... */` block comment (supporting nesting for Rust)
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if is_rust && bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push(b'\n');
+                    }
+                    i += 1;
+                }
+            }
+            out.push(b' ');
+            continue;
+        }
+        // Rust raw strings: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
+        if is_rust && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+            let mut k = i;
+            if k + 1 < len && matches!(bytes[k], b'b' | b'c') && bytes[k + 1] == b'r' {
+                k += 1;
+            }
+            if k < len && bytes[k] == b'r' {
+                let mut h = k + 1;
+                while h < len && bytes[h] == b'#' {
+                    h += 1;
+                }
+                if h < len && bytes[h] == b'"' {
+                    let hashes = h - (k + 1);
+                    i = h + 1;
+                    while i < len {
+                        if bytes[i] == b'"' {
+                            let mut matched = 0usize;
+                            while matched < hashes
+                                && i + 1 + matched < len
+                                && bytes[i + 1 + matched] == b'#'
+                            {
+                                matched += 1;
+                            }
+                            if matched == hashes {
+                                i += 1 + hashes;
+                                break;
+                            }
+                        }
+                        if bytes[i] == b'\n' {
+                            out.push(b'\n');
+                        }
+                        i += 1;
+                    }
+                    out.push(b' ');
+                    continue;
+                }
+            }
+        }
+        // C++ raw string literals: `R"delim(...)delim"`
+        if is_cpp
+            && bytes[i] == b'R'
+            && i + 1 < len
+            && bytes[i + 1] == b'"'
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+        {
+            let delim_start = i + 2;
+            let mut p = delim_start;
+            while p < len && p - delim_start <= 16 && bytes[p] != b'(' && bytes[p] != b'\n' {
+                p += 1;
+            }
+            if p < len && bytes[p] == b'(' {
+                let delim = &bytes[delim_start..p];
+                i = p + 1;
+                while i < len {
+                    if bytes[i] == b')'
+                        && i + 1 + delim.len() < len
+                        && &bytes[i + 1..i + 1 + delim.len()] == delim
+                        && bytes[i + 1 + delim.len()] == b'"'
+                    {
+                        i += 2 + delim.len();
+                        break;
+                    }
+                    if bytes[i] == b'\n' {
+                        out.push(b'\n');
+                    }
+                    i += 1;
+                }
+                out.push(b' ');
+                continue;
+            }
+        }
+        // C# raw string literals `"""..."""` (3+ quotes) and verbatim strings `@"..."`
+        if is_csharp && bytes[i] == b'@' && i + 1 < len && bytes[i + 1] == b'"' {
+            i += 2;
+            while i < len {
+                if bytes[i] == b'"' {
+                    if i + 1 < len && bytes[i + 1] == b'"' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push(b'\n');
+                }
+                i += 1;
+            }
+            out.push(b' ');
+            continue;
+        }
+        if is_csharp
+            && bytes[i] == b'"'
+            && i + 2 < len
+            && bytes[i + 1] == b'"'
+            && bytes[i + 2] == b'"'
+        {
+            let mut quotes = 0usize;
+            while i + quotes < len && bytes[i + quotes] == b'"' {
+                quotes += 1;
+            }
+            i += quotes;
+            while i < len {
+                if bytes[i] == b'"' {
+                    let mut run = 0usize;
+                    while i + run < len && bytes[i + run] == b'"' {
+                        run += 1;
+                    }
+                    if run >= quotes {
+                        i += run;
+                        break;
+                    }
+                    i += run;
+                    continue;
+                }
+                if bytes[i] == b'\n' {
+                    out.push(b'\n');
+                }
+                i += 1;
+            }
+            out.push(b' ');
+            continue;
+        }
+        // Double-quoted strings (multi-line allowed in Rust; single-line otherwise)
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < len && (is_rust || bytes[i] != b'\n') {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push(b'\n');
+                }
+                i += 1;
+            }
+            out.push(b' ');
+            continue;
+        }
+        // Backtick raw/template strings (Go / TS — preserve TS `${...}` expressions)
+        if bytes[i] == b'`' && !is_rust {
+            i += 1;
+            while i < len {
+                if is_ts && bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if is_ts && bytes[i] == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+                    i += 2;
+                    copy_balanced_braces(bytes, &mut i, &mut out);
+                    continue;
+                }
+                if bytes[i] == b'`' {
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push(b'\n');
+                }
+                i += 1;
+            }
+            out.push(b' ');
+            continue;
+        }
+        // Single-quoted strings/chars (skip lifetimes `'a` in Rust!)
+        if bytes[i] == b'\'' {
+            if is_rust {
+                // In Rust, `'a` is a lifetime unless closed on this line like `'x'` or `'\n'`.
+                let is_char_lit = (i + 2 < len && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'')
+                    || (i + 3 < len && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'');
+                if !is_char_lit {
+                    out.push(bytes[i]);
+                    i += 1;
+                    continue;
+                }
+            }
+            i += 1;
+            while i < len && bytes[i] != b'\n' {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(b' ');
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+
+    String::from_utf8(out).unwrap_or_else(|_| src.to_string())
 }
 
 pub fn count_identifier_occurrences(sources: &[String], ident: &str) -> usize {
@@ -395,5 +768,53 @@ mod tests {
     fn counts_whole_identifier_boundaries() {
         let srcs = vec!["fn foo() { foo(); foobar(); _foo(); }".to_string()];
         assert_eq!(count_identifier_occurrences(&srcs, "foo"), 2);
+    }
+
+    #[test]
+    fn strips_comments_and_strings_for_lexical_counts() {
+        let rust_src = r#"
+// foo in line comment
+/* nested /* foo */ foo */
+pub fn foo<'a>(s: &'a str) -> &'a str {
+    let label = "foo in string";
+    let ch = 'f';
+    foo(s)
+}
+"#;
+        let rust_clean = strip_comments_and_strings(rust_src, &Language::Rust);
+        assert_eq!(count_identifier_occurrences(&[rust_clean], "foo"), 2);
+
+        let go_src = r#"
+// foo in comment
+/* foo in block */
+func foo() string {
+    a := "foo"
+    b := `foo raw`
+    return foo()
+}
+"#;
+        let go_clean = strip_comments_and_strings(go_src, &Language::Go);
+        assert_eq!(count_identifier_occurrences(&[go_clean], "foo"), 2);
+
+        let py_src = "# foo comment\ndef foo():\n    doc = \"\"\"foo in docstring\"\"\"\n    s = 'foo'\n    f = f\"foo {foo()} {{foo}}\"\n    return foo()\n";
+        let py_clean = strip_comments_and_strings(py_src, &Language::External("python".into()));
+        assert_eq!(count_identifier_occurrences(&[py_clean], "foo"), 3);
+
+        let rust_raw = "fn foo() { let a = r#\"foo\nfoo\"#; let b = \"multi\nfoo\"; foo(); }";
+        let rust_raw_clean = strip_comments_and_strings(rust_raw, &Language::Rust);
+        assert_eq!(count_identifier_occurrences(&[rust_raw_clean], "foo"), 2);
+
+        let ts_tpl = "function foo() { return `foo ${foo()}`; }";
+        let ts_clean = strip_comments_and_strings(ts_tpl, &Language::External("typescript".into()));
+        assert_eq!(count_identifier_occurrences(&[ts_clean], "foo"), 2);
+
+        let cs_raw =
+            "class C { void foo() { var a = @\"foo\nfoo\"; var b = \"\"\"\nfoo\n\"\"\"; foo(); } }";
+        let cs_clean = strip_comments_and_strings(cs_raw, &Language::External("csharp".into()));
+        assert_eq!(count_identifier_occurrences(&[cs_clean], "foo"), 2);
+
+        let cpp_raw = "void foo() { const char* s = R\"tag(foo\nfoo)tag\"; foo(); }";
+        let cpp_clean = strip_comments_and_strings(cpp_raw, &Language::External("cpp".into()));
+        assert_eq!(count_identifier_occurrences(&[cpp_clean], "foo"), 2);
     }
 }

@@ -320,7 +320,7 @@ impl LanguageAdapter for GoAdapter {
 
     fn doctor_checks(&self, workspace: &WorkspaceRoot) -> Vec<DoctorCheck> {
         let has_go = !workspace.go_modules.is_empty();
-        vec![
+        let mut checks = vec![
             match probe_version_line("go", &["version"]) {
                 Some(version) => DoctorCheck {
                     id: "go_toolchain".to_string(),
@@ -346,7 +346,11 @@ impl LanguageAdapter for GoAdapter {
                 },
             },
             check_go_helper(workspace, has_go),
-        ]
+        ];
+        if has_go {
+            checks.push(check_go_workspace(workspace));
+        }
+        checks
     }
 }
 
@@ -356,7 +360,11 @@ fn check_go_helper(workspace: &WorkspaceRoot, has_go: bool) -> DoctorCheck {
         Ok(None) => {
             return DoctorCheck {
                 id: "go_helper".to_string(),
-                status: CheckStatus::Warn,
+                status: if has_go {
+                    CheckStatus::Fail
+                } else {
+                    CheckStatus::Warn
+                },
                 summary: "sirius-go-helper companion binary was not found.".to_string(),
                 provenance: Provenance::Advisory,
                 path: None,
@@ -417,6 +425,102 @@ fn check_go_helper(workspace: &WorkspaceRoot, has_go: bool) -> DoctorCheck {
                 "Verify sirius-go-helper is executable and speaks sirius.code.v1.".to_string(),
             ),
         },
+    }
+}
+
+fn check_go_workspace(workspace: &WorkspaceRoot) -> DoctorCheck {
+    let timeout = sirius_core::policy::configured_subprocess_timeout(30);
+    let has_go_work = workspace.root.join("go.work").is_file();
+
+    let run_go_list = |mod_dir: Option<&Path>, disable_work: bool| -> Result<(), String> {
+        let mut cmd = Command::new("go");
+        cmd.args(["list", "-m"]);
+        cmd.env("GOPROXY", "off");
+        if disable_work {
+            cmd.env("GOWORK", "off");
+        }
+        sirius_core::policy::ensure_writable_go_cache_env(&mut cmd);
+        match mod_dir {
+            Some(dir) => workspace.prepare_go_module_command(&mut cmd, dir)?,
+            None => workspace.prepare_command(&mut cmd)?,
+        }
+        let output = sirius_core::policy::run_bounded_command(
+            &mut cmd,
+            None,
+            timeout,
+            64 * 1024,
+            64 * 1024,
+            "go list -m",
+        )?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("go list -m failed");
+            Err(detail.to_string())
+        }
+    };
+
+    if has_go_work {
+        if let Err(err) = run_go_list(None, false) {
+            return DoctorCheck {
+                id: "go_workspace".to_string(),
+                status: CheckStatus::Fail,
+                summary: format!("Go workspace (go.work) failed to resolve: {err}"),
+                provenance: Provenance::CompilerVerified,
+                path: Some(workspace.root.join("go.work").display().to_string()),
+                version: None,
+                hint: Some(
+                    "Fix invalid `go.work` directives or missing module directories so Go semantic tools can load the workspace."
+                        .to_string(),
+                ),
+            };
+        }
+    } else {
+        for go_mod in &workspace.go_modules {
+            let Some(mod_dir) = go_mod.parent() else {
+                continue;
+            };
+            if let Err(err) = run_go_list(Some(mod_dir), true) {
+                return DoctorCheck {
+                    id: "go_workspace".to_string(),
+                    status: CheckStatus::Fail,
+                    summary: format!(
+                        "Go module failed to resolve ({}): {err}",
+                        mod_dir.display()
+                    ),
+                    provenance: Provenance::CompilerVerified,
+                    path: Some(go_mod.display().to_string()),
+                    version: None,
+                    hint: Some(
+                        "Fix `go.mod` syntax or module paths so Go semantic tools can load the workspace."
+                            .to_string(),
+                    ),
+                };
+            }
+        }
+    }
+
+    DoctorCheck {
+        id: "go_workspace".to_string(),
+        status: CheckStatus::Pass,
+        summary: format!(
+            "Go workspace resolved cleanly ({} module{}).",
+            workspace.go_modules.len(),
+            if workspace.go_modules.len() == 1 {
+                ""
+            } else {
+                "s"
+            }
+        ),
+        provenance: Provenance::CompilerVerified,
+        path: None,
+        version: None,
+        hint: None,
     }
 }
 

@@ -9,6 +9,7 @@ import (
 	"go/build"
 	"go/importer"
 	"go/parser"
+	"go/scanner"
 	"go/token"
 	"go/types"
 	"io"
@@ -78,7 +79,7 @@ func collectGoImpactWithHooks(
 	}
 
 	refs, warnings, verified := resolveGoModuleWithTypes(wsRoot, targetRel, targetLine, leaf, beforeTypeRead)
-	warnings = capWarnings(warnings, 5)
+	warnings = capWarnings(warnings, 8)
 	if verified {
 		return ImpactResponse{
 			OK:         true,
@@ -109,6 +110,178 @@ func collectGoImpactWithHooks(
 	}, nil
 }
 
+func readGoModPathInRoot(root *confinedRoot, dirSegs []string) string {
+	modFileSegs := make([]string, 0, len(dirSegs)+1)
+	modFileSegs = append(modFileSegs, dirSegs...)
+	modFileSegs = append(modFileSegs, "go.mod")
+	data, err := root.readRegularFile(modFileSegs)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "module ") {
+			fields := strings.Fields(trimmed)
+			if len(fields) >= 2 {
+				return strings.Trim(fields[1], `"`)
+			}
+		}
+	}
+	return ""
+}
+
+func parseGoWorkUseDirs(data []byte) ([]string, error) {
+	var dirs []string
+	inUseBlock := false
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := rawLine
+		if idx := strings.Index(line, "//"); idx >= 0 {
+			line = line[:idx]
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if inUseBlock {
+			if line == ")" {
+				inUseBlock = false
+				continue
+			}
+			if strings.HasSuffix(line, ")") {
+				line = strings.TrimSpace(strings.TrimSuffix(line, ")"))
+				inUseBlock = false
+			}
+			for _, tok := range splitQuotedTokens(line) {
+				if tok != "" {
+					dirs = append(dirs, tok)
+				}
+			}
+			continue
+		}
+		if line == "use (" || strings.HasPrefix(line, "use(") {
+			rest := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(strings.TrimPrefix(line, "use")), "("))
+			if strings.HasSuffix(rest, ")") {
+				rest = strings.TrimSpace(strings.TrimSuffix(rest, ")"))
+				for _, tok := range splitQuotedTokens(rest) {
+					if tok != "" {
+						dirs = append(dirs, tok)
+					}
+				}
+			} else {
+				for _, tok := range splitQuotedTokens(rest) {
+					if tok != "" {
+						dirs = append(dirs, tok)
+					}
+				}
+				inUseBlock = true
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "use ") || strings.HasPrefix(line, "use\t") {
+			rest := strings.TrimSpace(line[len("use"):])
+			if strings.HasPrefix(rest, "(") {
+				rest = strings.TrimSpace(rest[1:])
+				if strings.HasSuffix(rest, ")") {
+					rest = strings.TrimSpace(strings.TrimSuffix(rest, ")"))
+				} else {
+					inUseBlock = true
+				}
+			}
+			for _, tok := range splitQuotedTokens(rest) {
+				if tok != "" {
+					dirs = append(dirs, tok)
+				}
+			}
+		}
+	}
+	return dirs, nil
+}
+
+func splitQuotedTokens(s string) []string {
+	var out []string
+	var cur strings.Builder
+	var quote rune
+	inTok := false
+	for _, r := range s {
+		if quote != 0 {
+			if r == quote {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+			continue
+		}
+		switch r {
+		case '"', '\'', '`':
+			quote = r
+			inTok = true
+		case ' ', '\t', '\r':
+			if inTok {
+				out = append(out, cur.String())
+				cur.Reset()
+				inTok = false
+			}
+		default:
+			cur.WriteRune(r)
+			inTok = true
+		}
+	}
+	if inTok {
+		out = append(out, cur.String())
+	}
+	return out
+}
+
+type goWorkspaceModule struct {
+	relSegs    []string
+	relPrefix  string
+	modPath    string
+	root       *confinedRoot
+	metaBefore dirMeta
+	metaErr    error
+}
+
+func findGoWorkInRoot(wsRoot *confinedRoot, modRelSegs []string) ([]string, []string, bool, error) {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("GOWORK")), "off") {
+		return nil, nil, false, nil
+	}
+	for depth := len(modRelSegs); depth >= 0; depth-- {
+		cand := modRelSegs[:depth]
+		workSegs := make([]string, 0, len(cand)+1)
+		workSegs = append(workSegs, cand...)
+		workSegs = append(workSegs, "go.work")
+		data, err := wsRoot.readRegularFile(workSegs)
+		if err != nil {
+			continue
+		}
+		useDirs, parseErr := parseGoWorkUseDirs(data)
+		if parseErr != nil {
+			return append([]string(nil), cand...), nil, true, parseErr
+		}
+		return append([]string(nil), cand...), useDirs, true, nil
+	}
+	return nil, nil, false, nil
+}
+
+func goFileMentionsIdent(src []byte, ident string) bool {
+	if ident == "" {
+		return false
+	}
+	var sc scanner.Scanner
+	fset := token.NewFileSet()
+	file := fset.AddFile("", fset.Base(), len(src))
+	sc.Init(file, src, nil, 0)
+	for {
+		_, tok, lit := sc.Scan()
+		if tok == token.EOF {
+			return false
+		}
+		if tok == token.IDENT && lit == ident {
+			return true
+		}
+	}
+}
+
 func findGoModuleRootInRoot(wsRoot *confinedRoot, targetRel string) (modRelSegs []string, modPath string) {
 	segs, err := parseRelScopeSegments(targetRel)
 	if err != nil || len(segs) == 0 {
@@ -120,17 +293,8 @@ func findGoModuleRootInRoot(wsRoot *confinedRoot, targetRel string) (modRelSegs 
 		modFileSegs := make([]string, 0, len(cand)+1)
 		modFileSegs = append(modFileSegs, cand...)
 		modFileSegs = append(modFileSegs, "go.mod")
-		if data, readErr := wsRoot.readRegularFile(modFileSegs); readErr == nil {
-			for _, line := range strings.Split(string(data), "\n") {
-				trimmed := strings.TrimSpace(line)
-				if strings.HasPrefix(trimmed, "module ") {
-					fields := strings.Fields(trimmed)
-					if len(fields) >= 2 {
-						return append([]string(nil), cand...), strings.Trim(fields[1], `"`)
-					}
-				}
-			}
-			return append([]string(nil), cand...), ""
+		if _, readErr := wsRoot.readRegularFile(modFileSegs); readErr == nil {
+			return append([]string(nil), cand...), readGoModPathInRoot(wsRoot, cand)
 		}
 	}
 	return append([]string(nil), dirSegs...), ""
@@ -160,6 +324,7 @@ type goListPkg struct {
 	Error        *goListError  `json:"Error"`
 	DepsErrors   []goListError `json:"DepsErrors"`
 	relDirSegs   []string
+	modIdx       int
 }
 
 type confinedPkgManifest struct {
@@ -209,7 +374,7 @@ func equalStringSlices(a, b []string) bool {
 }
 
 func parseGoFlagsTags(goflags string) []string {
-	fields := strings.Fields(goflags)
+	fields := splitQuotedTokens(goflags)
 	var tags []string
 	for i := 0; i < len(fields); i++ {
 		f := fields[i]
@@ -233,6 +398,64 @@ func parseGoFlagsTags(goflags string) []string {
 		}
 	}
 	return tags
+}
+
+func formatBuildContext(bctx build.Context) string {
+	cgo := "0"
+	if bctx.CgoEnabled {
+		cgo = "1"
+	}
+	if len(bctx.BuildTags) > 0 {
+		tags := append([]string(nil), bctx.BuildTags...)
+		sort.Strings(tags)
+		return fmt.Sprintf("GOOS=%s GOARCH=%s cgo=%s tags=%s", bctx.GOOS, bctx.GOARCH, cgo, strings.Join(tags, ","))
+	}
+	return fmt.Sprintf("GOOS=%s GOARCH=%s cgo=%s", bctx.GOOS, bctx.GOARCH, cgo)
+}
+
+func collectExcludedGoFiles(tree *confinedModuleTree, expected map[string]confinedPkgManifest, modRelPrefix, leaf string) (allExcluded []string, mentioning []string) {
+	relDirs := make([]string, 0, len(tree.dirs))
+	for relDir := range tree.dirs {
+		relDirs = append(relDirs, relDir)
+	}
+	sort.Strings(relDirs)
+	for _, relDir := range relDirs {
+		files := tree.dirs[relDir]
+		included := make(map[string]bool)
+		if m, ok := expected[relDir]; ok {
+			for _, f := range m.GoFiles {
+				included[f] = true
+			}
+			for _, f := range m.CgoFiles {
+				included[f] = true
+			}
+			for _, f := range m.TestGoFiles {
+				included[f] = true
+			}
+			for _, f := range m.XTestGoFiles {
+				included[f] = true
+			}
+		}
+		names := make([]string, 0, len(files))
+		for name := range files {
+			if strings.HasSuffix(name, ".go") && !included[name] {
+				names = append(names, name)
+			}
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			modRel := name
+			if relDir != "" {
+				modRel = relDir + "/" + name
+			}
+			wsRel := joinRelSlash(modRelPrefix, modRel)
+			allExcluded = append(allExcluded, wsRel)
+			if goFileMentionsIdent(files[name], leaf) {
+				mentioning = append(mentioning, wsRel)
+			}
+		}
+	}
+	return allExcluded, mentioning
 }
 
 func buildContextFromGoToolchain(modRoot *confinedRoot) build.Context {
@@ -480,12 +703,17 @@ func deriveModuleRelSegs(p goListPkg, modPath string) ([]string, bool) {
 	return nil, false
 }
 
-func listActiveModulePackages(modRoot *confinedRoot, modPath string) (modulePkgs map[string]goListPkg, depPkgs map[string]goListPkg, exports map[string]string, listErrs []string) {
+func listActiveWorkspacePackages(
+	listRoot *confinedRoot,
+	listPatterns []string,
+	modules []goWorkspaceModule,
+) (modulePkgs map[string]goListPkg, depPkgs map[string]goListPkg, exports map[string]string, listErrs []string) {
 	modulePkgs = make(map[string]goListPkg)
 	depPkgs = make(map[string]goListPkg)
 	exports = make(map[string]string)
 
-	stdoutBytes, stderrBytes, runErr := modRoot.runCommand("go", "list", "-e", "-export", "-json", "-deps", "-test", "./...")
+	args := append([]string{"list", "-e", "-export", "-json", "-deps", "-test"}, listPatterns...)
+	stdoutBytes, stderrBytes, runErr := listRoot.runCommand("go", args...)
 	if runErr != nil {
 		msg := strings.TrimSpace(string(stderrBytes))
 		if msg == "" {
@@ -517,13 +745,26 @@ func listActiveModulePackages(modRoot *confinedRoot, modPath string) (modulePkgs
 		if p.Dir == "" {
 			continue
 		}
-		if relSegs, ok := deriveModuleRelSegs(p, modPath); ok {
+		matchedMod := -1
+		var matchedRel []string
+		for idx, mod := range modules {
+			if p.Module != nil && mod.modPath != "" && p.Module.Path != mod.modPath {
+				continue
+			}
+			if relSegs, ok := deriveModuleRelSegs(p, mod.modPath); ok {
+				matchedMod = idx
+				matchedRel = relSegs
+				break
+			}
+		}
+		if matchedMod >= 0 {
 			// Verify the derived relative directory exists as a non-symlink directory strictly
 			// beneath the retained module root descriptor.
-			sub, openErr := modRoot.openSubdir(relSegs)
+			sub, openErr := modules[matchedMod].root.openSubdir(matchedRel)
 			if openErr == nil {
 				sub.Close()
-				p.relDirSegs = relSegs
+				p.relDirSegs = matchedRel
+				p.modIdx = matchedMod
 				modulePkgs[p.ImportPath] = p
 				if p.Error != nil && strings.TrimSpace(p.Error.Err) != "" {
 					listErrs = append(listErrs, fmt.Sprintf("package %s: %s", p.ImportPath, strings.TrimSpace(p.Error.Err)))
@@ -546,20 +787,18 @@ func listActiveModulePackages(modRoot *confinedRoot, modPath string) (modulePkgs
 }
 
 type moduleTypeChecker struct {
-	fset         *token.FileSet
-	modRoot      *confinedRoot
-	modRelPrefix string
-	modPath      string
-	stdImporter  types.Importer
-	activePkgs   map[string]goListPkg
-	depPkgs      map[string]goListPkg
-	pkgCache     map[string]*types.Package
-	inProgress   map[string]bool
-	fileLines    map[string][]string
-	funcSpans    map[string][]funcSpan
-	info         *types.Info
-	errors       []string
-	beforeRead   func(rel string)
+	fset        *token.FileSet
+	modules     []goWorkspaceModule
+	stdImporter types.Importer
+	activePkgs  map[string]goListPkg
+	depPkgs     map[string]goListPkg
+	pkgCache    map[string]*types.Package
+	inProgress  map[string]bool
+	fileLines   map[string][]string
+	funcSpans   map[string][]funcSpan
+	info        *types.Info
+	errors      []string
+	beforeRead  func(rel string)
 }
 
 func (m *moduleTypeChecker) Import(importPath string) (*types.Package, error) {
@@ -625,7 +864,8 @@ func (m *moduleTypeChecker) checkDepPackage(importPath string, pinfo goListPkg) 
 	return nil, err
 }
 
-func (m *moduleTypeChecker) parseFiles(pkgRelSegs []string, names []string) ([]*ast.File, error) {
+func (m *moduleTypeChecker) parseFiles(modIdx int, pkgRelSegs []string, names []string) ([]*ast.File, error) {
+	mod := m.modules[modIdx]
 	files := make([]*ast.File, 0, len(names))
 	for _, name := range names {
 		if !isSinglePathComponent(name) {
@@ -635,11 +875,11 @@ func (m *moduleTypeChecker) parseFiles(pkgRelSegs []string, names []string) ([]*
 		modFileSegs := make([]string, 0, len(pkgRelSegs)+1)
 		modFileSegs = append(modFileSegs, pkgRelSegs...)
 		modFileSegs = append(modFileSegs, name)
-		wsRel := joinRelSlash(m.modRelPrefix, strings.Join(modFileSegs, "/"))
+		wsRel := joinRelSlash(mod.relPrefix, strings.Join(modFileSegs, "/"))
 		if m.beforeRead != nil {
 			m.beforeRead(wsRel)
 		}
-		src, readErr := m.modRoot.readRegularFile(modFileSegs)
+		src, readErr := mod.root.readRegularFile(modFileSegs)
 		if readErr != nil {
 			m.errors = append(m.errors, fmt.Sprintf("read %s: %v", wsRel, readErr))
 			continue
@@ -685,7 +925,7 @@ func (m *moduleTypeChecker) checkActivePackage(importPath string, includeTests b
 		return nil, cgoErr
 	}
 
-	nonTestFiles, err := m.parseFiles(pinfo.relDirSegs, pinfo.GoFiles)
+	nonTestFiles, err := m.parseFiles(pinfo.modIdx, pinfo.relDirSegs, pinfo.GoFiles)
 	if err != nil {
 		return nil, err
 	}
@@ -714,7 +954,7 @@ func (m *moduleTypeChecker) checkActivePackage(importPath string, includeTests b
 
 	if includeTests {
 		if len(pinfo.TestGoFiles) > 0 {
-			internalTests, testErr := m.parseFiles(pinfo.relDirSegs, pinfo.TestGoFiles)
+			internalTests, testErr := m.parseFiles(pinfo.modIdx, pinfo.relDirSegs, pinfo.TestGoFiles)
 			if testErr == nil {
 				combined := make([]*ast.File, 0, len(nonTestFiles)+len(internalTests))
 				combined = append(combined, nonTestFiles...)
@@ -731,7 +971,7 @@ func (m *moduleTypeChecker) checkActivePackage(importPath string, includeTests b
 			}
 		}
 		if len(pinfo.XTestGoFiles) > 0 {
-			xtests, xerr := m.parseFiles(pinfo.relDirSegs, pinfo.XTestGoFiles)
+			xtests, xerr := m.parseFiles(pinfo.modIdx, pinfo.relDirSegs, pinfo.XTestGoFiles)
 			if xerr == nil && len(xtests) > 0 {
 				_, _ = conf.Check(importPath+"_test", m.fset, xtests, m.info)
 			}
@@ -741,6 +981,50 @@ func (m *moduleTypeChecker) checkActivePackage(importPath string, includeTests b
 	return primaryPkg, nil
 }
 
+func formatCappedFiles(files []string, limit int) string {
+	if len(files) <= limit {
+		return strings.Join(files, ", ")
+	}
+	return fmt.Sprintf("%s, ... and %d more", strings.Join(files[:limit], ", "), len(files)-limit)
+}
+
+func detectUnloadedGoWorkspaceFiles(wsRoot *confinedRoot, loadedPrefixes map[string]bool, leaf string) (mentioning []string) {
+	collected, err := wsRoot.collectGoFiles("", true, nil)
+	if err != nil {
+		return nil
+	}
+	dirToModPrefix := map[string]string{}
+	for _, gf := range collected.Files {
+		rel := gf.RelPath
+		// Match Go tooling's standard ignore rules for testdata/ and _-prefixed dirs.
+		skipIgnored := false
+		for _, seg := range strings.Split(path.Dir(rel), "/") {
+			if seg == "testdata" || strings.HasPrefix(seg, "_") {
+				skipIgnored = true
+				break
+			}
+		}
+		if skipIgnored {
+			continue
+		}
+		dir := path.Dir(rel)
+		modPrefix, cached := dirToModPrefix[dir]
+		if !cached {
+			modSegs, _ := findGoModuleRootInRoot(wsRoot, rel)
+			modPrefix = strings.Join(modSegs, "/")
+			dirToModPrefix[dir] = modPrefix
+		}
+		if loadedPrefixes[modPrefix] {
+			continue
+		}
+		if goFileMentionsIdent(gf.Content, leaf) {
+			mentioning = append(mentioning, rel)
+		}
+	}
+	sort.Strings(mentioning)
+	return mentioning
+}
+
 func resolveGoModuleWithTypes(
 	wsRoot *confinedRoot,
 	targetRel string,
@@ -748,38 +1032,175 @@ func resolveGoModuleWithTypes(
 	leaf string,
 	beforeRead func(rel string),
 ) ([]ImpactRef, []string, bool) {
-	modRelSegs, modPath := findGoModuleRootInRoot(wsRoot, targetRel)
-	modRoot, err := wsRoot.openSubdir(modRelSegs)
-	if err != nil {
-		return nil, []string{fmt.Sprintf("open Go module root: %v", err)}, false
+	targetModSegs, targetModPath := findGoModuleRootInRoot(wsRoot, targetRel)
+	targetModPrefix := strings.Join(targetModSegs, "/")
+
+	workSegs, workUseDirs, hasWork, workErr := findGoWorkInRoot(wsRoot, targetModSegs)
+	if workErr != nil {
+		return nil, []string{fmt.Sprintf("parse go.work: %v", workErr)}, false
 	}
-	defer modRoot.Close()
+
+	var modules []goWorkspaceModule
+	var listRoot *confinedRoot
+	var listPatterns []string
+	closeAll := func() {
+		for _, m := range modules {
+			if m.root != nil {
+				m.root.Close()
+			}
+		}
+		if listRoot != nil && listRoot != wsRoot {
+			alreadyClosed := false
+			for _, m := range modules {
+				if m.root == listRoot {
+					alreadyClosed = true
+					break
+				}
+			}
+			if !alreadyClosed {
+				listRoot.Close()
+			}
+		}
+	}
+	defer closeAll()
+
+	useWorkspace := false
+	if hasWork && len(workUseDirs) > 0 {
+		workPrefix := strings.Join(workSegs, "/")
+		var workMods []goWorkspaceModule
+		seenPrefixes := make(map[string]bool)
+		targetIncluded := false
+		for _, rawDir := range workUseDirs {
+			cleaned := path.Clean(strings.ReplaceAll(rawDir, "\\", "/"))
+			if strings.HasPrefix(cleaned, "/") || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+				return nil, []string{fmt.Sprintf("go.work use directory %q escapes workspace root", rawDir)}, false
+			}
+			fullRel := cleaned
+			if workPrefix != "" {
+				if cleaned == "." {
+					fullRel = workPrefix
+				} else {
+					fullRel = path.Clean(workPrefix + "/" + cleaned)
+				}
+			}
+			if fullRel == ".." || strings.HasPrefix(fullRel, "../") {
+				return nil, []string{fmt.Sprintf("go.work use directory %q escapes workspace root", rawDir)}, false
+			}
+			segs, segErr := parseRelScopeSegments(fullRel)
+			if segErr != nil {
+				return nil, []string{fmt.Sprintf("invalid go.work use directory %q: %v", rawDir, segErr)}, false
+			}
+			prefix := strings.Join(segs, "/")
+			if seenPrefixes[prefix] {
+				continue
+			}
+			seenPrefixes[prefix] = true
+			mRoot, openErr := wsRoot.openSubdir(segs)
+			if openErr != nil {
+				return nil, []string{fmt.Sprintf("open go.work module %q: %v", rawDir, openErr)}, false
+			}
+			mp := readGoModPathInRoot(wsRoot, segs)
+			meta, mErr := mRoot.statMeta()
+			workMods = append(workMods, goWorkspaceModule{
+				relSegs:    segs,
+				relPrefix:  prefix,
+				modPath:    mp,
+				root:       mRoot,
+				metaBefore: meta,
+				metaErr:    mErr,
+			})
+			if prefix == targetModPrefix {
+				targetIncluded = true
+			}
+		}
+		if targetIncluded && len(workMods) > 0 {
+			useWorkspace = true
+			modules = workMods
+			lr, lrErr := wsRoot.openSubdir(workSegs)
+			if lrErr != nil {
+				return nil, []string{fmt.Sprintf("open go.work directory: %v", lrErr)}, false
+			}
+			listRoot = lr
+			for _, m := range modules {
+				relFromWork := m.relPrefix
+				if workPrefix != "" {
+					relFromWork = strings.TrimPrefix(m.relPrefix, workPrefix)
+					relFromWork = strings.TrimPrefix(relFromWork, "/")
+				}
+				if relFromWork == "" {
+					listPatterns = append(listPatterns, "./...")
+				} else {
+					listPatterns = append(listPatterns, "./"+relFromWork+"/...")
+				}
+			}
+		} else {
+			for _, m := range workMods {
+				if m.root != nil {
+					m.root.Close()
+				}
+			}
+		}
+	}
+
+	if !useWorkspace {
+		modRoot, err := wsRoot.openSubdir(targetModSegs)
+		if err != nil {
+			return nil, []string{fmt.Sprintf("open Go module root: %v", err)}, false
+		}
+		meta, mErr := modRoot.statMeta()
+		modules = []goWorkspaceModule{{
+			relSegs:    targetModSegs,
+			relPrefix:  targetModPrefix,
+			modPath:    targetModPath,
+			root:       modRoot,
+			metaBefore: meta,
+			metaErr:    mErr,
+		}}
+		listRoot = modRoot
+		listPatterns = []string{"./..."}
+	}
 
 	wsMetaBefore, wsMetaBeforeErr := wsRoot.statMeta()
-	modMetaBefore, modMetaBeforeErr := modRoot.statMeta()
 
-	activePkgs, depPkgs, exports, listErrs := listActiveModulePackages(modRoot, modPath)
+	activePkgs, depPkgs, exports, listErrs := listActiveWorkspacePackages(listRoot, listPatterns, modules)
 
 	wsMetaAfter, wsMetaAfterErr := wsRoot.statMeta()
-	modMetaAfter, modMetaAfterErr := modRoot.statMeta()
 	if wsMetaBeforeErr == nil && wsMetaAfterErr == nil && wsMetaBefore != wsMetaAfter {
 		listErrs = append(listErrs, "workspace root directory metadata changed during go list (possible concurrent rename/swap)")
 	}
-	if modMetaBeforeErr == nil && modMetaAfterErr == nil && modMetaBefore != modMetaAfter {
-		listErrs = append(listErrs, "Go module root directory metadata changed during go list (possible concurrent rename/swap)")
+	for _, m := range modules {
+		modMetaAfter, modMetaAfterErr := m.root.statMeta()
+		if m.metaErr == nil && modMetaAfterErr == nil && m.metaBefore != modMetaAfter {
+			listErrs = append(listErrs, "Go module root directory metadata changed during go list (possible concurrent rename/swap)")
+		}
 	}
 
-	// Independently verify `go list`'s active package and file manifest against the retained
-	// module descriptor using in-memory build-constraint evaluation, so a concurrent swap
-	// during `go list` cannot silently omit callers or tests under `compiler_verified`.
+	// Independently verify `go list`'s active package and file manifest against each retained
+	// module descriptor using in-memory build-constraint evaluation, and collect build-excluded
+	// `.go` files so build-constrained callers are never silently omitted without disclosure.
+	var bctx build.Context
+	var allExcludedGo []string
+	var excludedMentioning []string
 	if len(activePkgs) > 0 {
-		tree, treeErr := modRoot.walkGoModuleTree()
-		if treeErr != nil {
-			listErrs = append(listErrs, fmt.Sprintf("confined module manifest scan failed: %v", treeErr))
-		} else {
-			expected, evalErrs := evaluateConfinedModuleManifest(tree, buildContextFromGoToolchain(modRoot))
+		bctx = buildContextFromGoToolchain(listRoot)
+		for idx, m := range modules {
+			modActive := make(map[string]goListPkg)
+			for imp, p := range activePkgs {
+				if p.modIdx == idx {
+					modActive[imp] = p
+				}
+			}
+			tree, treeErr := m.root.walkGoModuleTree()
+			if treeErr != nil {
+				listErrs = append(listErrs, fmt.Sprintf("confined module manifest scan failed: %v", treeErr))
+				continue
+			}
+			expected, evalErrs := evaluateConfinedModuleManifest(tree, bctx)
 			listErrs = append(listErrs, evalErrs...)
-			listErrs = append(listErrs, validateActivePackagesAgainstManifest(activePkgs, expected, modPath)...)
+			listErrs = append(listErrs, validateActivePackagesAgainstManifest(modActive, expected, m.modPath)...)
+			excl, ment := collectExcludedGoFiles(tree, expected, m.relPrefix, leaf)
+			allExcludedGo = append(allExcludedGo, excl...)
+			excludedMentioning = append(excludedMentioning, ment...)
 		}
 	}
 
@@ -794,17 +1215,15 @@ func resolveGoModuleWithTypes(
 	combinedStd := &fallbackImporter{primary: exportImporter, fallback: defaultImp}
 
 	checker := &moduleTypeChecker{
-		fset:         fset,
-		modRoot:      modRoot,
-		modRelPrefix: strings.Join(modRelSegs, "/"),
-		modPath:      modPath,
-		stdImporter:  combinedStd,
-		activePkgs:   activePkgs,
-		depPkgs:      depPkgs,
-		pkgCache:     make(map[string]*types.Package),
-		inProgress:   make(map[string]bool),
-		fileLines:    make(map[string][]string),
-		funcSpans:    make(map[string][]funcSpan),
+		fset:        fset,
+		modules:     modules,
+		stdImporter: combinedStd,
+		activePkgs:  activePkgs,
+		depPkgs:     depPkgs,
+		pkgCache:    make(map[string]*types.Package),
+		inProgress:  make(map[string]bool),
+		fileLines:   make(map[string][]string),
+		funcSpans:   make(map[string][]funcSpan),
 		info: &types.Info{
 			Defs:       make(map[*ast.Ident]types.Object),
 			Uses:       make(map[*ast.Ident]types.Object),
@@ -827,7 +1246,7 @@ func resolveGoModuleWithTypes(
 	}
 	sort.Strings(sortedImports)
 
-	// Type-check every active package in the module (honoring active build constraints).
+	// Type-check every active package across all loaded workspace modules.
 	for _, imp := range sortedImports {
 		_, _ = checker.checkActivePackage(imp, true)
 	}
@@ -953,7 +1372,105 @@ func resolveGoModuleWithTypes(
 		return refs[i].Column < refs[j].Column
 	})
 
-	return refs, nil, true
+	var disclosures []string
+
+	// Disclose active build context when build-constrained .go files mention the target.
+	if len(excludedMentioning) > 0 {
+		sort.Strings(excludedMentioning)
+		ctxLabel := formatBuildContext(bctx)
+		disclosures = append(disclosures, fmt.Sprintf(
+			"build context (%s) excluded %d file(s) mentioning %q (not type-checked in this build context): %s",
+			ctxLabel, len(excludedMentioning), leaf, formatCappedFiles(excludedMentioning, 5),
+		))
+	}
+	_ = allExcludedGo
+
+	// Disclose sibling Go modules outside active module/go.work when they mention the target.
+	loadedPrefixes := make(map[string]bool, len(modules))
+	for _, m := range modules {
+		loadedPrefixes[m.relPrefix] = true
+	}
+	unloadedMentioning := detectUnloadedGoWorkspaceFiles(wsRoot, loadedPrefixes, leaf)
+	if len(unloadedMentioning) > 0 {
+		disclosures = append(disclosures, fmt.Sprintf(
+			"unloaded Go module file(s) outside active module/go.work mention %q: %s",
+			leaf, formatCappedFiles(unloadedMentioning, 5),
+		))
+	}
+
+	// Disclose dynamic interface-dispatch sites when targeting a concrete method implementing a workspace interface.
+	for obj := range targetObjs {
+		fn, ok := obj.(*types.Func)
+		if !ok {
+			continue
+		}
+		sig, ok := fn.Type().(*types.Signature)
+		if !ok || sig.Recv() == nil {
+			continue
+		}
+		recvType := sig.Recv().Type()
+		if _, isIface := recvType.Underlying().(*types.Interface); isIface {
+			continue
+		}
+		var recvValueType types.Type = recvType
+		if ptr, isPtr := recvType.(*types.Pointer); isPtr {
+			recvValueType = ptr.Elem()
+		}
+		seenIfaces := make(map[string]bool)
+		var matchedIfaces []string
+		dispatchSites := make(map[refKey]bool)
+		for _, defObj := range checker.info.Defs {
+			tn, ok := defObj.(*types.TypeName)
+			if !ok || tn.Pkg() == nil {
+				continue
+			}
+			iface, ok := tn.Type().Underlying().(*types.Interface)
+			if !ok || iface.NumMethods() == 0 {
+				continue
+			}
+			var ifaceMethod *types.Func
+			for i := 0; i < iface.NumMethods(); i++ {
+				m := iface.Method(i)
+				if m.Name() == leaf {
+					ifaceMethod = m
+					break
+				}
+			}
+			if ifaceMethod == nil {
+				continue
+			}
+			if !types.Implements(recvType, iface) && !types.Implements(types.NewPointer(recvValueType), iface) {
+				continue
+			}
+			ifaceLabel := tn.Pkg().Name() + "." + tn.Name() + "." + leaf
+			if !seenIfaces[ifaceLabel] {
+				seenIfaces[ifaceLabel] = true
+				matchedIfaces = append(matchedIfaces, ifaceLabel)
+			}
+			ifacePos := checker.fset.Position(ifaceMethod.Pos())
+			for sel, selection := range checker.info.Selections {
+				if selection == nil || selection.Obj() == nil {
+					continue
+				}
+				so := selection.Obj()
+				if so == ifaceMethod || (so.Name() == leaf && checker.fset.Position(so.Pos()) == ifacePos) {
+					p := checker.fset.Position(sel.Sel.Pos())
+					dispatchSites[refKey{file: p.Filename, line: p.Line, col: p.Column}] = true
+				}
+			}
+		}
+		if len(matchedIfaces) > 0 {
+			sort.Strings(matchedIfaces)
+			disclosures = append(disclosures, fmt.Sprintf(
+				"direct concrete-method references only; receiver implements workspace interface method(s) %s (%d dynamic-dispatch site(s) — query the interface method for dynamic callers)",
+				strings.Join(matchedIfaces, ", "),
+				len(dispatchSites),
+			))
+		}
+		break
+	}
+
+	return refs, dedupStrings(disclosures), true
 }
 
 type fallbackImporter struct {

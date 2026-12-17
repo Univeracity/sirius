@@ -86,6 +86,17 @@ def sandbox(snapshot, mounts):
     return args
 
 
+def probe_sandbox():
+    """Verify bubblewrap can mount /proc and execute inside this host environment."""
+    with tempfile.TemporaryDirectory(prefix="sirius-bwrap-probe-") as tmp:
+        cmd = sandbox(Path(tmp), []) + ["/bin/true"]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
+        if res.returncode != 0:
+            lines = [ln.strip() for ln in (res.stderr or res.stdout or "").splitlines() if ln.strip()]
+            detail = lines[0] if lines else f"exit status {res.returncode}"
+            raise ValueError(f"bubblewrap sandbox unusable in this environment: {detail}")
+
+
 class Client:
     def __init__(self, proc, log, settings, deadline):
         self.proc = proc

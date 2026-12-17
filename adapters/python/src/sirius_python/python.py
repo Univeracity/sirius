@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import workspace
-from .lsp import WORK, references, semantic_result, session, source_lines, uri
+from .lsp import WORK, probe_sandbox, references, semantic_result, session, source_lines, uri
 from .workspace import collect, segments
 
 # Static lookup and semantic caller contexts must use the same lexical names.
@@ -460,6 +460,38 @@ def analyze(request):
                     if aliases[key] is not None:
                         pending.append(aliases[key])
         return {"ok": True, "provenance": "lsp_resolved", "references": [found[k] for k in sorted(found)]}
+
+
+def doctor(request):
+    root = request.get("root", ".")
+    try:
+        pyright_tools({})
+        probe_sandbox()
+        files, warnings = collect(
+            root,
+            lambda p: Path(p).name in {"pyrightconfig.json", "pyproject.toml"},
+        )
+        if warnings:
+            raise ValueError(warnings[0])
+        for rel, text in sorted(files.items()):
+            if Path(rel).name == "pyrightconfig.json":
+                _json_config(text)
+            elif Path(rel).name == "pyproject.toml":
+                tomllib.loads(text)
+        return {
+            "ok": True,
+            "impact_ready": True,
+            "workspace_resolved": True,
+            "summary": "Python impact prerequisites (Pyright, Node.js, bubblewrap) and workspace config verified.",
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": True,
+            "impact_ready": False,
+            "workspace_resolved": False,
+            "summary": f"Python semantic impact unavailable: {exc}",
+            "hint": "Ensure Node.js, Pyright (or SIRIUS_PYRIGHT_DIR), and working Linux bubblewrap user namespaces are available.",
+        }
 
 
 def impact(request):

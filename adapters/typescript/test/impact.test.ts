@@ -1300,3 +1300,63 @@ test("impact falls back to searching all programs when a file mentioning the tar
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("impact on byte-offset-0 default export does not overcount namespace import identifiers", () => {
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { target: "ES2022", module: "ESNext", moduleResolution: "Bundler", strict: true },
+      }),
+    );
+    write(
+      dir,
+      "core.ts",
+      "export default function defaultCompute(x: number) { return x * 2; }\nexport function namedCompute(x: number) { return x + 1; }\n",
+    );
+    write(
+      dir,
+      "use.ts",
+      'import * as ns from "./core";\nexport const a = ns.namedCompute(7) + ns.default(8);\n',
+    );
+    const out = runImpact({
+      root: dir,
+      target: { name: "defaultCompute", file: "core.ts", line: 1 },
+    });
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    assert.equal(out.references.length, 1, JSON.stringify(out.references));
+    assert.equal(out.references[0]?.file, "use.ts");
+    assert.equal(out.references[0]?.line, 2);
+    assert.equal(out.references[0]?.column, 42);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("impact on external .d.ts file reports out-of-scope workspace declaration message", () => {
+  const dir = mkWorkspace();
+  try {
+    write(
+      dir,
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { target: "ES2022", module: "ESNext", moduleResolution: "Bundler" },
+        include: ["src"],
+      }),
+    );
+    write(dir, "src/index.ts", "export const x = 1;\n");
+    write(dir, "node_modules/pkg/index.d.ts", "export declare function depFn(): number;\n");
+    const out = runImpact({
+      root: dir,
+      target: { name: "depFn", file: "node_modules/pkg/index.d.ts", line: 1 },
+    });
+    assert.equal(out.ok, false);
+    if (out.ok) return;
+    assert.match(out.message, /external dependency or declaration file outside workspace sources/i);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

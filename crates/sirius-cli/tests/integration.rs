@@ -1272,7 +1272,7 @@ def helper_top(x: int) -> int:
         String::from_utf8_lossy(&sigs_out.stderr)
     );
     let sv: Value = serde_json::from_slice(&sigs_out.stdout).expect("valid python sigs JSON");
-    assert_eq!(sv["total_symbols"].as_u64().unwrap_or(0), 2);
+    assert_eq!(sv["total_symbols"].as_u64().unwrap_or(0), 3);
     assert_eq!(sv["languages"][0], "python");
 
     let explain_out = run_sirius(
@@ -7411,4 +7411,245 @@ fn end_to_end_go_vet_schema_drift_fails_check_closed() {
 
     let _ = fs::remove_dir_all(&ws);
     let _ = fs::remove_dir_all(&shim_dir);
+}
+
+#[test]
+fn conformance_go_work_check_and_impact() {
+    let ws = temp_workspace("conformance_go_work");
+    write_file(
+        &ws,
+        "go.work",
+        "go 1.22\n\nuse (\n\t./mods/lib\n\t./mods/app\n)\n",
+    );
+    write_file(
+        &ws,
+        "mods/lib/go.mod",
+        "module example.com/wlib\n\ngo 1.22\n",
+    );
+    write_file(
+        &ws,
+        "mods/lib/lib.go",
+        "package wlib\n\nfunc SharedCompute(v int) int { return v * 2 }\n",
+    );
+    write_file(
+        &ws,
+        "mods/app/go.mod",
+        "module example.com/wapp\n\ngo 1.22\n\nrequire example.com/wlib v0.0.0\n",
+    );
+    write_file(
+        &ws,
+        "mods/app/main.go",
+        "package main\n\nimport \"example.com/wlib\"\n\nfunc main() { _ = wlib.SharedCompute(5) }\n",
+    );
+    write_file(&ws, "extra/go.mod", "module example.com/extra\n\ngo 1.22\n");
+    write_file(
+        &ws,
+        "extra/extra.go",
+        "package extra\n\nfunc SharedCompute(v int) int { return v }\nfunc Extra() { _ = SharedCompute(1) }\n",
+    );
+
+    let check = run_sirius(&ws, &["check", "--lang", "go"]);
+    assert!(
+        check.status.success(),
+        "go.work check should pass even with unlisted sibling go.mod: stdout={} stderr={}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    let impact = run_sirius(
+        &ws,
+        &[
+            "impact",
+            "mods/lib/lib.go:3",
+            "--lang",
+            "go",
+            "--strict-provenance",
+        ],
+    );
+    assert!(
+        impact.status.success(),
+        "go.work strict impact should succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&impact.stdout),
+        String::from_utf8_lossy(&impact.stderr)
+    );
+    let iv: Value = serde_json::from_slice(&impact.stdout).expect("valid impact JSON");
+    assert_eq!(iv["provenance"], "compiler_verified");
+    let refs = iv["references"].as_array().expect("references array");
+    assert!(
+        refs.iter()
+            .any(|r| r["file"] == "mods/app/main.go" && r["enclosing_symbol"] == "main"),
+        "expected cross-module caller in mods/app/main.go, got {iv}"
+    );
+    assert!(
+        iv["warnings"].as_array().is_some_and(|ws| ws
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("extra/extra.go"))),
+        "expected warning for unlisted sibling module extra/extra.go, got {iv}"
+    );
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn conformance_rust_alias_impact_resolves_renamed_imports_and_reexports() {
+    let ws = temp_workspace("conformance_rust_aliases");
+    write_file(
+        &ws,
+        "Cargo.toml",
+        "[package]\nname = \"aliasdemo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws,
+        "src/lib.rs",
+        "pub fn planted_target(x: i32) -> i32 { x + 1 }\n\npub use crate::planted_target as renamed_target;\n\npub mod a;\npub mod b;\n",
+    );
+    write_file(
+        &ws,
+        "src/a.rs",
+        "use crate::planted_target as pt;\n\npub fn call_alias() -> i32 {\n    pt(4)\n}\n\npub fn shadowed_decoy() -> i32 {\n    let pt = 99;\n    pt\n}\n",
+    );
+    write_file(
+        &ws,
+        "src/b.rs",
+        "use crate::renamed_target as rt;\n\npub fn call_reexport() -> i32 {\n    crate::renamed_target(6) + rt(5)\n}\n",
+    );
+
+    let out = run_sirius(
+        &ws,
+        &[
+            "impact",
+            "planted_target",
+            "--lang",
+            "rust",
+            "--strict-provenance",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "rust alias impact failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).expect("valid impact JSON");
+    assert_eq!(v["provenance"], "lsp_resolved");
+    let refs = v["references"].as_array().expect("references array");
+    let has_ref = |file: &str, line: u64| {
+        refs.iter()
+            .any(|r| r["file"] == file && r["line"].as_u64() == Some(line))
+    };
+    assert!(has_ref("src/a.rs", 4), "missing pt(4) call site: {v}");
+    assert!(
+        !has_ref("src/a.rs", 8) && !has_ref("src/a.rs", 9),
+        "shadowed decoy `pt` must not be reported: {v}"
+    );
+    assert!(
+        refs.iter()
+            .filter(|r| r["file"] == "src/b.rs" && r["line"].as_u64() == Some(4))
+            .count()
+            >= 2,
+        "expected both crate::renamed_target(6) and rt(5) on src/b.rs:4, got {v}"
+    );
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn conformance_explain_strict_provenance_truncation_and_doctor() {
+    let ws = temp_workspace("conformance_cli_surface");
+    write_file(
+        &ws,
+        "Cargo.toml",
+        "[package]\nname = \"clisurf\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws,
+        "src/lib.rs",
+        "// needle in comment\npub fn needle() -> &'static str {\n    \"needle in string\"\n}\npub fn caller() -> &'static str { needle() }\n\npub mod m1 { pub fn dup_sym() {} }\npub mod m2 { pub fn dup_sym() {} }\npub mod m3 { pub fn dup_sym() {} }\npub mod m4 { pub fn dup_sym() {} }\npub mod m5 { pub fn dup_sym() {} }\npub mod m6 { pub fn dup_sym() {} }\n",
+    );
+
+    // 1. explain excludes comments/strings from lexical counts and labels reference_count_kind.
+    let exp = run_sirius(&ws, &["explain", "needle", "--lang", "rust"]);
+    assert!(
+        exp.status.success(),
+        "explain failed: {}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+    let ev: Value = serde_json::from_slice(&exp.stdout).expect("valid explain JSON");
+    assert_eq!(
+        ev["matches"][0]["direct_reference_count"], 1,
+        "expected 1 code reference (excluding comment & string): {ev}"
+    );
+    assert_eq!(
+        ev["matches"][0]["reference_count_kind"],
+        "lexical_name_occurrences"
+    );
+
+    // 2. --strict-provenance fails closed on static commands (sigs, trust, holes, plain explain).
+    for args in [
+        vec!["--strict-provenance", "sigs", "--lang", "rust"],
+        vec!["--strict-provenance", "trust", "--lang", "rust"],
+        vec!["--strict-provenance", "holes", "--lang", "rust"],
+        vec!["explain", "needle", "--lang", "rust", "--strict-provenance"],
+    ] {
+        let out = run_sirius(&ws, &args);
+        assert!(
+            !out.status.success(),
+            "expected --strict-provenance to fail closed on {args:?}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err: Value = serde_json::from_slice(&out.stderr).expect("valid error JSON on stderr");
+        assert_eq!(err["code"], "invalid_argument", "{args:?}: {err}");
+    }
+
+    // 3. ambiguous_symbol with 6 matches shows truncation indicator "... and 1 more".
+    let amb = run_sirius(&ws, &["impact", "dup_sym", "--lang", "rust"]);
+    assert!(!amb.status.success());
+    let av: Value = serde_json::from_slice(&amb.stderr).expect("valid amb JSON on stderr");
+    assert_eq!(av["code"], "ambiguous_symbol");
+    let msg = av["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("... and 1 more"),
+        "expected truncation indicator for 6 ambiguous matches, got {msg:?}"
+    );
+
+    // 4. doctor fails closed on broken Cargo.toml and broken go.work.
+    let broken_rs = temp_workspace("conformance_doctor_broken_rs");
+    write_file(&broken_rs, "Cargo.toml", "[package\nnot valid toml");
+    write_file(&broken_rs, "src/lib.rs", "pub fn x() {}\n");
+    let doc_rs = run_sirius(&broken_rs, &["doctor"]);
+    assert!(
+        !doc_rs.status.success(),
+        "doctor must fail on broken Cargo.toml: stdout={}",
+        String::from_utf8_lossy(&doc_rs.stdout)
+    );
+    let drv: Value = serde_json::from_slice(&doc_rs.stdout).expect("valid doctor JSON");
+    assert!(
+        drv["checks"].as_array().is_some_and(|cs| cs
+            .iter()
+            .any(|c| c["id"] == "rust_workspace" && c["status"] == "fail")),
+        "expected failing rust_workspace doctor check, got {drv}"
+    );
+
+    let broken_go = temp_workspace("conformance_doctor_broken_go");
+    write_file(&broken_go, "go.work", "go 1.22\n\nuse ./missing_mod\n");
+    write_file(&broken_go, "go.mod", "module example.com/bgo\n\ngo 1.22\n");
+    write_file(&broken_go, "main.go", "package main\nfunc main() {}\n");
+    let doc_go = run_sirius(&broken_go, &["doctor"]);
+    assert!(
+        !doc_go.status.success(),
+        "doctor must fail on broken go.work: stdout={}",
+        String::from_utf8_lossy(&doc_go.stdout)
+    );
+    let dgv: Value = serde_json::from_slice(&doc_go.stdout).expect("valid doctor JSON");
+    assert!(
+        dgv["checks"].as_array().is_some_and(|cs| cs
+            .iter()
+            .any(|c| c["id"] == "go_workspace" && c["status"] == "fail")),
+        "expected failing go_workspace doctor check, got {dgv}"
+    );
+
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&broken_rs);
+    let _ = fs::remove_dir_all(&broken_go);
 }

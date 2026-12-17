@@ -17,7 +17,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="Apache-2.0 license" src="assets/badge-license.svg"></a>
   <a href="https://github.com/Univeracity/sirius/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/Univeracity/sirius/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://crates.io/crates/sirius-cli"><img alt="Version 0.5.1" src="assets/badge-version.svg"></a>
+  <a href="https://crates.io/crates/sirius-cli"><img alt="Version 0.5.2" src="assets/badge-version.svg"></a>
   <a href="#connect-a-coding-agent"><img alt="MCP 2026-07-28" src="assets/badge-mcp.svg"></a>
   <a href="CHANGELOG.md"><img alt="Status: Alpha" src="assets/badge-status.svg"></a>
 </p>

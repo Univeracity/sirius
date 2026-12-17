@@ -148,6 +148,22 @@ pub fn run_go_check(
     let mut selected_targets = Vec::new();
     let mut warnings = Vec::new();
 
+    let gowork_uses: Option<BTreeSet<String>> = if std::env::var("GOWORK")
+        .map(|v| v.eq_ignore_ascii_case("off"))
+        .unwrap_or(false)
+    {
+        None
+    } else if let Ok(Some(raw)) = workspace.read_rel_file_to_string(Path::new("go.work")) {
+        let mut set = BTreeSet::new();
+        for dir in sirius_core::root::parse_go_work_use_dirs(&raw) {
+            let norm = normalize_rel(&dir);
+            set.insert(if norm == "." { String::new() } else { norm });
+        }
+        Some(set)
+    } else {
+        None
+    };
+
     for go_mod in &workspace.go_modules {
         let Some(mod_dir) = go_mod.parent() else {
             continue;
@@ -156,6 +172,11 @@ pub fn run_go_check(
             .strip_prefix(&workspace.root)
             .map(|p| normalize_rel(&p.to_string_lossy()))
             .unwrap_or_default();
+        let mod_rel_key = if mod_rel == "." {
+            String::new()
+        } else {
+            mod_rel.clone()
+        };
 
         let (vet_targets, mod_warnings) =
             resolve_go_vet_targets(workspace, mod_dir, &mod_rel, opts)?;
@@ -172,6 +193,11 @@ pub fn run_go_check(
         }
         let mut cmd = Command::new("go");
         sirius_core::policy::ensure_writable_go_cache_env(&mut cmd);
+        if let Some(uses) = &gowork_uses {
+            if !uses.contains(&mod_rel_key) {
+                cmd.env("GOWORK", "off");
+            }
+        }
         workspace.prepare_go_module_command(&mut cmd, mod_dir)?;
         cmd.args(["vet", "-json"]);
         for t in &vet_targets {

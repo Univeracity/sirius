@@ -770,6 +770,105 @@ fn adapter_request_root(workspace: &WorkspaceRoot) -> String {
     }
 }
 
+impl ExternalAdapter {
+    pub fn doctor_checks_for_workspace(
+        &self,
+        workspace: &WorkspaceRoot,
+        active: bool,
+    ) -> Vec<DoctorCheck> {
+        let mut checks = self.doctor_checks(workspace);
+        if !active || !self.supports("doctor") {
+            return checks;
+        }
+        #[derive(Deserialize)]
+        struct DoctorResp {
+            ok: bool,
+            #[serde(default)]
+            impact_ready: Option<bool>,
+            #[serde(default)]
+            workspace_resolved: Option<bool>,
+            #[serde(default)]
+            summary: Option<String>,
+            #[serde(default)]
+            hint: Option<String>,
+            #[serde(default)]
+            message: Option<String>,
+        }
+        match invoke_adapter_in_workspace::<_, DoctorResp>(
+            workspace,
+            &self.command,
+            &self.args,
+            &json!({
+                "op": "doctor",
+                "root": adapter_request_root(workspace),
+            }),
+        ) {
+            Ok(resp) if resp.ok => {
+                let impact_ready = resp.impact_ready.unwrap_or(true);
+                let workspace_resolved = resp.workspace_resolved.unwrap_or(true);
+                let ready = impact_ready && workspace_resolved;
+                checks.push(DoctorCheck {
+                    id: format!("external_adapter_{}_impact", self.language_id.as_str()),
+                    status: if ready {
+                        CheckStatus::Pass
+                    } else {
+                        CheckStatus::Fail
+                    },
+                    summary: resp.summary.unwrap_or_else(|| {
+                        if ready {
+                            format!(
+                                "External adapter '{}' impact prerequisites and workspace resolution verified.",
+                                self.language_id.as_str()
+                            )
+                        } else {
+                            format!(
+                                "External adapter '{}' cannot resolve semantic impact in this workspace.",
+                                self.language_id.as_str()
+                            )
+                        }
+                    }),
+                    provenance: Provenance::Advisory,
+                    path: Some(self.command.display().to_string()),
+                    version: Some(self.manifest.version.clone()),
+                    hint: if ready { None } else { resp.hint },
+                });
+            }
+            Ok(resp) => {
+                let msg = resp.message.unwrap_or_default();
+                if !msg.to_ascii_lowercase().contains("unsupported op") {
+                    checks.push(DoctorCheck {
+                        id: format!("external_adapter_{}_impact", self.language_id.as_str()),
+                        status: CheckStatus::Fail,
+                        summary: format!(
+                            "External adapter '{}' doctor probe failed: {msg}",
+                            self.language_id.as_str()
+                        ),
+                        provenance: Provenance::Advisory,
+                        path: Some(self.command.display().to_string()),
+                        version: Some(self.manifest.version.clone()),
+                        hint: resp.hint,
+                    });
+                }
+            }
+            Err(err) => {
+                checks.push(DoctorCheck {
+                    id: format!("external_adapter_{}_impact", self.language_id.as_str()),
+                    status: CheckStatus::Fail,
+                    summary: format!(
+                        "External adapter '{}' doctor probe errored: {err}",
+                        self.language_id.as_str()
+                    ),
+                    provenance: Provenance::Advisory,
+                    path: Some(self.command.display().to_string()),
+                    version: Some(self.manifest.version.clone()),
+                    hint: None,
+                });
+            }
+        }
+        checks
+    }
+}
+
 impl LanguageAdapter for ExternalAdapter {
     fn language(&self) -> Language {
         self.language_id.clone()
@@ -808,7 +907,8 @@ impl LanguageAdapter for ExternalAdapter {
                 "op": "sigs",
                 "root": adapter_request_root(workspace),
                 "scope": opts.scope,
-                "include_tests": opts.include_tests
+                "include_tests": opts.include_tests,
+                "supports_class_kind": true
             }),
         )?;
         if !resp.ok {
@@ -840,7 +940,8 @@ impl LanguageAdapter for ExternalAdapter {
                 "root": adapter_request_root(workspace),
                 "scope": opts.scope,
                 "include_tests": opts.include_tests,
-                "file": Value::Null
+                "file": Value::Null,
+                "supports_class_kind": true
             }),
         )?;
         if !resp.ok {
@@ -873,7 +974,8 @@ impl LanguageAdapter for ExternalAdapter {
                 "root": adapter_request_root(workspace),
                 "scope": opts.scope,
                 "include_tests": opts.include_tests,
-                "file": file
+                "file": file,
+                "supports_class_kind": true
             }),
         )?;
         if !resp.ok {
@@ -1261,6 +1363,7 @@ pub fn run_adapter_conformance(command: &Path, workspace_root: &Path) -> Adapter
         "trust",
         "holes",
         "impact",
+        "doctor",
         "check",
         "test",
         "profile",

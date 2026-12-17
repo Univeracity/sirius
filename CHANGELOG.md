@@ -2,6 +2,27 @@
 
 All notable changes to Sirius are documented in this file.
 
+## [0.5.2] - 2026-12-17
+
+### Added
+- **Go `go.work` multi-module workspace support:** `sirius` discovers `go.work` modules at any relative depth, runs cross-module `compiler_verified` impact across all active `go.work` modules, runs `go vet` with `GOWORK=off` for unlisted sibling `go.mod`s, and warns when unloaded sibling modules mention the target symbol.
+- **Go build-tag & interface-dispatch disclosures:** Go `impact` honors `GOFLAGS` build tags, warns when build-constrained `.go` files mentioning the target were excluded by the active build context, emits queryable interface methods (`Interface.Method`) in `sigs`, and discloses dynamic-dispatch sites when targeting concrete methods implementing a workspace interface.
+- **Rust renamed-import and re-export alias impact:** Rust `impact` (both warm daemon and one-shot `rust-analyzer`, with a bounded overall deadline and probe limit) now follows `use ... as <alias>`, `pub use ... as <alias>`, and multi-hop alias chains via `textDocument/definition` verification while rejecting shadowed locals.
+- **Workspace readiness checks in `sirius doctor` & `sirius demo`:** `doctor` now validates Rust (`rust_workspace`) and Go (`go_workspace`) workspace resolution, fails closed on missing `go_helper` or invalid `rust_src` when those languages are active, and runs an opt-in `doctor` capability probe on active external adapters (`typescript`, `python`, `cpp`, `c`, `csharp`) to verify impact prerequisites and workspace resolution. `sirius demo` checks for `rustfmt` up front. (Note: older `sirius <= 0.5.1` binaries' `adapter-test` conformance check does not recognize the new `"doctor"` capability name, while normal commands like `sigs`, `explain`, and `impact` remain backward-compatible.)
+- **`SymbolKind::Class` & forward-compatible decoding:** Added `SymbolKind::Class` and a catch-all `SymbolKind::Other` variant (`#[serde(other)]`). Adapters emit `"class"` when the core passes `supports_class_kind: true` and fall back to `"struct"` for older released Sirius binaries (`<= 0.5.1`).
+- **Explain honesty fields:** `ExplainReport` now carries `incomplete`, `warnings`, and `scope_note` (for zero-match workspace-only results), and `ExplainMatch` labels lexical counts with `reference_count_kind: "lexical_name_occurrences"` while stripping comments and string literals (preserving interpolated code in TypeScript templates and Python f-strings).
+
+### Changed
+- **`--strict-provenance` fails closed on static commands:** Passing `--strict-provenance` to `sigs`, `trust`, `holes`, or `explain` without `--with-impact` now returns `invalid_argument` instead of silently returning `ast_only` results.
+- **Python `sigs` now includes class methods** alongside classes (still omitting function-local nested defs and annotated fields outside `lookup`).
+- **Ambiguity & C/C++ build-db diagnostics:** `ambiguous_symbol` errors with more than 5 matches now include `, ... and N more`; C/C++ `compile_commands.json` errors distinguish missing vs. multiple files (naming all discovered paths); `adapters/cpp/build-index.sh` checks for `clang++` and `clang-c/Index.h` before compiling; `-fcf-protection` is forwarded to Clang so `__CET__` stays accurate.
+
+### Fixed
+- **C# restored NuGet build props/targets (`nuget.g.props` / `nuget.g.targets`):** C# `impact` now inspects imported package `.props`/`.targets` in the operator's local NuGet cache semantically — allowing benign `<Target>`s (warnings, analyzer removals, native/content copies — e.g. `Microsoft.Extensions.*` and `Microsoft.Azure.Cosmos`), confined in-package `<Import>`s and `<Reference>`s, benign `<AssemblyAttribute>` metadata (e.g. `UserSecretsIdAttribute`), and allowlisted test/SDK infra tasks (`Microsoft.NET.Test.Sdk`, `xunit`, `NUnit`, `MSTest`, `coverlet`, `Microsoft.NET.ILLink.Tasks`, `Microsoft.AspNetCore.Mvc.Testing`) — while always failing closed on compiler-input overrides (including `<Output>` task assignments, `DefineConstants`, `DefineDebug`, `DefineTrace`, `Compile`, `Using`, `LangVersion`, `Nullable`, `<Analyzer Include=...>`, unsupported `<FrameworkReference>`, and visibility attributes) even for allowlisted package IDs.
+- **TypeScript byte-offset-0 default export overcount & `.d.ts` hints:** Fixed `declarationMatchKeys` colliding byte-0 declarations with `ts.SourceFile` during namespace-import scans, added explicit CommonJS `require(...)["prop"]` export resolution, and improved out-of-workspace `.d.ts`/`node_modules` error messages.
+- **C macro & syntax-error handling:** C `sigs`/`lookup` no longer corrupts signatures following top-level macro-defined functions (while keeping GNU-style return-type macros like `YAML_DECLARE(int)` intact with zero false warnings), caps repeated macro warnings, recovers declarations inside `ERROR` nodes, and reports `could not fully parse` so `incomplete: true` propagates to `explain`.
+- **C# static surface warnings:** C# `sigs`/`lookup`/`explain` now warn when `.razor`/`.cshtml` files, `<Analyzer>` items, or source-generator attributes (`[GeneratedRegex]`, `[JsonSerializable]`, `[LoggerMessage]`, `[LibraryImport]`) are in scope.
+
 ## [0.5.1] - 2026-12-15
 
 ### Added

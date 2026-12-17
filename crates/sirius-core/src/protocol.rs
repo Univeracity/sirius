@@ -133,8 +133,9 @@ pub struct FirstPartyAdapter {
 
 /// Operations advertised by the first-party TypeScript adapter handshake
 /// (`adapters/typescript/src/cli.ts`); kept in sync by a unit test.
-pub const TYPESCRIPT_ADAPTER_OPERATIONS: &[&str] =
-    &["sigs", "lookup", "trust", "holes", "check", "impact"];
+pub const TYPESCRIPT_ADAPTER_OPERATIONS: &[&str] = &[
+    "sigs", "lookup", "trust", "holes", "check", "impact", "doctor",
+];
 
 impl CapabilitiesReport {
     pub fn current() -> Self {
@@ -163,16 +164,21 @@ impl CapabilitiesReport {
                     "python",
                     "",
                     "sirius-python",
-                    &["sigs", "lookup", "trust", "holes", "impact"],
+                    &["sigs", "lookup", "trust", "holes", "impact", "doctor"],
                 ),
-                adapter("cpp", "", "sirius-cpp", &["sigs", "lookup", "impact"]),
+                adapter(
+                    "cpp",
+                    "",
+                    "sirius-cpp",
+                    &["sigs", "lookup", "impact", "doctor"],
+                ),
                 adapter(
                     "csharp",
                     "",
                     "sirius-csharp",
-                    &["sigs", "lookup", "trust", "holes", "impact"],
+                    &["sigs", "lookup", "trust", "holes", "impact", "doctor"],
                 ),
-                adapter("c", "", "sirius-c", &["sigs", "lookup", "impact"]),
+                adapter("c", "", "sirius-c", &["sigs", "lookup", "impact", "doctor"]),
             ],
             implemented_commands: vec![
                 "capabilities".to_string(),
@@ -206,6 +212,7 @@ pub enum SymbolKind {
     Function,
     Method,
     Struct,
+    Class,
     Enum,
     Trait,
     Interface,
@@ -214,6 +221,10 @@ pub enum SymbolKind {
     Static,
     Var,
     Mod,
+    /// Catch-all for future symbol kinds emitted by newer adapters so older
+    /// cores degrade gracefully instead of failing JSON decoding.
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -280,6 +291,8 @@ pub struct ExplainMatch {
     pub direct_reference_count: usize,
     pub reference_provenance: Provenance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_count_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_sha256: Option<String>,
 }
 
@@ -311,6 +324,12 @@ pub struct ExplainReport {
     pub impact: Option<ExplainImpact>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omissions: Vec<OmissionEntry>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

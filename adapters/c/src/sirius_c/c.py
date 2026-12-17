@@ -2,7 +2,7 @@
 
 import re
 
-from sirius_cpp.clang_db import ClangProfile, analyze_clang, compile_database as _compile_database
+from sirius_cpp.clang_db import ClangProfile, analyze_clang, compile_database as _compile_database, doctor_clang
 from sirius_python.lsp import semantic_result
 from sirius_python.workspace import collect, segments, test_file
 
@@ -54,14 +54,16 @@ def symbols(rel, source, *, include_data=True):
     parse_data = _mask_cplusplus_guards(raw_data)
     tree = Parser(Language(tree_sitter_c.language())).parse(parse_data)
     entries = []
+    macro_warnings = []
 
     def text(node):
         return raw_data[node.start_byte : node.end_byte].decode("utf-8")
 
-    def add(node, name_node, qualified, kind, private, end, declarator=None):
+    def add(node, name_node, qualified, kind, private, end, declarator=None, sig_start=None):
         line = name_node.start_point.row + 1
         name = text(name_node)
-        signature = raw_data[node.start_byte : end].decode("utf-8")
+        start_byte = node.start_byte if sig_start is None else sig_start
+        signature = raw_data[start_byte:end].decode("utf-8")
         if declarator is not None:
             signature = signature.rstrip() + " " + text(declarator)
         entry = {
@@ -221,8 +223,36 @@ def symbols(rel, source, *, include_data=True):
             return
 
         if kind in ("function_definition", "declaration"):
+            sig_start = node.start_byte
+            named = node.named_children
+            # Only treat a leading macro_type_specifier as a stray preceding macro-generated
+            # declaration when the next child is an ERROR node or another type/storage specifier
+            # (e.g. `DEFINE_GEN(fn)\nint real_fn(void)`). A return-type macro immediately followed
+            # by a declarator (e.g. GNU-style `YAML_DECLARE(int)\nfoo(...)`) is part of the
+            # signature and must be kept intact with no warning.
+            _competing_specifiers = {
+                "ERROR",
+                "primitive_type",
+                "sized_type_specifier",
+                "type_identifier",
+                "struct_specifier",
+                "union_specifier",
+                "enum_specifier",
+                "storage_class_specifier",
+                "type_qualifier",
+            }
+            if (
+                len(named) >= 2
+                and named[0].type == "macro_type_specifier"
+                and named[0].end_point.row < named[1].start_point.row
+                and named[1].type in _competing_specifiers
+            ):
+                macro_text = " ".join(text(named[0]).split())
+                macro_line = named[0].start_point.row + 1
+                macro_warnings.append((macro_line, macro_text))
+                sig_start = named[1].start_byte
             static = any(
-                c.type == "storage_class_specifier" and text(c) == "static" for c in node.named_children
+                c.type == "storage_class_specifier" and text(c) == "static" for c in named
             )
             body = node.child_by_field_name("body")
             declarators = node.children_by_field_name("declarator")
@@ -240,11 +270,21 @@ def symbols(rel, source, *, include_data=True):
                             "function",
                             static,
                             body.start_byte if body else node.end_byte,
+                            sig_start=sig_start,
                         )
                 elif include_data and kind == "declaration" and decl.type == "identifier":
                     sym_kind = "static" if static else "var"
-                    add(node, decl, text(decl), sym_kind, static, declarators[0].start_byte, outer)
-            for child in node.named_children:
+                    add(
+                        node,
+                        decl,
+                        text(decl),
+                        sym_kind,
+                        static,
+                        declarators[0].start_byte,
+                        outer,
+                        sig_start=sig_start,
+                    )
+            for child in named:
                 if child.type in (
                     "struct_specifier",
                     "union_specifier",
@@ -253,18 +293,48 @@ def symbols(rel, source, *, include_data=True):
                     visit(child)
             return
 
+        if kind == "expression_statement" and node.parent and node.parent.type in (
+            "translation_unit",
+            "preproc_if",
+            "preproc_ifdef",
+            "preproc_else",
+            "preproc_elif",
+            "ERROR",
+        ):
+            call = next((c for c in node.named_children if c.type == "call_expression"), None)
+            if call is not None:
+                fn = call.child_by_field_name("function")
+                if fn is not None and re.fullmatch(r"[A-Z][A-Z0-9_]+", text(fn)):
+                    macro_text = " ".join(text(call).split())
+                    macro_warnings.append((call.start_point.row + 1, macro_text))
+            return
+
         if kind in (
             "translation_unit",
             "preproc_if",
             "preproc_ifdef",
             "preproc_else",
             "preproc_elif",
+            "ERROR",
         ):
             for child in node.named_children:
                 visit(child)
 
     visit(tree.root_node)
-    warnings = [f"could not fully parse {rel}"] if tree.root_node.has_error else []
+    warnings = []
+    unique_macros = list(dict.fromkeys(macro_warnings))
+    if len(unique_macros) == 1:
+        line_no, macro_text = unique_macros[0]
+        warnings.append(
+            f"{rel}:{line_no}: top-level macro invocation '{macro_text}' may expand to declarations not visible to AST parsing"
+        )
+    elif len(unique_macros) > 1:
+        line_no, macro_text = unique_macros[0]
+        warnings.append(
+            f"{rel}: {len(unique_macros)} top-level macro invocations (first at line {line_no}: '{macro_text}') may expand to declarations not visible to AST parsing"
+        )
+    if tree.root_node.has_error:
+        warnings.append(f"could not fully parse {rel}")
     return entries, warnings
 
 
@@ -282,10 +352,12 @@ def handle(request):
             "protocol": "sirius.adapter.v1",
             "detect_extensions": list(SOURCE),
             "activate_extensions": list(ACTIVATE_SOURCE),
-            "capabilities": ["sigs", "lookup", "impact"],
+            "capabilities": ["sigs", "lookup", "impact", "doctor"],
         }
     if op == "impact":
         return semantic_result(analyze, request)
+    if op == "doctor":
+        return doctor_clang(request, C_PROFILE, language_label="C")
     if op not in ("sigs", "lookup"):
         return {"ok": False, "message": f"unsupported op: {op}"}
     scope = request.get("scope")
@@ -297,10 +369,24 @@ def handle(request):
             return {"ok": True, "symbols": [], "warnings": []}
     files, warnings = collect(request.get("root", "."), is_source, file or scope)
     result = []
+    macro_warns = []
+    other_warns = []
     for path, text in sorted(files.items()):
         if not request.get("include_tests") and test_file(path):
             continue
         entries, errors = symbols(path, text, include_data=op == "lookup")
-        warnings.extend(errors)
+        for err in errors:
+            if "top-level macro invocation" in err:
+                macro_warns.append(err)
+            else:
+                other_warns.append(err)
         result.extend(entry for entry, _, _ in entries)
+    warnings.extend(other_warns)
+    if len(macro_warns) <= 3:
+        warnings.extend(macro_warns)
+    else:
+        sample = ", ".join(w.split(":", 1)[0] for w in macro_warns[:3])
+        warnings.append(
+            f"{len(macro_warns)} C files contain top-level macro invocations that may hide declarations from AST {op} (e.g. {sample})"
+        )
     return {"ok": True, "symbols": result, "warnings": warnings}

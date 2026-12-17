@@ -90,9 +90,20 @@ fn semantic_error(language: &Language, default_code: &str, message: String) -> E
                     .into(),
             ),
             Language::Go => None,
-            Language::External(name) => Some(format!(
-                "The {name} adapter could not resolve the workspace; fix its project configuration or dependencies and retry."
-            )),
+            Language::External(name) => {
+                if detail.contains("external dependency")
+                    || detail.contains("outside workspace sources")
+                {
+                    Some(
+                        "Sirius impact only resolves workspace declarations; external dependency symbols are out of scope."
+                            .into(),
+                    )
+                } else {
+                    Some(format!(
+                        "The {name} adapter could not resolve the workspace; fix its project configuration or dependencies and retry."
+                    ))
+                }
+            }
         };
         return EngineError::new("workspace_unresolved", detail, hint);
     }
@@ -270,8 +281,14 @@ fn normalize_c_cpp_param(raw: &str) -> Option<Vec<String>> {
     if bracket_pos >= 2 {
         let candidate = &tokens[bracket_pos - 1];
         let prev = &tokens[bracket_pos - 2];
+        let prev_is_standalone_qualifier = bracket_pos == 2
+            && matches!(
+                prev.as_str(),
+                "const" | "volatile" | "restrict" | "register"
+            );
         if is_c_cpp_ident(candidate)
             && !is_c_cpp_type_keyword(candidate)
+            && !prev_is_standalone_qualifier
             && !matches!(
                 prev.as_str(),
                 "struct" | "union" | "enum" | "class" | "typename" | "::"
@@ -427,7 +444,7 @@ fn select_lookup_symbol(
             Some("Use `sirius explain <partial>` to find a symbol ID or file:line.".into()),
         )),
         _ => {
-            let candidates = matched
+            let mut candidates = matched
                 .iter()
                 .take(5)
                 .map(|sym| {
@@ -441,6 +458,9 @@ fn select_lookup_symbol(
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
+            if matched.len() > 5 {
+                candidates.push_str(&format!(", ... and {} more", matched.len() - 5));
+            }
             Err(EngineError::new(
                 "ambiguous_symbol",
                 format!("{query:?} matches {} symbols: {candidates}", matched.len()),
@@ -1906,7 +1926,7 @@ impl SiriusEngine {
             checks.extend(builtin.doctor_checks(&ws));
         }
         for (ext, active) in workspace_adapters(&ws, &config) {
-            checks.extend(ext.doctor_checks(&ws));
+            checks.extend(ext.doctor_checks_for_workspace(&ws, active));
             if active && !ws.languages.contains(&ext.language()) {
                 ws.languages.push(ext.language());
             }
@@ -2173,6 +2193,8 @@ impl SiriusEngine {
                 }
             })?;
         let all = collected.items;
+        let warnings = collected.warnings;
+        let incomplete = !warnings.is_empty();
 
         let enriched = if req.with_impact {
             let symbol = select_lookup_symbol(&all, &req.query, || {
@@ -2187,6 +2209,7 @@ impl SiriusEngine {
                 symbol,
                 direct_reference_count: 0,
                 reference_provenance: Provenance::AstOnly,
+                reference_count_kind: Some("semantic_references".to_string()),
                 file_sha256,
             }]
         } else {
@@ -2211,6 +2234,12 @@ impl SiriusEngine {
             matches: Vec::new(),
             impact: None,
             omissions: Vec::new(),
+            incomplete,
+            warnings,
+            scope_note: Some(
+                "workspace_declarations_only: searches parsed workspace source declarations; external dependencies, re-export aliases, macro-defined, and compiler-generated symbols may not appear"
+                    .to_string(),
+            ),
         };
         let envelope_tokens = estimate_json_tokens(&report);
 
@@ -2263,6 +2292,15 @@ impl SiriusEngine {
                 let total_references = res.references.len();
                 top.direct_reference_count = total_references;
                 top.reference_provenance = res.provenance;
+                top.reference_count_kind = Some(
+                    match res.provenance {
+                        Provenance::CompilerVerified | Provenance::LspResolved => {
+                            "semantic_references"
+                        }
+                        _ => "lexical_name_occurrences",
+                    }
+                    .to_string(),
+                );
 
                 let mut affected_files_set = BTreeSet::new();
                 let mut affected_tests_set = BTreeSet::new();
@@ -4257,5 +4295,17 @@ mod tests {
                 .code,
             "ambiguous_symbol"
         );
+        // Unnamed `const Foo` vs `const Bar` must not collapse by stripping `Foo`/`Bar`.
+        assert_eq!(
+            normalize_c_cpp_param("const Foo"),
+            Some(vec!["const".to_string(), "Foo".to_string()])
+        );
+        assert_eq!(
+            normalize_c_cpp_param("const Foo x"),
+            Some(vec!["const".to_string(), "Foo".to_string()])
+        );
+        // Future unknown SymbolKind strings deserialize to SymbolKind::Other.
+        let unknown_kind: SymbolKind = serde_json::from_str("\"record_future\"").unwrap();
+        assert_eq!(unknown_kind, SymbolKind::Other);
     }
 }

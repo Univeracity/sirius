@@ -8,6 +8,7 @@ import { ADAPTER_VERSION, PROTOCOL, parseRelSegments } from "./fs.js";
 import { collectHoles } from "./holes.js";
 import { collectSymbols } from "./sigs.js";
 import { collectTrust } from "./trust.js";
+import { resolveTsconfigTargets } from "./tsconfig.js";
 
 const HANDSHAKE = {
   ok: true,
@@ -16,7 +17,7 @@ const HANDSHAKE = {
   version: ADAPTER_VERSION,
   detect_files: ["tsconfig.json"],
   detect_extensions: [".ts", ".tsx", ".mts", ".cts"],
-  capabilities: ["sigs", "lookup", "trust", "holes", "check", "impact"],
+  capabilities: ["sigs", "lookup", "trust", "holes", "check", "impact", "doctor"],
   trust_files: ["package.json"],
 } as const;
 
@@ -208,6 +209,29 @@ export function handle(req: AdapterRequest): Record<string, unknown> {
           packageOnly: Boolean(req.package_only),
           packages,
         }),
+      };
+    }
+    if (op === "doctor") {
+      const resolved = resolveTsconfigTargets({
+        root,
+        scopes: [],
+        packageOnly: false,
+        packages: [],
+      });
+      if (!resolved.ok) {
+        return {
+          ok: true,
+          impact_ready: false,
+          workspace_resolved: false,
+          summary: `TypeScript workspace failed to resolve: ${resolved.message}`,
+          hint: "Fix tsconfig.json / extends / project references so TypeScript can resolve the workspace.",
+        };
+      }
+      return {
+        ok: true,
+        impact_ready: true,
+        workspace_resolved: true,
+        summary: `TypeScript workspace resolved cleanly (${resolved.selected_targets.length} tsconfig target(s)).`,
       };
     }
     if (op === "impact") {

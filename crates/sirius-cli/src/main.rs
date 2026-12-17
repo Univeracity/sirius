@@ -571,6 +571,26 @@ where
             "--compact requires impact or sigs".into(),
         ));
     }
+    if strict_provenance {
+        match subcmd.as_deref() {
+            Some("impact") => {}
+            Some("explain") if with_impact => {}
+            Some("explain") => {
+                return Err((
+                    "invalid_argument".into(),
+                    "--strict-provenance on explain requires --with-impact (plain explain is lexical/AST-only)"
+                        .into(),
+                ));
+            }
+            _ => {
+                return Err((
+                    "invalid_argument".into(),
+                    "--strict-provenance is only supported on `impact` and `explain --with-impact` (static AST/lexical commands cannot guarantee compiler/LSP provenance)"
+                        .into(),
+                ));
+            }
+        }
+    }
     let command = match subcmd.as_deref() {
         None => Command::Help,
         Some("capabilities") => Command::Capabilities,
@@ -1825,18 +1845,31 @@ fn print_sigs_human(report: &SigsReport) {
 }
 
 fn print_explain_human(report: &ExplainReport) {
+    let inc = if report.incomplete {
+        " [INCOMPLETE]"
+    } else {
+        ""
+    };
     println!(
-        "sirius explain {:?} ({}/{} matches, ~{}/{} tokens)",
+        "sirius explain {:?} ({}/{} matches, ~{}/{} tokens){inc}",
         report.query,
         report.shown_matches,
         report.total_matches,
         report.used_tokens,
         report.budget_tokens
     );
+    if let Some(scope) = &report.scope_note {
+        if report.total_matches == 0 {
+            println!("  [scope] {scope}");
+        }
+    }
+    for w in &report.warnings {
+        println!("  [WARN] {w}");
+    }
     for m in &report.matches {
         let label = match m.reference_provenance {
             Provenance::CompilerVerified | Provenance::LspResolved => "refs=",
-            _ => "name matches~",
+            _ => "lexical name occurrences~",
         };
         println!(
             "\n{} [{:?}] {}:{} ({label}{})",

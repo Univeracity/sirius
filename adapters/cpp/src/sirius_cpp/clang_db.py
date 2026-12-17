@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from sirius_python.lsp import WORK, isolated_snapshot, source_lines
+from sirius_python.lsp import WORK, isolated_snapshot, probe_sandbox, source_lines
 from sirius_python.workspace import MAX_FILES, MAX_SCAN_BYTES, SKIP, collect, test_file
 
 # Both languages index the same compilation graph. Only declaration discovery
@@ -33,7 +33,6 @@ SANITIZER = re.compile(r"-f(?:no-)?sanitize(?:-recover|-trap)?(?:=[a-z][\w,-]*)?
 CODEGEN_DROP = re.compile(
     r"-f(?:no-)?(?:"
     r"stack-clash-protection|stack-protector-explicit|"
-    r"cf-protection(?:=(?:full|branch|return|none|check))?|"
     r"plt|strict-aliasing|common|wrapv|trapv|semantic-interposition|"
     r"asynchronous-unwind-tables|unwind-tables|delete-null-pointer-checks|"
     r"merge-all-constants|"
@@ -183,7 +182,10 @@ def _parse_compile_database(raw, root, sources, profile):
                 # through -Werror or a warning that Clang doesn't know.
                 continue
             elif (
-                re.fullmatch(r"-Wno-[\w=+-]+|-O[0-3szg]|-Ofast|-std=[\w+]+|--target=[\w.-]+", arg)
+                re.fullmatch(
+                    r"-Wno-[\w=+-]+|-O[0-3szg]|-Ofast|-std=[\w+]+|--target=[\w.-]+|-fcf-protection(?:=(?:full|branch|return|none|check))?",
+                    arg,
+                )
                 or SANITIZER.fullmatch(arg)
                 or TARGET_MACHINE.fullmatch(arg)
                 or arg
@@ -481,6 +483,46 @@ def _check_uncompiled_sources(uncompiled, sources, included, pending, name):
                         queue.append(hdr)
 
 
+def doctor_clang(request, profile, *, language_label="C++"):
+    root = request.get("root", ".")
+    try:
+        _locate_helper(profile)
+        probe_sandbox()
+        files, warnings = collect(
+            root,
+            lambda p: Path(p).name in {"compile_commands.json", ".clangd", "compile_flags.txt"},
+            allow_non_input_files=True,
+        )
+        if warnings:
+            raise ValueError(warnings[0])
+        dbs = sorted(p for p in files if Path(p).name == "compile_commands.json")
+        extras = sorted(p for p in files if Path(p).name in {".clangd", "compile_flags.txt"})
+        if not dbs:
+            raise ValueError(
+                "missing compile_commands.json (generate one with CMake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON or bear)"
+            )
+        if len(dbs) > 1:
+            raise ValueError(f"multiple compile_commands.json files found: {', '.join(dbs)}")
+        if extras:
+            raise ValueError(
+                f"unsupported additional clangd configuration alongside compile_commands.json: {', '.join(extras)}"
+            )
+        return {
+            "ok": True,
+            "impact_ready": True,
+            "workspace_resolved": True,
+            "summary": f"{language_label} impact prerequisites (sirius-cpp-index, bubblewrap, {dbs[0]}) verified.",
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": True,
+            "impact_ready": False,
+            "workspace_resolved": False,
+            "summary": f"{language_label} semantic impact unavailable: {exc}",
+            "hint": f"Build sirius-cpp-index ({profile.index_env_vars[0]}), ensure working Linux bubblewrap, and provide one compile_commands.json.",
+        }
+
+
 def analyze_clang(request, profile, symbols_fn, *, language_label="C++"):
     root = request.get("root", ".")
     pending = set()
@@ -495,9 +537,18 @@ def analyze_clang(request, profile, symbols_fn, *, language_label="C++"):
     if warnings:
         raise ValueError(warnings[0])
     sources = {p: text for p, text in files.items() if profile.is_snapshot_source(p)}
-    dbs = [p for p in files if Path(p).name == "compile_commands.json"]
-    if len(dbs) != 1 or any(Path(p).name in {".clangd", "compile_flags.txt"} for p in files):
-        raise ValueError("expected one compile_commands.json and no additional clangd configuration")
+    dbs = sorted(p for p in files if Path(p).name == "compile_commands.json")
+    extras = sorted(p for p in files if Path(p).name in {".clangd", "compile_flags.txt"})
+    if not dbs:
+        raise ValueError(
+            "missing compile_commands.json (generate one with CMake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON or bear)"
+        )
+    if len(dbs) > 1:
+        raise ValueError(f"multiple compile_commands.json files found: {', '.join(dbs)}")
+    if extras:
+        raise ValueError(
+            f"unsupported additional clangd configuration alongside compile_commands.json: {', '.join(extras)}"
+        )
     commands, missing_units = _parse_compile_database(files[dbs[0]], root, sources, profile)
     target = request["target"]
     rel = target["file"]

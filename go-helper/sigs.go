@@ -188,7 +188,22 @@ func collectGoSigsWithHook(root, scope string, includeTests bool, beforeOpen fun
 										members = append(members, mt)
 									} else {
 										for _, mn := range m.Names {
-											members = append(members, mn.Name+strings.TrimPrefix(mt, "func"))
+											mSig := mn.Name + strings.TrimPrefix(mt, "func")
+											members = append(members, mSig)
+											mName := ts.Name.Name + "." + mn.Name
+											symbols = append(symbols, SymbolEntry{
+												ID:            rel + "::" + mName,
+												Name:          mName,
+												QualifiedName: pkg + "." + mName,
+												Language:      "go",
+												Kind:          "method",
+												Visibility:    visibilityOf(mn.Name),
+												File:          rel,
+												Line:          fset.Position(mn.Pos()).Line,
+												Signature:     "func (" + ts.Name.Name + ") " + mSig,
+												Doc:           firstDocLine(m.Doc),
+												Provenance:    "ast_only",
+											})
 										}
 									}
 								}

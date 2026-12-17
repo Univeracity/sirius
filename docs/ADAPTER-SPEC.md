@@ -52,7 +52,7 @@ Response:
 }
 ```
 
-- `capabilities` may be **partial** (any non-empty subset of `"sigs"`, `"lookup"`, `"resolve_qualified"`, `"trust"`, `"holes"`, `"impact"`, `"check"`, `"test"`, `"profile"`). Sirius never reports an unadvertised op as a clean pass: `lookup` falls back to `sigs` and `resolve_qualified` falls back to an empty list; for `check`, `test`, and `profile` an explicit `--lang <adapter>` request fails with `unsupported_operation`, and without `--lang` the adapter is skipped (it does not appear in the report's `languages`); `impact` on a symbol owned by an adapter without `impact` fails with an error naming the missing capability.
+- `capabilities` may be **partial** (any non-empty subset of `"sigs"`, `"lookup"`, `"resolve_qualified"`, `"trust"`, `"holes"`, `"impact"`, `"doctor"`, `"check"`, `"test"`, `"profile"`). Sirius never reports an unadvertised op as a clean pass: `lookup` falls back to `sigs`, `resolve_qualified` falls back to an empty list, and `doctor` is only invoked for active adapters that advertise `"doctor"` in `capabilities`; for `check`, `test`, and `profile` an explicit `--lang <adapter>` request fails with `unsupported_operation`, and without `--lang` the adapter is skipped (it does not appear in the report's `languages`); `impact` on a symbol owned by an adapter without `impact` fails with an error naming the missing capability.
 - **Unknown ops must fail closed** with `{"ok":false,"message":"unsupported op: ..."}` (exit code 0 or nonzero).
 - **All new request and response fields are additive and backwards-compatible**: existing `sirius.adapter.v1` adapters that omit optional response fields (`warnings`, `skipped_symlinks`, `excluded_dirs_with_sources`, `changed_unscanned_files`, `exit_code`, `invocation_errors`, `selected_targets`, `incomplete_selection`, `declaration`) continue to work via serde defaults.
 
@@ -64,17 +64,21 @@ Standalone `holes --lang` returns `unsupported_operation` if the selected adapte
 
 | Op | Request Fields | Response Fields |
 | :--- | :--- | :--- |
-| `sigs` | `root`, `scope` (`string\|null`), `include_tests` (`bool`) | `{"ok":true,"symbols":[SymbolEntry...],"warnings":[]}` (never `null`, use `[]`) |
-| `lookup` | `root`, `scope` (`string\|null`), `include_tests` (`bool`), `file` (`string\|null`) | `{"ok":true,"symbols":[SymbolEntry...],"warnings":[]}` — richer symbol index for `explain`/`impact` (e.g. methods, nested symbols); when `file` is non-null, may restrict scanning to that workspace-relative file |
+| `sigs` | `root`, `scope` (`string\|null`), `include_tests` (`bool`), optional `supports_class_kind` (`bool`) | `{"ok":true,"symbols":[SymbolEntry...],"warnings":[]}` (never `null`, use `[]`) |
+| `lookup` | `root`, `scope` (`string\|null`), `include_tests` (`bool`), `file` (`string\|null`), optional `supports_class_kind` (`bool`) | `{"ok":true,"symbols":[SymbolEntry...],"warnings":[]}` — richer symbol index for `explain`/`impact` (e.g. methods, nested symbols); when `file` is non-null, may restrict scanning to that workspace-relative file |
 | `resolve_qualified` | `root`, `scope` (`string\|null`), `include_tests` (`bool`), `query` (`string`) | `{"ok":true,"symbols":[SymbolEntry...]}` — optional semantic fallback for `impact`/`explain --with-impact` when a qualified query (e.g. re-export path) misses the syntax index |
 | `trust` | `root`, `scope` (`string\|null`), `include_tests` (`bool`), `extra_files` (`[string]`), `scan_vendor` (`bool`) | `{"ok":true,"findings":[TrustFinding...],"warnings":[],"skipped_symlinks":0,"excluded_dirs_with_sources":0,"changed_unscanned_files":[]}` |
 | `holes` | `root`, `scope` (`string\|null`), `include_tests` (`bool`) | `{"ok":true,"holes":[HoleEntry...],"warnings":[]}` |
 | `impact` | `root`, `target` (`SymbolEntry`), `strict_provenance` (`bool`) | `{"ok":true,"provenance":"compiler_verified\|lsp_resolved\|ast_only","cold_start_ms":null,"references":[ImpactRef...],"warnings":[]}` |
+| `doctor` | `root` | `{"ok":true,"impact_ready":true,"workspace_resolved":true,"summary":"...","hint":"..."}` — optional workspace/prerequisite readiness probe invoked by `sirius doctor` only when the adapter is active and advertises `"doctor"` in `capabilities` |
 | `check` | `root`, `offline` (`bool`), `scopes` (`[string]`), `package_only` (`bool`), `packages` (`[string]`) | `{"ok":true,"diagnostics":[DiagnosticEntry...],"raw_log":"...","exit_code":0,"invocation_errors":[],"selected_targets":[],"warnings":[]}` |
 | `test` | `root`, `affected_only` (`bool`), `offline` (`bool`), `changed_files` (`[string]`), `scopes` (`[string]`) | `{"ok":true,"selected_targets":[],"passed":0,"failed":0,"ignored":0,"failures":[],"raw_log":"","incomplete_selection":false,"warnings":[]}` |
 | `profile` | `root`, `offline` (`bool`), `canonical_format` (`bool`) | `{"ok":true,"findings":[ProfileFinding...]}` |
 
 #### Key Field Semantics
+
+- **`supports_class_kind` & `SymbolKind` forward/backward compatibility:** Newer Sirius cores pass `"supports_class_kind": true` on `sigs` and `lookup` requests and decode unrecognized `SymbolKind` values via a catch-all (`"other"`). Adapters that distinguish classes from structs should emit `"class"` only when `supports_class_kind` is truthy and emit `"struct"` otherwise so they remain backward-compatible with older released Sirius binaries (`<= 0.5.1`).
+- **`doctor` readiness probe (`impact_ready`, `workspace_resolved`, `summary`, `hint`):** When an active adapter advertises `"doctor"`, `sirius doctor` sends `{"op":"doctor","root":"."}` to verify both impact prerequisites (e.g., index helper binary, language server, sandbox) and workspace resolution (e.g., `tsconfig.json`, `compile_commands.json`, `.csproj`). Returning `impact_ready: false` or `workspace_resolved: false` (or `ok: false`) surfaces a failing `external_adapter_<lang>_impact` check with `summary` and optional `hint`.
 
 - **`warnings` & fail-closed `incomplete` reporting:** Whenever a directory walk in `sigs`, `lookup`, `trust`, or `holes` cannot read or parse a file/directory, append a concise diagnostic to `warnings` instead of silently skipping it. Sirius marks the report `incomplete: true` and fails gated `trust --fail-on-hazards` and `review` closed. Explicitly scoped unreadable single files or invalid/escaping `scope` paths (e.g. `../outside`, absolute paths, symlinks) must return `{"ok":false,"message":"..."}`.
 - **`trust` diff coverage (`extra_files`, `skipped_symlinks`, `unscanned_source`, `build_config`):**
@@ -114,7 +118,7 @@ sirius adapter-test ./examples/sirius-adapter-python --human
 `sirius adapter-test` verifies:
 1. Valid `handshake` (`ok: true`, `protocol == "sirius.adapter.v1"`, non-empty language/version).
 2. Fail-closed error JSON for unknown ops (`ok: false` + non-empty `message`).
-3. Valid capability names (`sigs`, `lookup`, `resolve_qualified`, `trust`, `holes`, `impact`, `check`, `test`, `profile`).
+3. Valid capability names (`sigs`, `lookup`, `resolve_qualified`, `trust`, `holes`, `impact`, `doctor`, `check`, `test`, `profile`).
 4. Relative-root capability acceptance (`"root": "."` inside an `fchdir`-bound directory with `PWD` unset).
 5. Parent-directory scope traversal rejection (`"scope": "../__sirius_outside_escape__"` fails closed).
 6. Schema conformance and determinism across every advertised capability (`sigs` tested twice for deterministic ordering, plus `lookup`, `trust`, `holes`, `check`, `test`, `profile` when advertised).

@@ -15,6 +15,7 @@ from .clang_db import (
     ClangProfile,
     analyze_clang,
     compile_database as _compile_database,
+    doctor_clang,
     index_unit,
     index_units,
     resolve,
@@ -228,10 +229,12 @@ def handle(request):
             "protocol": "sirius.adapter.v1",
             "detect_extensions": list(SOURCE),
             "activate_extensions": list(ACTIVATE_SOURCE),
-            "capabilities": ["sigs", "lookup", "impact"],
+            "capabilities": ["sigs", "lookup", "impact", "doctor"],
         }
     if op == "impact":
         return semantic_result(analyze, request)
+    if op == "doctor":
+        return doctor_clang(request, CPP_PROFILE, language_label="C++")
     if op not in ("sigs", "lookup"):
         return {"ok": False, "message": f"unsupported op: {op}"}
     scope = request.get("scope")

@@ -137,7 +137,7 @@ impl LanguageAdapter for RustAdapter {
 
     fn doctor_checks(&self, workspace: &WorkspaceRoot) -> Vec<DoctorCheck> {
         let has_rust = workspace.rust_manifest.is_some();
-        vec![
+        let mut checks = vec![
             tool_check(
                 "rust_cargo",
                 "cargo",
@@ -178,14 +178,58 @@ impl LanguageAdapter for RustAdapter {
                 false,
                 "Run `rustup component add rust-analyzer rust-src` for lsp_resolved impact queries.",
             ),
-            rust_src_check(workspace),
-        ]
+            rust_src_check(workspace, has_rust),
+        ];
+        if has_rust {
+            checks.push(rust_workspace_check(workspace));
+        }
+        checks
     }
 }
 
-fn rust_src_check(workspace: &WorkspaceRoot) -> DoctorCheck {
+fn rust_workspace_check(workspace: &WorkspaceRoot) -> DoctorCheck {
+    match cargo_metadata::verify_dependency_resolution(
+        workspace,
+        std::time::Duration::from_secs(15),
+    ) {
+        Ok(()) => DoctorCheck {
+            id: "rust_workspace".to_string(),
+            status: CheckStatus::Pass,
+            summary: "Cargo workspace manifest and dependencies resolve cleanly.".to_string(),
+            provenance: Provenance::CompilerVerified,
+            path: workspace
+                .rust_manifest
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            version: None,
+            hint: None,
+        },
+        Err(err) => {
+            let detail = err
+                .strip_prefix(cargo_metadata::WORKSPACE_UNRESOLVED)
+                .unwrap_or(&err);
+            DoctorCheck {
+                id: "rust_workspace".to_string(),
+                status: CheckStatus::Fail,
+                summary: format!("Rust workspace failed to resolve: {detail}"),
+                provenance: Provenance::CompilerVerified,
+                path: workspace
+                    .rust_manifest
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+                version: None,
+                hint: Some(
+                    "Fix Cargo.toml / workspace dependencies so `cargo metadata` succeeds."
+                        .to_string(),
+                ),
+            }
+        }
+    }
+}
+
+fn rust_src_check(workspace: &WorkspaceRoot, has_rust: bool) -> DoctorCheck {
     let located = cargo_metadata::locate_rust_src(workspace, std::time::Duration::from_secs(30));
-    let (summary, hint) = match located {
+    let (status, summary, hint) = match located {
         Ok(RustSrc::Found { path, from_env }) => {
             let via = if from_env { " (via RUST_SRC_PATH)" } else { "" };
             return DoctorCheck {
@@ -199,6 +243,11 @@ fn rust_src_check(workspace: &WorkspaceRoot) -> DoctorCheck {
             };
         }
         Ok(RustSrc::InvalidEnv(path)) => (
+            if has_rust {
+                CheckStatus::Fail
+            } else {
+                CheckStatus::Warn
+            },
             format!(
                 "RUST_SRC_PATH is set to {}, which has no `core` sources; Rust impact queries cannot resolve the workspace.",
                 path.display()
@@ -209,17 +258,23 @@ fn rust_src_check(workspace: &WorkspaceRoot) -> DoctorCheck {
             rustup_managed: true,
             ..
         }) => (
+            CheckStatus::Warn,
             "rust-src sysroot sources were not found; rust-analyzer will try to add them through rustup on the first Rust impact query.".to_string(),
             "Run `rustup component add rust-src` in this workspace so rust-analyzer can resolve core/std types and callers.",
         ),
         Ok(RustSrc::Missing { .. }) | Err(_) => (
+            if has_rust {
+                CheckStatus::Fail
+            } else {
+                CheckStatus::Warn
+            },
             "rust-src sysroot sources were not found; Rust impact queries cannot resolve the workspace.".to_string(),
             "Install your distribution's rust-src package, set RUST_SRC_PATH, or run `rustup component add rust-src`.",
         ),
     };
     DoctorCheck {
         id: "rust_src".to_string(),
-        status: CheckStatus::Warn,
+        status,
         summary,
         provenance: Provenance::Advisory,
         path: None,
@@ -298,7 +353,8 @@ mod tests {
                 "rust_clippy",
                 "rust_rustfmt",
                 "rust_analyzer",
-                "rust_src"
+                "rust_src",
+                "rust_workspace"
             ]
         );
     }

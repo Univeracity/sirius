@@ -50,6 +50,13 @@ fn run_git(root: &Path, args: &[&str]) -> bool {
 }
 
 pub fn run_demo(keep: bool) -> ExitCode {
+    if sirius_core::adapter::probe_version_line("rustfmt", &["--version"]).is_none() {
+        return emit_error(
+            "demo_prerequisite_missing",
+            "rustfmt was not found on PATH; `sirius demo` requires rustfmt for the Rust profile check step",
+            Some("Run `rustup component add rustfmt` and re-run `sirius demo`.".to_string()),
+        );
+    }
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => return emit_error("demo_failed", &e.to_string(), None),

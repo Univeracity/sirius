@@ -10,7 +10,7 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from sirius_python.lsp import isolated_snapshot, semantic_result, source_lines
+from sirius_python.lsp import isolated_snapshot, probe_sandbox, semantic_result, source_lines
 from sirius_python.workspace import DIR_FLAGS, MAX_FILE_BYTES, collect, relative_target, segments
 
 from . import __version__
@@ -201,7 +201,7 @@ def _char_col(line_bytes, byte_col):
     return len(line_bytes[:byte_col].decode("utf-8", errors="replace")) + 1
 
 
-def symbols(rel, source, *, include_data=True):
+def symbols(rel, source, *, include_data=True, class_kind="struct"):
     data, tree = _parse_csharp(source)
     entries = []
     lines_bytes = [line.encode("utf-8") for line in source_lines(source)]
@@ -275,12 +275,17 @@ def symbols(rel, source, *, include_data=True):
             qualified = prefix + name
             mods = _modifiers(node, data)
             vis = _visibility(mods, in_type=in_type, in_interface=in_interface)
+            is_record_struct = kind == "record_declaration" and any(
+                text(c) == "struct" for c in node.children if not c.is_named
+            )
             sym_kind = (
                 "interface"
                 if kind == "interface_declaration"
                 else "enum"
                 if kind == "enum_declaration"
                 else "struct"
+                if kind == "struct_declaration" or is_record_struct
+                else class_kind
             )
             body = node.child_by_field_name("body")
             sig = header_before(node, {"declaration_list", "enum_member_declaration_list"})
@@ -787,7 +792,7 @@ def _holes_in_file(rel, source):
 
     def enclosing(point):
         for sym, _, (start, end) in reversed(entries):
-            if sym["kind"] in {"method", "function", "struct", "interface"} and start <= point < end:
+            if sym["kind"] in {"method", "function", "struct", "class", "interface"} and start <= point < end:
                 return sym["qualified_name"]
         return None
 
@@ -1089,6 +1094,69 @@ def _compiler_nodes(group, tag):
     return nodes
 
 
+_PLANNER_REFUSED_PROPERTIES = frozenset({
+    "Configuration",
+    "CustomBeforeMicrosoftCommonTargets",
+    "CustomAfterMicrosoftCommonTargets",
+    "DefaultItemExcludes",
+    "DefaultExcludesInProjectFolder",
+    "DirectoryBuildPropsPath",
+    "DirectoryBuildTargetsPath",
+    "DirectoryPackagesPropsPath",
+    "ImportDirectoryBuildProps",
+    "ImportDirectoryBuildTargets",
+    "BaseIntermediateOutputPath",
+    "IntermediateOutputPath",
+    "MSBuildProjectExtensionsPath",
+    "TargetFrameworkIdentifier",
+    "TargetFrameworkVersion",
+    "ImplicitConfigurationDefine",
+    "AdditionalOptions",
+    "DefineDebug",
+    "DefineTrace",
+})
+
+_PLANNER_REFUSED_PROPERTIES_LC = frozenset(p.lower() for p in _PLANNER_REFUSED_PROPERTIES)
+
+_CANONICAL_MSBUILD_PROPS = {
+    name.lower(): name
+    for name in (
+        "Configuration",
+        "TargetFramework",
+        "TargetFrameworks",
+        "DefineConstants",
+        "LangVersion",
+        "Nullable",
+        "ImplicitUsings",
+        "AllowUnsafeBlocks",
+        "EnableDefaultItems",
+        "EnableDefaultCompileItems",
+        "GenerateAssemblyInfo",
+        "GenerateInternalsVisibleToAttributes",
+        "ImportDirectoryPackagesProps",
+        "DisableImplicitFrameworkDefines",
+        "DisableImplicitConfigurationDefines",
+        "DisableDiagnosticTracing",
+        "DisableTransitiveProjectReferences",
+        "DisableImplicitFrameworkReferences",
+        "OutputType",
+        "RootNamespace",
+        "AssemblyName",
+        "UseWPF",
+        "UseWindowsForms",
+    )
+}
+
+
+def _attr_ci(el, name, default=""):
+    """Case-insensitive MSBuild XML attribute lookup."""
+    want = name.lower()
+    for k, v in el.attrib.items():
+        if k.lower() == want:
+            return v
+    return default
+
+
 def _project_values(layers, configuration, framework="", operator_props=None):
     """Evaluate a small, explicit SDK subset in import order. Never invoke MSBuild."""
     op_props = operator_props or {}
@@ -1141,33 +1209,14 @@ def _project_values(layers, configuration, framework="", operator_props=None):
             if not enabled(group, rel):
                 continue
             for node in nodes:
-                key = _strip_ns(node.tag)
+                raw_key = _strip_ns(node.tag)
+                key = _CANONICAL_MSBUILD_PROPS.get(raw_key.lower(), raw_key)
                 if not enabled(node, rel):
                     continue
                 if len(node):
-                    raise ValueError(f"unsupported nested MSBuild property <{key}> in {rel}")
-                if key in (
-                    "Configuration",
-                    "CustomBeforeMicrosoftCommonTargets",
-                    "CustomAfterMicrosoftCommonTargets",
-                    "DefaultItemExcludes",
-                    "DefaultExcludesInProjectFolder",
-                    "DirectoryBuildPropsPath",
-                    "DirectoryBuildTargetsPath",
-                    "DirectoryPackagesPropsPath",
-                    "ImportDirectoryBuildProps",
-                    "ImportDirectoryBuildTargets",
-                    "BaseIntermediateOutputPath",
-                    "IntermediateOutputPath",
-                    "MSBuildProjectExtensionsPath",
-                    "TargetFrameworkIdentifier",
-                    "TargetFrameworkVersion",
-                    "ImplicitConfigurationDefine",
-                    "AdditionalOptions",
-                    "DefineDebug",
-                    "DefineTrace",
-                ):
-                    raise ValueError(f"unsupported MSBuild property <{key}> in {rel}")
+                    raise ValueError(f"unsupported nested MSBuild property <{raw_key}> in {rel}")
+                if raw_key.lower() in _PLANNER_REFUSED_PROPERTIES_LC:
+                    raise ValueError(f"unsupported MSBuild property <{raw_key}> in {rel}")
                 value = (node.text or "").strip()
                 if key == "ImportDirectoryPackagesProps":
                     if value.lower() not in ("true", "false"):
@@ -1175,7 +1224,8 @@ def _project_values(layers, configuration, framework="", operator_props=None):
                     props[key] = value.lower()
                     continue
                 if key == "DefineConstants":
-                    value = value.replace("$(DefineConstants)", props.get(key, ""))
+                    existing_dc = props.get(key, "")
+                    value = re.sub(r"\$\(DefineConstants\)", lambda _: existing_dc, value, flags=re.IGNORECASE)
                 if key == "TargetFramework" and framework and value != framework:
                     raise ValueError(f"conflicting TargetFramework in {rel}")
                 props[key] = literal(value, rel)
@@ -1425,8 +1475,344 @@ def _parse_assembly_attribute(node, rel, enabled, literal):
     }
 
 
+_BENIGN_NUGET_TEST_PACKAGES = frozenset({
+    "microsoft.net.test.sdk",
+    "microsoft.testplatform.testhost",
+    "microsoft.testplatform.objectmodel",
+    "microsoft.codecoverage",
+    "coverlet.collector",
+    "coverlet.msbuild",
+    "xunit.core",
+    "xunit.runner.visualstudio",
+    "xunit.v3.core",
+    "xunit.v3.runner.inproc.console",
+    "nunit",
+    "nunit3testadapter",
+    "mstest.testadapter",
+    "mstest.testframework",
+    "mstest.sdk",
+})
+
+# Well-known SDK/test/linker packages whose build plumbing uses custom MSBuild tasks
+# or dynamic variable imports without altering user C# compiler semantics.
+# Even for these packages, if the imported file exists in the local NuGet cache it is
+# still inspected for hard compiler-input overrides (DefineConstants, Compile, etc.).
+_BENIGN_NUGET_INFRA_PACKAGES = _BENIGN_NUGET_TEST_PACKAGES | frozenset({
+    "microsoft.net.illink.tasks",
+    "microsoft.aspnetcore.mvc.testing",
+})
+
+_HARD_COMPILER_INPUT_PROPERTIES = _PLANNER_REFUSED_PROPERTIES | frozenset({
+    "DefineConstants",
+    "DisableImplicitFrameworkDefines",
+    "DisableImplicitConfigurationDefines",
+    "DisableDiagnosticTracing",
+    "DisableImplicitFrameworkReferences",
+    "UseWPF",
+    "UseWindowsForms",
+    "ImportDirectoryPackagesProps",
+    "LangVersion",
+    "Nullable",
+    "ImplicitUsings",
+    "AllowUnsafeBlocks",
+    "EnableDefaultCompileItems",
+    "EnableDefaultItems",
+    "GenerateAssemblyInfo",
+    "GenerateInternalsVisibleToAttributes",
+    "TargetFramework",
+    "TargetFrameworks",
+    "RootNamespace",
+    "AssemblyName",
+    "CheckForOverflowUnderflow",
+    "Deterministic",
+    "Features",
+})
+
+_HARD_COMPILER_INPUT_PROPERTIES_LC = frozenset(
+    p.lower() for p in _HARD_COMPILER_INPUT_PROPERTIES
+)
+
+_VISIBILITY_ASSEMBLY_ATTRIBUTES = (
+    "internalsvisibleto",
+    "typeforwardedto",
+    "ignoresaccesschecksto",
+)
+
+# Microsoft.WindowsDesktop.App is conditionally referenced by packages such as
+# System.Reactive for WPF/WinForms; if a project actually requires WindowsDesktop
+# types without the reference pack, the Roslyn helper fails closed on CS0246.
+_ALLOWED_FRAMEWORK_REFERENCES_LC = frozenset({
+    "microsoft.aspnetcore.app",
+    "microsoft.netcore.app",
+    "microsoft.windowsdesktop.app",
+})
+
+# Only pure diagnostic tasks are allowed in non-infra <Target> blocks; every task's
+# <Output> children are also checked for hard compiler inputs.
+_BENIGN_TARGET_TASKS_LC = frozenset({
+    "warning",
+    "error",
+    "message",
+})
+
+_HARD_COMPILER_INPUT_ITEMS_LC = frozenset({
+    "compile",
+    "using",
+    "additionalfiles",
+    "internalsvisibleto",
+    "projectreference",
+    "packagereference",
+})
+
+_OUTPUT_REFUSED_ITEMS_LC = _HARD_COMPILER_INPUT_ITEMS_LC | frozenset({
+    "analyzer",
+    "assemblyattribute",
+    "reference",
+    "frameworkreference",
+})
+
+
+def _parse_nuget_package_import(imported):
+    """Parse `$(NuGetPackageRoot)<pkg>/<ver>/build.../<file>.(props|targets)` safely."""
+    prefix = "$(nugetpackageroot)"
+    if not imported.lower().startswith(prefix):
+        return None
+    rest = imported[len(prefix) :].replace("\\", "/")
+    parts = rest.split("/")
+    if len(parts) < 4:
+        return None
+    for seg in parts:
+        if not seg or seg in (".", "..") or "$" in seg or "\x00" in seg:
+            return None
+    if not parts[-1].lower().endswith((".props", ".targets")):
+        return None
+    build_dir = parts[2].lower()
+    if build_dir not in ("build", "buildtransitive", "buildmultitargeting"):
+        return None
+    return parts[0].lower(), parts
+
+
+def _resolve_confined_package_path(pkg_root, current_dir, raw_project):
+    """Resolve a relative `<Import Project="...">` strictly inside `pkg_root` without symlinks."""
+    proj = raw_project.strip()
+    if not proj:
+        return None
+    ms_dir = "$(msbuildthisfiledirectory)"
+    if proj.lower().startswith(ms_dir):
+        proj = proj[len(ms_dir) :]
+    if "$" in proj or "\x00" in proj:
+        return None
+    norm = proj.replace("\\", "/")
+    if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
+        return None
+    try:
+        candidate = (current_dir / norm).resolve()
+        pkg_resolved = pkg_root.resolve()
+        rel = candidate.relative_to(pkg_resolved)
+    except (OSError, ValueError):
+        return None
+    cur = pkg_resolved
+    for seg in rel.parts:
+        cur = cur / seg
+        if cur.is_symlink():
+            return None
+    return cur if cur.is_file() else None
+
+
+def _check_item_group_for_compiler_inputs(
+    item_group, *, pkg_id, pkg_root, current_dir, in_test_sdk_program_target
+):
+    """Return an error reason if an `<ItemGroup>` modifies compiler inputs, else None."""
+    for item in item_group:
+        raw_tag = _strip_ns(item.tag)
+        tag = raw_tag.lower()
+        if tag == "analyzer":
+            # Removing an analyzer (e.g. Microsoft.Extensions.* multi-targeting/opt-out) is benign;
+            # adding an analyzer/source generator is not.
+            if _attr_ci(item, "Include") or _attr_ci(item, "Update"):
+                return "adds <Analyzer> source generator"
+            continue
+        if tag == "assemblyattribute":
+            inc = _attr_ci(item, "Include")
+            if any(marker in inc.lower() for marker in _VISIBILITY_ASSEMBLY_ATTRIBUTES):
+                return f"adds visibility-affecting <AssemblyAttribute Include={inc!r}>"
+            continue
+        if tag == "reference":
+            if _attr_ci(item, "Remove") or _attr_ci(item, "Update"):
+                return "modifies <Reference> items"
+            inc = _attr_ci(item, "Include").strip()
+            parts = [p.strip() for p in inc.split(";") if p.strip()]
+            if not parts or any(
+                _resolve_confined_package_path(pkg_root, current_dir, p) is None for p in parts
+            ):
+                return f"adds external <Reference Include={inc!r}>"
+            continue
+        if tag == "frameworkreference":
+            if _attr_ci(item, "Remove") or _attr_ci(item, "Update"):
+                return "modifies <FrameworkReference> items"
+            inc = _attr_ci(item, "Include").strip()
+            parts = [p.strip() for p in inc.split(";") if p.strip()]
+            if not parts or any(p.lower() not in _ALLOWED_FRAMEWORK_REFERENCES_LC for p in parts):
+                return f"adds unsupported <FrameworkReference Include={inc!r}>"
+            continue
+        if tag == "compile" and in_test_sdk_program_target:
+            # Microsoft.NET.Test.Sdk's GenerateProgramFile target only adds a dummy Main entry point.
+            continue
+        if tag in _HARD_COMPILER_INPUT_ITEMS_LC:
+            return f"alters compiler/build input <{raw_tag}>"
+    return None
+
+
+def _check_task_outputs_for_compiler_inputs(task_el, task_tag):
+    """Refuse any task `<Output>` that assigns a compiler-input property or item."""
+    for desc in task_el.iter():
+        if desc is task_el or _strip_ns(desc.tag).lower() != "output":
+            continue
+        prop_name = _attr_ci(desc, "PropertyName").strip()
+        if prop_name.lower() in _HARD_COMPILER_INPUT_PROPERTIES_LC:
+            return f"task <{task_tag}> writes compiler/build property <{prop_name}> via <Output>"
+        item_name = _attr_ci(desc, "ItemName").strip()
+        if item_name.lower() in _OUTPUT_REFUSED_ITEMS_LC:
+            return f"task <{task_tag}> writes compiler/build item <{item_name}> via <Output>"
+    return None
+
+
+def _check_property_group_for_compiler_inputs(prop_group):
+    """Return an error reason if a `<PropertyGroup>` overrides compiler inputs, else None."""
+    for prop in prop_group:
+        raw_tag = _strip_ns(prop.tag)
+        if raw_tag.lower() in _HARD_COMPILER_INPUT_PROPERTIES_LC:
+            return f"alters compiler/build input <{raw_tag}>"
+    return None
+
+
+def _inspect_nuget_package_build_file(rel_parts, *, pkg_id, is_allowlisted_infra):
+    """Inspect a NuGet package .props/.targets in the operator's trusted NuGet cache.
+
+    Never trusts `<NuGetPackageRoot>` from the repository's `.nuget.g.props`; only resolves
+    under `NUGET_PACKAGES` or `~/.nuget/packages` without following symlinks.
+    Returns `(safe, reason, file_found)`.
+    """
+    cache_env = os.environ.get("NUGET_PACKAGES")
+    cache_root = Path(cache_env) if cache_env else (Path.home() / ".nuget" / "packages")
+    if not cache_root.is_dir():
+        return False, "local NuGet cache unavailable", False
+    cur = cache_root.resolve()
+    for seg in rel_parts:
+        cur = cur / seg
+        if cur.is_symlink():
+            return False, "symlink in NuGet cache", True
+    if not cur.is_file():
+        return False, "not found in local NuGet cache", False
+
+    pkg_root = cache_root.resolve() / rel_parts[0] / rel_parts[1]
+    visited = set()
+
+    def inspect_file(fpath, label, depth):
+        if depth > 8:
+            return False, "nested <Import> depth limit exceeded"
+        key = str(fpath)
+        if key in visited:
+            return True, ""
+        visited.add(key)
+        try:
+            st = fpath.stat()
+            if st.st_size > MAX_FILE_BYTES:
+                return False, "file too large to inspect"
+            raw = fpath.read_text(encoding="utf-8")
+        except OSError as err:
+            return False, f"unreadable: {err}"
+        try:
+            xml_root = _project_xml(label, raw)
+        except ValueError as err:
+            return False, str(err)
+
+        def inspect_container(container):
+            for el in container:
+                raw_tag = _strip_ns(el.tag)
+                tag = raw_tag.lower()
+                if tag == "propertygroup":
+                    err = _check_property_group_for_compiler_inputs(el)
+                    if err:
+                        return False, err
+                elif tag == "itemgroup":
+                    err = _check_item_group_for_compiler_inputs(
+                        el,
+                        pkg_id=pkg_id,
+                        pkg_root=pkg_root,
+                        current_dir=fpath.parent,
+                        in_test_sdk_program_target=False,
+                    )
+                    if err:
+                        return False, err
+                elif tag == "importgroup":
+                    ok, err = inspect_container(el)
+                    if not ok:
+                        return False, err
+                elif tag == "choose":
+                    for branch in el:
+                        if _strip_ns(branch.tag).lower() in ("when", "otherwise"):
+                            ok, err = inspect_container(branch)
+                            if not ok:
+                                return False, err
+                elif tag == "import":
+                    proj_attr = _attr_ci(el, "Project").strip()
+                    resolved = _resolve_confined_package_path(pkg_root, fpath.parent, proj_attr)
+                    if resolved is not None:
+                        ok, err = inspect_file(resolved, str(resolved.relative_to(pkg_root)), depth + 1)
+                        if not ok:
+                            return False, err
+                    elif is_allowlisted_infra and "$" in proj_attr:
+                        # Known SDK/test infra packages use dynamic hook imports (e.g. $(_Xunit_ImportPropsFile)).
+                        continue
+                    else:
+                        return False, f"alters compiler/build input <Import Project={proj_attr!r}>"
+                elif tag == "target":
+                    tname = _attr_ci(el, "Name").strip()
+                    in_test_sdk_prog = (
+                        pkg_id == "microsoft.net.test.sdk" and tname.lower() == "generateprogramfile"
+                    )
+                    for child in el:
+                        raw_ctag = _strip_ns(child.tag)
+                        ctag = raw_ctag.lower()
+                        if ctag == "propertygroup":
+                            err = _check_property_group_for_compiler_inputs(child)
+                            if err:
+                                return False, err
+                        elif ctag == "itemgroup":
+                            err = _check_item_group_for_compiler_inputs(
+                                child,
+                                pkg_id=pkg_id,
+                                pkg_root=pkg_root,
+                                current_dir=fpath.parent,
+                                in_test_sdk_program_target=in_test_sdk_prog,
+                            )
+                            if err:
+                                return False, err
+                        elif ctag in _BENIGN_TARGET_TASKS_LC or is_allowlisted_infra:
+                            err = _check_task_outputs_for_compiler_inputs(child, raw_ctag)
+                            if err:
+                                return False, err
+                            continue
+                        else:
+                            return False, f"executes build task <{raw_ctag}> in <Target Name={tname!r}>"
+                elif tag == "usingtask":
+                    if not is_allowlisted_infra:
+                        return False, "declares custom <UsingTask>"
+                elif tag in ("itemdefinitiongroup", "projectextensions"):
+                    continue
+                else:
+                    return False, f"alters compiler/build input <{raw_tag}>"
+            return True, ""
+
+        return inspect_container(xml_root)
+
+    safe, reason = inspect_file(cur, "/".join(rel_parts), 0)
+    return safe, reason, True
+
+
 def _check_nuget_generated_files(root_dir, csproj, has_packages, warnings):
-    """Fail closed if restored NuGet props/targets import package build files; warn if unrestored."""
+    """Fail closed if restored NuGet props/targets import compiler-affecting package build files; warn if unrestored."""
     root_path = Path(root_dir).resolve()
     rel_parent = Path(csproj).parent
     cur = root_path
@@ -1462,10 +1848,27 @@ def _check_nuget_generated_files(root_dir, csproj, has_packages, warnings):
             raise ValueError(f"cannot read NuGet generated file {rel_display}: {err}") from err
         xml_root = _project_xml(rel_display, raw)
         for el in xml_root.iter():
-            if _strip_ns(el.tag) == "Import":
-                imported = el.get("Project", "").strip()
+            if _strip_ns(el.tag).lower() == "import":
+                imported = _attr_ci(el, "Project").strip()
+                parsed = _parse_nuget_package_import(imported)
+                if parsed is not None:
+                    pkg_id, rel_parts = parsed
+                    is_infra = pkg_id in _BENIGN_NUGET_INFRA_PACKAGES
+                    safe, reason, file_found = _inspect_nuget_package_build_file(
+                        rel_parts, pkg_id=pkg_id, is_allowlisted_infra=is_infra
+                    )
+                    if safe:
+                        continue
+                    # For standard test packages, allow only when the local NuGet cache does not
+                    # contain the file (e.g. offline/synthetic CI checkouts); if the file IS present
+                    # on disk and tripped a compiler-input check, always fail closed.
+                    if not file_found and pkg_id in _BENIGN_NUGET_TEST_PACKAGES:
+                        continue
+                    detail = f" ({reason})" if reason else ""
+                else:
+                    detail = ""
                 raise ValueError(
-                    f"{csproj} imports NuGet package build file via {rel_display}: {imported or '(unknown)'}"
+                    f"{csproj} imports NuGet package build file via {rel_display}: {imported or '(unknown)'}{detail}"
                 )
     if has_packages and not found_any:
         warnings.append(
@@ -2111,13 +2514,49 @@ def analyze(request):
         byte_c = len(prefix_str.encode("utf-8"))
         point = (row - 1, byte_c)
         for sym, _, (start, end) in reversed(contexts[path]):
-            if sym["kind"] in {"method", "function", "struct", "interface"} and start <= point < end:
+            if sym["kind"] in {"method", "function", "struct", "class", "interface"} and start <= point < end:
                 ref["enclosing_symbol"] = sym["qualified_name"]
                 ref["declaration"] = {"line": sym["line"], "signature": sym["signature"]}
                 break
         refs.append(ref)
 
     return {"ok": True, "references": refs, "provenance": "compiler_verified", "warnings": warnings}
+
+
+def _handle_doctor(request):
+    root = request.get("root", ".")
+    try:
+        helper = os.environ.get("SIRIUS_CSHARP_INDEX") or shutil.which("sirius-csharp-index.dll")
+        if not helper or not os.path.isabs(helper) or not os.path.isfile(helper):
+            raise ValueError("build sirius-csharp-index.dll and set SIRIUS_CSHARP_INDEX to its absolute path")
+        _locate_dotnet_root()
+        probe_sandbox()
+        files, warnings = collect(
+            root,
+            lambda p: p.endswith(".csproj"),
+            allow_source_free_links=True,
+            allow_non_input_files=True,
+            extra_skip=EXTRA_SKIP,
+        )
+        if warnings:
+            raise ValueError(warnings[0])
+        csprojs = sorted(p for p in files if p.endswith(".csproj"))
+        if not csprojs:
+            raise ValueError("expected at least one .csproj file for C# semantic impact")
+        return {
+            "ok": True,
+            "impact_ready": True,
+            "workspace_resolved": True,
+            "summary": f"C# impact prerequisites (.NET SDK, sirius-csharp-index.dll, bubblewrap, {len(csprojs)} .csproj) verified.",
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": True,
+            "impact_ready": False,
+            "workspace_resolved": False,
+            "summary": f"C# semantic impact unavailable: {exc}",
+            "hint": "Install the .NET SDK, build sirius-csharp-index.dll (SIRIUS_CSHARP_INDEX), and ensure working Linux bubblewrap.",
+        }
 
 
 def handle(request):
@@ -2130,8 +2569,10 @@ def handle(request):
             "protocol": "sirius.adapter.v1",
             "detect_extensions": list(SOURCE),
             "trust_files": list(TRUST_CONFIG_FILES),
-            "capabilities": ["sigs", "lookup", "trust", "holes", "impact"],
+            "capabilities": ["sigs", "lookup", "trust", "holes", "impact", "doctor"],
         }
+    if op == "doctor":
+        return _handle_doctor(request)
     if op == "impact":
         return semantic_result(analyze, request)
     if op == "trust":
@@ -2149,17 +2590,45 @@ def handle(request):
             return {"ok": True, "symbols": [], "warnings": []}
     files, warnings = collect(
         request.get("root", "."),
-        is_source,
+        lambda p: is_source(p) or p.endswith(RAZOR) or p.endswith(".csproj"),
         file or scope,
         allow_source_free_links=True,
         allow_non_input_files=True,
         extra_skip=EXTRA_SKIP,
     )
+    razor_files = sorted(p for p in files if p.endswith(RAZOR))
+    if razor_files:
+        warnings.append(
+            f"{len(razor_files)} Razor file(s) (.razor/.cshtml) in scope are not parsed by C# AST {op}: "
+            + ", ".join(razor_files[:3])
+        )
+    analyzer_projs = sorted(
+        p for p, text in files.items() if p.endswith(".csproj") and re.search(r"<\s*Analyzer\b", text)
+    )
+    if analyzer_projs:
+        warnings.append(
+            f"C# project(s) declare <Analyzer> source generators whose generated symbols are not visible to AST {op}: "
+            + ", ".join(analyzer_projs[:3])
+        )
+    gen_attr_files = sorted(
+        p
+        for p, text in files.items()
+        if is_source(p)
+        and re.search(r"\[\s*(?:GeneratedRegex|JsonSerializable|LoggerMessage|LibraryImport)\b", text)
+    )
+    if gen_attr_files and not analyzer_projs:
+        warnings.append(
+            f"C# source file(s) use source-generator attributes whose generated symbols are not visible to AST {op}: "
+            + ", ".join(gen_attr_files[:3])
+        )
+    class_kind = "class" if request.get("supports_class_kind") else "struct"
     result = []
     for path, text in sorted(files.items()):
+        if not is_source(path):
+            continue
         if not request.get("include_tests") and is_test_file(path):
             continue
-        entries, errors = symbols(path, text, include_data=op == "lookup")
+        entries, errors = symbols(path, text, include_data=op == "lookup", class_kind=class_kind)
         warnings.extend(errors)
         result.extend(entry for entry, _, _ in entries)
     return {"ok": True, "symbols": result, "warnings": warnings}

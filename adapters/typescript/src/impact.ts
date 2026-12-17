@@ -884,12 +884,15 @@ function declarationMatchKeys(
 ): Set<string> {
   const keys = new Set<string>();
   for (const d of decls ?? []) {
-    const absFile = d.getSourceFile().fileName;
-    const start = d.getStart();
-    keys.add(`${absFile}:${start}`);
+    const sf = d.getSourceFile();
+    const absFile = sf.fileName;
+    const start = d.getStart(sf);
+    const end = d.getEnd();
+    const span = `${d.kind}:${start}:${end}`;
+    keys.add(`${absFile}:${span}`);
     const rel = relPathFromAbs(root, absFile);
     if (rel) {
-      keys.add(`${rel}:${start}`);
+      keys.add(`${rel}:${span}`);
     }
   }
   return keys;
@@ -1028,18 +1031,39 @@ function collectUsageRefsForTargetSymbol(
           } catch {
             resolved = sym;
           }
+          // In CommonJS JS, `const x = require("./mod")["prop"]` binds `x` as an alias
+          // to the module SourceFile symbol instead of the exported member. Resolve the
+          // string-literal property on the module's exports so bracket-require aliases work
+          // regardless of declaration byte offset (without conflating `import * as ns`).
+          const varDecl = sym.declarations?.find(ts.isVariableDeclaration);
+          if (
+            varDecl?.initializer &&
+            ts.isElementAccessExpression(varDecl.initializer) &&
+            ts.isStringLiteralLike(varDecl.initializer.argumentExpression) &&
+            resolved.declarations?.some(ts.isSourceFile)
+          ) {
+            const propName = varDecl.initializer.argumentExpression.text;
+            const modExports = checker.getExportsOfModule(resolved);
+            const member = modExports.find((m) => m.name === propName);
+            if (member) {
+              resolved =
+                member.flags & ts.SymbolFlags.Alias
+                  ? checker.getAliasedSymbol(member)
+                  : member;
+            }
+          }
         }
         const decl = resolved.declarations?.[0];
-        const declKey = decl
-          ? `${decl.getSourceFile().fileName}:${decl.getStart()}`
-          : "";
-        const declRel = decl
-          ? relPathFromAbs(root, decl.getSourceFile().fileName)
-          : null;
-        const declRelKey =
-          decl && declRel ? `${declRel}:${decl.getStart()}` : "";
+        if (!decl || ts.isSourceFile(decl)) {
+          ts.forEachChild(node, visit);
+          return;
+        }
+        const declSf = decl.getSourceFile();
+        const span = `${decl.kind}:${decl.getStart(declSf)}:${decl.getEnd()}`;
+        const declKey = `${declSf.fileName}:${span}`;
+        const declRel = relPathFromAbs(root, declSf.fileName);
+        const declRelKey = declRel ? `${declRel}:${span}` : "";
         if (
-          decl &&
           (defKeys.has(declKey) || defKeys.has(declRelKey)) &&
           !isDeclarationNameIdentifier(node, targetCanon, root, defNameKeys) &&
           !isRenamedExportAliasIdentifier(node)
@@ -1543,6 +1567,17 @@ export class ImpactWorkspaceSession {
   }
 }
 
+function unresolvedTargetNotInProgram(file: string): ImpactResult {
+  if (file.endsWith(".d.ts") || pathHasNodeModulesSegment(file)) {
+    return unresolved(
+      `external dependency or declaration file outside workspace sources: ${file} (Sirius impact only resolves workspace declarations)`,
+    );
+  }
+  return unresolved(
+    `target file is not part of any resolved TypeScript program: ${file}`,
+  );
+}
+
 export function runImpactWithSession(
   session: ImpactWorkspaceSession,
   target: ImpactTarget,
@@ -1591,9 +1626,7 @@ export function runImpactWithSession(
       }
     }
     if (parsedAny && !anyIncluded) {
-      return unresolved(
-        `target file is not part of any resolved TypeScript program: ${target.file}`,
-      );
+      return unresolvedTargetNotInProgram(target.file);
     }
   }
 
@@ -1698,9 +1731,7 @@ export function runImpactWithSession(
   }
 
   if (!primaryProject || !primaryProgram || !primarySf) {
-    return unresolved(
-      `target file is not part of any resolved TypeScript program: ${target.file}`,
-    );
+    return unresolvedTargetNotInProgram(target.file);
   }
 
   const primaryIdent = locateIdentifierAtLine(

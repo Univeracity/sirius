@@ -159,10 +159,17 @@ impl WorkspaceRoot {
                 if mod_dir == &self.root {
                     continue;
                 }
-                let child_name = single_child_segment(&self.root, mod_dir)?;
-                verify_child_dir_identity(
+                let rel = mod_dir.strip_prefix(&self.root).map_err(|_| {
+                    format!(
+                        "Go module directory {} escapes workspace root {}",
+                        mod_dir.display(),
+                        self.root.display()
+                    )
+                })?;
+                let segs = validated_rel_segments(rel)?;
+                verify_rel_dir_identity(
                     root_handle.as_fd(),
-                    child_name,
+                    &segs,
                     mod_handle.identity(),
                     mod_dir,
                 )?;
@@ -205,18 +212,27 @@ impl WorkspaceRoot {
                     mod_dir.display()
                 )
             })?;
-            let child_name = single_child_segment(&self.root, mod_dir)?;
-            verify_child_dir_identity(
-                root_handle.as_fd(),
-                child_name,
-                mod_handle.identity(),
-                mod_dir,
-            )?;
+            let rel = mod_dir.strip_prefix(&self.root).map_err(|_| {
+                format!(
+                    "Go module directory {} escapes workspace root {}",
+                    mod_dir.display(),
+                    self.root.display()
+                )
+            })?;
+            let segs = validated_rel_segments(rel)?;
+            verify_rel_dir_identity(root_handle.as_fd(), &segs, mod_handle.identity(), mod_dir)?;
             mod_handle.bind_command_cwd(cmd, mod_dir);
             return Ok(());
         }
 
-        let _ = single_child_segment(&self.root, mod_dir)?;
+        let rel = mod_dir.strip_prefix(&self.root).map_err(|_| {
+            format!(
+                "Go module directory {} escapes workspace root {}",
+                mod_dir.display(),
+                self.root.display()
+            )
+        })?;
+        let _ = validated_rel_segments(rel)?;
         cmd.current_dir(mod_dir);
         Ok(())
     }
@@ -1272,23 +1288,95 @@ fn write_root_file_atomic_dirfd(
     Ok(())
 }
 
-fn single_child_segment<'a>(root: &Path, child: &'a Path) -> Result<&'a std::ffi::OsStr, String> {
-    let rel = child.strip_prefix(root).map_err(|_| {
-        format!(
-            "module directory {} is outside workspace root {}",
-            child.display(),
-            root.display()
-        )
-    })?;
-    let mut comps = rel.components();
-    match (comps.next(), comps.next()) {
-        (Some(Component::Normal(seg)), None) => Ok(seg),
-        _ => Err(format!(
-            "module directory {} is not an immediate child of workspace root {}",
-            child.display(),
-            root.display()
-        )),
+#[cfg(unix)]
+fn verify_rel_dir_identity(
+    root_fd: std::os::fd::BorrowedFd<'_>,
+    segments: &[&std::ffi::OsStr],
+    expected: RootIdentity,
+    display_path: &Path,
+) -> Result<(), String> {
+    use crate::unix_fd;
+    use std::os::fd::AsFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    if segments.is_empty() {
+        return Err(format!(
+            "Go module directory {} cannot be verified with empty relative segments",
+            display_path.display()
+        ));
     }
+    if segments.len() == 1 {
+        return verify_child_dir_identity(root_fd, segments[0], expected, display_path);
+    }
+    let mut cur_owned: Option<std::os::fd::OwnedFd> = None;
+    for seg in &segments[..segments.len() - 1] {
+        let c_name = std::ffi::CString::new(seg.as_bytes()).map_err(|_| {
+            format!(
+                "invalid NUL byte in module directory {}",
+                display_path.display()
+            )
+        })?;
+        let parent = cur_owned.as_ref().map(|f| f.as_fd()).unwrap_or(root_fd);
+        let next = unix_fd::openat_dir_nofollow(parent, &c_name).map_err(|err| {
+            format!(
+                "Go module directory {} parent segment {seg:?} invalid or symlinked: {err}",
+                display_path.display()
+            )
+        })?;
+        cur_owned = Some(next);
+    }
+    let parent = cur_owned.as_ref().map(|f| f.as_fd()).unwrap_or(root_fd);
+    verify_child_dir_identity(parent, segments[segments.len() - 1], expected, display_path)
+}
+
+/// Parses relative `use` directory paths from a `go.work` file.
+pub fn parse_go_work_use_dirs(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_block = false;
+    for raw_line in raw.lines() {
+        let line = raw_line.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let push_tokens = |s: &str, dst: &mut Vec<String>| {
+            for tok in s.split_whitespace() {
+                let cleaned = tok.trim_matches(|c| c == '"' || c == '\'' || c == '`');
+                if !cleaned.is_empty() {
+                    dst.push(cleaned.to_string());
+                }
+            }
+        };
+        if in_block {
+            if line == ")" {
+                in_block = false;
+                continue;
+            }
+            if let Some(before) = line.strip_suffix(')') {
+                push_tokens(before.trim(), &mut out);
+                in_block = false;
+            } else {
+                push_tokens(line, &mut out);
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("use") {
+            let trimmed = rest.trim_start();
+            if trimmed.len() == rest.len() && !trimmed.starts_with('(') {
+                continue;
+            }
+            if let Some(after_open) = trimmed.strip_prefix('(') {
+                if let Some(inside) = after_open.strip_suffix(')') {
+                    push_tokens(inside.trim(), &mut out);
+                } else {
+                    push_tokens(after_open.trim(), &mut out);
+                    in_block = true;
+                }
+            } else {
+                push_tokens(trimmed, &mut out);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(unix)]
@@ -1665,7 +1753,69 @@ fn find_go_modules_bound(
         );
         child_mods.push(mod_dir.join("go.mod"));
     }
+    if dirfd_has_regular_file(dir_fd, "go.work") {
+        if let Ok(Some(work_raw)) =
+            read_rel_file_from_dirfd(dir_fd, &[OsStr::new("go.work")], Path::new("go.work"))
+        {
+            for raw_dir in parse_go_work_use_dirs(&work_raw) {
+                let rel_path = Path::new(&raw_dir);
+                let Ok(segs) = validated_rel_segments(rel_path) else {
+                    continue;
+                };
+                if segs.is_empty() {
+                    continue;
+                }
+                let mut cur_owned: Option<std::os::fd::OwnedFd> = None;
+                let mut ok = true;
+                for seg in &segs {
+                    let Ok(c_name) = std::ffi::CString::new(seg.as_bytes()) else {
+                        ok = false;
+                        break;
+                    };
+                    let parent = cur_owned.as_ref().map(|f| f.as_fd()).unwrap_or(dir_fd);
+                    let Ok(next) = unix_fd::openat_dir_nofollow(parent, &c_name) else {
+                        ok = false;
+                        break;
+                    };
+                    cur_owned = Some(next);
+                }
+                if !ok {
+                    continue;
+                }
+                let Some(owned_mod) = cur_owned else {
+                    continue;
+                };
+                if !dirfd_has_regular_file(owned_mod.as_fd(), "go.mod") {
+                    continue;
+                }
+                let Ok(stat) = unix_fd::fstat(owned_mod.as_fd()) else {
+                    continue;
+                };
+                #[allow(clippy::unnecessary_cast)]
+                let identity = RootIdentity {
+                    dev: stat.st_dev as u64,
+                    ino: stat.st_ino as u64,
+                };
+                let mut mod_dir = root.to_path_buf();
+                for seg in &segs {
+                    mod_dir.push(seg);
+                }
+                if !handles.contains_key(&mod_dir) {
+                    handles.insert(
+                        mod_dir.clone(),
+                        RootDirHandle {
+                            fd: Arc::new(owned_mod),
+                            identity,
+                        },
+                    );
+                    child_mods.push(mod_dir.join("go.mod"));
+                }
+            }
+        }
+    }
+
     child_mods.sort();
+    child_mods.dedup();
     mods.extend(child_mods);
     (mods, handles)
 }
@@ -1713,6 +1863,45 @@ fn find_go_modules(root: &Path) -> Vec<PathBuf> {
         }
         child_mods.sort();
         mods.extend(child_mods);
+    }
+
+    let work_file = root.join("go.work");
+    if let Ok(raw) = fs::read_to_string(&work_file) {
+        let mut extra = Vec::new();
+        for raw_dir in parse_go_work_use_dirs(&raw) {
+            let rel_path = Path::new(&raw_dir);
+            let Ok(segs) = validated_rel_segments(rel_path) else {
+                continue;
+            };
+            if segs.is_empty() {
+                continue;
+            }
+            let mut cur = root.to_path_buf();
+            let mut ok = true;
+            for seg in &segs {
+                cur.push(seg);
+                if !fs::symlink_metadata(&cur)
+                    .map(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let child_mod = cur.join("go.mod");
+            if fs::symlink_metadata(&child_mod)
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false)
+                && !mods.contains(&child_mod)
+            {
+                extra.push(child_mod);
+            }
+        }
+        extra.sort();
+        mods.extend(extra);
     }
 
     mods

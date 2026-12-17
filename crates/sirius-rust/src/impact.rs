@@ -74,11 +74,11 @@ pub fn analyze_rust_impact(
     workspace.verify_unchanged()?;
     let start = Instant::now();
     match query_rust_analyzer_references(workspace, target) {
-        Ok((refs, cold_ms)) => Ok(ImpactResult {
+        Ok((refs, cold_ms, warnings)) => Ok(ImpactResult {
             provenance: Provenance::LspResolved,
             cold_start_ms: Some(cold_ms),
             references: refs,
-            warnings: Vec::new(),
+            warnings,
         }),
         Err(reason) => {
             if command_cancelled() {
@@ -128,7 +128,7 @@ pub(crate) fn lsp_doc_uri(root: &Path, rel_file: &str, using_proc_cwd: bool) -> 
 fn query_rust_analyzer_references(
     workspace: &WorkspaceRoot,
     target: &SymbolEntry,
-) -> Result<(Vec<ImpactRef>, u64), String> {
+) -> Result<(Vec<ImpactRef>, u64, Vec<String>), String> {
     let root = &workspace.root;
     workspace.verify_unchanged()?;
     let start = Instant::now();
@@ -160,9 +160,31 @@ fn query_rust_analyzer_references(
     ) {
         match daemon_res {
             Ok(raw_locs) => {
+                let mut all_locs = raw_locs;
+                let alias_deadline =
+                    Instant::now() + sirius_core::policy::configured_subprocess_timeout(15);
+                let mut warnings = Vec::new();
+                if let Some(warn) = expand_use_rename_alias_refs(
+                    workspace,
+                    target,
+                    &mut all_locs,
+                    alias_deadline,
+                    |alias_file, alias_line, alias_col| {
+                        crate::daemon::query_daemon_position_definition(
+                            root,
+                            workspace.root_identity,
+                            alias_file,
+                            alias_line,
+                            alias_col,
+                        )
+                        .unwrap_or_else(|| Err("daemon unavailable".to_string()))
+                    },
+                ) {
+                    warnings.push(warn);
+                }
                 workspace.verify_unchanged()?;
                 let ms = start.elapsed().as_millis() as u64;
-                return Ok((map_lsp_locations(workspace, &raw_locs), ms));
+                return Ok((map_lsp_locations(workspace, &all_locs), ms, warnings));
             }
             Err(err)
                 if err.starts_with("rust-analyzer ")
@@ -352,6 +374,73 @@ fn query_rust_analyzer_references(
         thread::sleep(Duration::from_millis(250));
     }
 
+    // Transitively follow `use ... as <alias>` / `pub use ... as <alias>` bindings in the same
+    // warm one-shot rust-analyzer session using `textDocument/definition` verification so
+    // renamed-import and re-export-alias call sites are included under `lsp_resolved`.
+    let mut warnings = Vec::new();
+    if let Some(mut all_locs) = locations.take() {
+        let mut opened_docs: BTreeSet<String> = BTreeSet::new();
+        opened_docs.insert(target.file.clone());
+        if let Some(warn) = expand_use_rename_alias_refs(
+            workspace,
+            target,
+            &mut all_locs,
+            query_deadline,
+            |alias_file, alias_line, alias_col| {
+                if lsp_state.workspace_error.is_some()
+                    || Instant::now() >= query_deadline
+                    || command_cancelled()
+                {
+                    return Err("query deadline reached".to_string());
+                }
+                let alias_uri = lsp_doc_uri(root, alias_file, using_proc_cwd);
+                if opened_docs.insert(alias_file.to_string()) {
+                    if let Ok(Some(text)) = workspace.read_rel_file_to_string(Path::new(alias_file))
+                    {
+                        let _ = send_lsp(
+                            &mut stdin,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "textDocument/didOpen",
+                                "params": {
+                                    "textDocument": {
+                                        "uri": alias_uri,
+                                        "languageId": "rust",
+                                        "version": 1,
+                                        "text": text
+                                    }
+                                }
+                            }),
+                        );
+                    }
+                }
+                req_id += 1;
+                send_lsp(
+                    &mut stdin,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "textDocument/definition",
+                        "params": {
+                            "textDocument": { "uri": alias_uri },
+                            "position": {
+                                "line": alias_line.saturating_sub(1),
+                                "character": alias_col
+                            }
+                        }
+                    }),
+                )?;
+                let remaining = query_deadline.saturating_duration_since(Instant::now());
+                let wait_step = remaining.min(budget.stall_timeout.min(Duration::from_secs(10)));
+                let resp = wait_for_response(&mut stdin, &rx, req_id, wait_step, &mut lsp_state)?;
+                parse_lsp_references_response(&resp)
+            },
+        ) {
+            warnings.push(warn);
+        }
+        locations = Some(all_locs);
+    }
+
     // Clean shutdown.
     if !command_cancelled() {
         let _ = send_lsp(
@@ -386,7 +475,7 @@ fn query_rust_analyzer_references(
     workspace.verify_unchanged()?;
     let cold_ms = start.elapsed().as_millis() as u64;
     let refs = map_lsp_locations(workspace, &raw_locs);
-    Ok((refs, cold_ms))
+    Ok((refs, cold_ms, warnings))
 }
 
 /// Validates a JSON-RPC `textDocument/references` response from `rust-analyzer`.
@@ -614,6 +703,337 @@ pub(crate) fn find_ident_column_zero(src: &str, line_one: usize, ident: &str) ->
         pos = abs + ibytes.len();
     }
     None
+}
+
+fn utf16_col_from_char_col(line_text: &str, char_col_zero: usize) -> usize {
+    line_text
+        .chars()
+        .take(char_col_zero)
+        .map(char::len_utf16)
+        .sum()
+}
+
+#[derive(Clone, Debug)]
+struct UseRenameBinding {
+    file: String,
+    alias_name: String,
+    rename_line: usize,
+    rename_utf16_col: usize,
+    is_public: bool,
+}
+
+fn loc_rel_path(loc: &Value, root: &Path, canon_root: &Path) -> Option<String> {
+    let uri = loc
+        .get("uri")
+        .or_else(|| loc.get("targetUri"))
+        .and_then(Value::as_str)?;
+    let path = file_uri_to_path(uri)?;
+    if let Ok(r) = path.strip_prefix("/proc/self/cwd") {
+        Some(r.to_string_lossy().replace('\\', "/"))
+    } else if let Ok(r) = path.strip_prefix(root) {
+        Some(r.to_string_lossy().replace('\\', "/"))
+    } else if let Ok(r) = path.strip_prefix(canon_root) {
+        Some(r.to_string_lossy().replace('\\', "/"))
+    } else {
+        None
+    }
+}
+
+fn loc_start_line_col(loc: &Value) -> (usize, usize) {
+    let range = loc
+        .get("range")
+        .or_else(|| loc.get("targetSelectionRange"))
+        .or_else(|| loc.get("targetRange"));
+    let line_zero = range
+        .and_then(|r| r.pointer("/start/line"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let col_zero = range
+        .and_then(|r| r.pointer("/start/character"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    (line_zero + 1, col_zero)
+}
+
+fn collect_use_rename_bindings_for_positions(
+    src: &str,
+    rel: &str,
+    positions: &[(usize, usize)],
+    seen_aliases: &mut BTreeSet<(String, usize, usize)>,
+) -> Vec<UseRenameBinding> {
+    use syn::visit::Visit;
+
+    struct Collector {
+        in_public_use: bool,
+        renames: Vec<(usize, usize, usize, usize, String, bool)>,
+    }
+    impl<'ast> Visit<'ast> for Collector {
+        fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+            let prev = self.in_public_use;
+            self.in_public_use = !matches!(node.vis, syn::Visibility::Inherited);
+            syn::visit::visit_item_use(self, node);
+            self.in_public_use = prev;
+        }
+        fn visit_use_rename(&mut self, node: &'ast syn::UseRename) {
+            if node.rename != "_" {
+                let id_start = node.ident.span().start();
+                let ren_start = node.rename.span().start();
+                self.renames.push((
+                    id_start.line,
+                    id_start.column,
+                    ren_start.line,
+                    ren_start.column,
+                    node.rename.to_string(),
+                    self.in_public_use,
+                ));
+            }
+            syn::visit::visit_use_rename(self, node);
+        }
+    }
+
+    let Ok(parsed) = syn::parse_file(src) else {
+        return Vec::new();
+    };
+    let mut collector = Collector {
+        in_public_use: false,
+        renames: Vec::new(),
+    };
+    collector.visit_file(&parsed);
+    if collector.renames.is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = src.lines().collect();
+    let mut out = Vec::new();
+    for (id_line, id_char_col, ren_line, ren_char_col, alias_name, is_public) in collector.renames {
+        let Some(id_line_text) = lines.get(id_line.saturating_sub(1)) else {
+            continue;
+        };
+        let id_utf16_col = utf16_col_from_char_col(id_line_text, id_char_col);
+        if !positions.contains(&(id_line, id_utf16_col)) {
+            continue;
+        }
+        let Some(ren_line_text) = lines.get(ren_line.saturating_sub(1)) else {
+            continue;
+        };
+        let ren_utf16_col = utf16_col_from_char_col(ren_line_text, ren_char_col);
+        if seen_aliases.insert((rel.to_string(), ren_line, ren_utf16_col)) {
+            out.push(UseRenameBinding {
+                file: rel.to_string(),
+                alias_name,
+                rename_line: ren_line,
+                rename_utf16_col: ren_utf16_col,
+                is_public,
+            });
+        }
+    }
+    out
+}
+
+fn rust_ident_positions(src: &str, name: &str) -> Vec<(usize, usize)> {
+    fn walk(
+        stream: proc_macro2::TokenStream,
+        name: &str,
+        lines: &[&str],
+        out: &mut Vec<(usize, usize)>,
+    ) {
+        for tree in stream {
+            match tree {
+                proc_macro2::TokenTree::Ident(id) => {
+                    let s = id.to_string();
+                    let clean = s.strip_prefix("r#").unwrap_or(&s);
+                    if clean == name {
+                        let start = id.span().start();
+                        if let Some(line_text) = lines.get(start.line.saturating_sub(1)) {
+                            let utf16_col = utf16_col_from_char_col(line_text, start.column);
+                            out.push((start.line, utf16_col));
+                        }
+                    }
+                }
+                proc_macro2::TokenTree::Group(g) => walk(g.stream(), name, lines, out),
+                _ => {}
+            }
+        }
+    }
+    let Ok(stream) = src.parse::<proc_macro2::TokenStream>() else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = src.lines().collect();
+    let mut out = Vec::new();
+    walk(stream, name, &lines, &mut out);
+    out
+}
+
+/// Follows `use ... as <alias>` and `pub use ... as <alias>` bindings discovered in `all_locs`
+/// by verifying candidate alias occurrences with `rust-analyzer`'s `textDocument/definition`.
+/// This works around `rust-analyzer` omitting renamed-alias call sites from `textDocument/references`
+/// while preserving strict `lsp_resolved` accuracy (same-named decoys are rejected).
+fn expand_use_rename_alias_refs(
+    workspace: &WorkspaceRoot,
+    target: &SymbolEntry,
+    all_locs: &mut Vec<Value>,
+    deadline: Instant,
+    mut query_def: impl FnMut(&str, usize, usize) -> Result<Vec<Value>, String>,
+) -> Option<String> {
+    let root = &workspace.root;
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let target_rel = target.file.replace('\\', "/");
+
+    let mut by_file: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut existing_sites: BTreeSet<(String, usize, usize)> = BTreeSet::new();
+    for loc in all_locs.iter() {
+        let Some(rel) = loc_rel_path(loc, root, &canon_root) else {
+            continue;
+        };
+        if !rel.ends_with(".rs") {
+            continue;
+        }
+        let (line_one, col_zero) = loc_start_line_col(loc);
+        existing_sites.insert((rel.clone(), line_one, col_zero));
+        by_file.entry(rel).or_default().push((line_one, col_zero));
+    }
+
+    let mut seen_aliases: BTreeSet<(String, usize, usize)> = BTreeSet::new();
+    let mut pending: Vec<UseRenameBinding> = Vec::new();
+    let mut file_cache: BTreeMap<String, String> = BTreeMap::new();
+
+    for (rel, positions) in &by_file {
+        if let Ok(Some(src)) = workspace.read_rel_file_to_string(Path::new(rel)) {
+            pending.extend(collect_use_rename_bindings_for_positions(
+                &src,
+                rel,
+                positions,
+                &mut seen_aliases,
+            ));
+            file_cache.insert(rel.clone(), src);
+        }
+    }
+    if pending.is_empty() {
+        return None;
+    }
+
+    let mut all_rs_files: Option<Vec<(String, String)>> = None;
+    let mut checked_probes: BTreeSet<(String, usize, usize)> = BTreeSet::new();
+    let mut probe_count = 0usize;
+    let mut truncated_reason: Option<&'static str> = None;
+    const MAX_ALIAS_PROBES: usize = 512;
+
+    while let Some(binding) = pending.pop() {
+        if command_cancelled() || Instant::now() >= deadline {
+            truncated_reason = Some("deadline reached");
+            break;
+        }
+        if probe_count >= MAX_ALIAS_PROBES {
+            truncated_reason = Some("probe limit (512) reached");
+            break;
+        }
+        let candidate_files: Vec<(String, String)> = if binding.is_public {
+            let files = all_rs_files.get_or_insert_with(|| {
+                workspace
+                    .collect_source_files(
+                        None,
+                        &["rs"],
+                        |name| name.starts_with('.') || name == "target" || name == "vendor",
+                        |_| false,
+                        0,
+                    )
+                    .map(|c| {
+                        c.files
+                            .into_iter()
+                            .map(|f| (f.rel_path, f.content))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
+            files
+                .iter()
+                .filter(|(_, src)| src.contains(&binding.alias_name))
+                .cloned()
+                .collect()
+        } else {
+            match file_cache.get(&binding.file) {
+                Some(src) => vec![(binding.file.clone(), src.clone())],
+                None => match workspace.read_rel_file_to_string(Path::new(&binding.file)) {
+                    Ok(Some(src)) => {
+                        file_cache.insert(binding.file.clone(), src.clone());
+                        vec![(binding.file.clone(), src)]
+                    }
+                    _ => Vec::new(),
+                },
+            }
+        };
+
+        for (rel, src) in candidate_files {
+            if command_cancelled() || Instant::now() >= deadline {
+                truncated_reason = Some("deadline reached");
+                break;
+            }
+            let mut matched_positions = Vec::new();
+            for (line_one, utf16_col) in rust_ident_positions(&src, &binding.alias_name) {
+                if command_cancelled() || Instant::now() >= deadline {
+                    truncated_reason = Some("deadline reached");
+                    break;
+                }
+                if probe_count >= MAX_ALIAS_PROBES {
+                    truncated_reason = Some("probe limit (512) reached");
+                    break;
+                }
+                // Skip the `as <alias>` binding site itself and already-recorded sites.
+                if rel == binding.file
+                    && line_one == binding.rename_line
+                    && utf16_col == binding.rename_utf16_col
+                {
+                    continue;
+                }
+                if existing_sites.contains(&(rel.clone(), line_one, utf16_col))
+                    || !checked_probes.insert((rel.clone(), line_one, utf16_col))
+                {
+                    continue;
+                }
+                probe_count += 1;
+                let Ok(defs) = query_def(&rel, line_one, utf16_col) else {
+                    continue;
+                };
+                let resolves_to_target = defs.iter().any(|def_loc| {
+                    let Some(def_rel) = loc_rel_path(def_loc, root, &canon_root) else {
+                        return false;
+                    };
+                    let (def_line, _) = loc_start_line_col(def_loc);
+                    def_rel == target_rel && def_line == target.line
+                });
+                if resolves_to_target {
+                    existing_sites.insert((rel.clone(), line_one, utf16_col));
+                    matched_positions.push((line_one, utf16_col));
+                    all_locs.push(json!({
+                        "uri": path_to_file_uri(&root.join(&rel)),
+                        "range": {
+                            "start": { "line": line_one.saturating_sub(1), "character": utf16_col },
+                            "end": { "line": line_one.saturating_sub(1), "character": utf16_col + binding.alias_name.encode_utf16().count() }
+                        }
+                    }));
+                }
+            }
+            if !matched_positions.is_empty() {
+                pending.extend(collect_use_rename_bindings_for_positions(
+                    &src,
+                    &rel,
+                    &matched_positions,
+                    &mut seen_aliases,
+                ));
+            }
+            if truncated_reason.is_some() {
+                break;
+            }
+        }
+        if truncated_reason.is_some() {
+            break;
+        }
+    }
+
+    truncated_reason.map(|reason| {
+        format!(
+            "Rust renamed-import alias expansion stopped early ({reason} after {probe_count} probe(s)); some aliased references may be omitted"
+        )
+    })
 }
 
 fn map_lsp_locations(workspace: &WorkspaceRoot, locs: &[Value]) -> Vec<ImpactRef> {

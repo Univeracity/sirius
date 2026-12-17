@@ -449,8 +449,8 @@ def declarations(tree: ast.Module, *, nested: bool):
             if isinstance(node, FUNCTIONS):
                 name, kind = node.name, "method" if in_class else "function"
             elif isinstance(node, ast.ClassDef):
-                name, kind = node.name, "struct"
-            elif in_class and isinstance(node, ast.AnnAssign) and node.simple:
+                name, kind = node.name, "class"
+            elif nested and in_class and isinstance(node, ast.AnnAssign) and node.simple:
                 name, kind = node.target.id, "var"
             else:
                 if nested and isinstance(node, (ast.stmt, ast.ExceptHandler, ast.match_case)):
@@ -458,8 +458,12 @@ def declarations(tree: ast.Module, *, nested: bool):
                 continue
             path = prefix + name
             yield node, path, kind, local
-            if nested and kind != "var":
-                yield from walk(node, path + ".", kind == "struct", local or kind != "struct")
+            if kind == "class":
+                # Always expose class methods in both `sigs` and `lookup`; nested functions
+                # inside functions and annotated fields remain gated on `nested=True`.
+                yield from walk(node, path + ".", True, local)
+            elif nested and kind != "var":
+                yield from walk(node, path + ".", False, True)
 
     yield from walk(tree)
 
@@ -485,12 +489,13 @@ def declaration_signature(node) -> str:
 
 
 def _extract_symbols_from_tree(
-    rel: str, tree: ast.Module, include_methods: bool
+    rel: str, tree: ast.Module, include_methods: bool, class_kind: str = "struct"
 ) -> list[dict]:
     symbols = []
     mod = rel[:-3].replace("/", ".")
     for node, path, kind, local, ident in indexed_declarations(rel, tree, nested=include_methods):
         name = path.rsplit(".", 1)[-1]
+        out_kind = class_kind if kind == "class" else kind
         members = []
         if isinstance(node, ast.ClassDef):
             members = [function_signature(item) for item in node.body if isinstance(item, FUNCTIONS)]
@@ -500,7 +505,7 @@ def _extract_symbols_from_tree(
                 "name": name,
                 "qualified_name": f"{mod}.{path}",
                 "language": "python",
-                "kind": kind,
+                "kind": out_kind,
                 "visibility": "private" if local or name.startswith("_") else "public",
                 "file": rel,
                 "line": node.lineno,
@@ -520,6 +525,7 @@ def collect_sigs(
     *,
     include_methods: bool = False,
     only_file: str | None = None,
+    class_kind: str = "struct",
 ) -> tuple[list[dict], list[str]]:
     state = ScanState()
     symbols: list[dict] = []
@@ -531,7 +537,11 @@ def collect_sigs(
         except SyntaxError as exc:
             state.warn(f"failed to parse {rel}: {exc.msg} (line {exc.lineno})")
             continue
-        symbols.extend(_extract_symbols_from_tree(rel, tree, include_methods=include_methods))
+        symbols.extend(
+            _extract_symbols_from_tree(
+                rel, tree, include_methods=include_methods, class_kind=class_kind
+            )
+        )
     symbols.sort(key=lambda s: (s["file"], s["line"], s["name"]))
     return symbols, state.warnings
 
@@ -784,13 +794,21 @@ def handle(req: dict) -> dict:
     root = str(req.get("root") or ".")
     scope = req.get("scope")
     include_tests = bool(req.get("include_tests", False))
+    class_kind = "class" if req.get("supports_class_kind") else "struct"
     if op == "sigs":
-        symbols, warnings = collect_sigs(root, scope, include_tests, include_methods=False)
+        symbols, warnings = collect_sigs(
+            root, scope, include_tests, include_methods=False, class_kind=class_kind
+        )
         return {"ok": True, "symbols": symbols, "warnings": warnings}
     if op == "lookup":
         only_file = req.get("file") if isinstance(req.get("file"), str) else None
         symbols, warnings = collect_sigs(
-            root, scope, include_tests, include_methods=True, only_file=only_file
+            root,
+            scope,
+            include_tests,
+            include_methods=True,
+            only_file=only_file,
+            class_kind=class_kind,
         )
         return {"ok": True, "symbols": symbols, "warnings": warnings}
     if op == "trust":
